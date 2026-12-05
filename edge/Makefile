@@ -12,9 +12,18 @@ CFLAGS_COMMON := -std=c99 -O3 -Wall -Wextra -I.
 
 all: host rv1126b
 
-host: $(HOST_DIR)/rv1126b_flame_bench $(HOST_DIR)/rv1126b_head_cli
+host: $(HOST_DIR)/rv1126b_flame_bench $(HOST_DIR)/rv1126b_head_cli $(HOST_DIR)/rv1126b_nir25_cli
 
-rv1126b: $(RV_DIR)/rv1126b_flame_bench $(RV_DIR)/rv1126b_head_cli $(RV_DIR)/rv1126b_rknn_probe $(RV_DIR)/rv1126b_live_stream
+rv1126b: $(RV_DIR)/rv1126b_flame_bench $(RV_DIR)/rv1126b_head_cli $(RV_DIR)/rv1126b_rknn_probe $(RV_DIR)/rv1126b_live_stream $(RV_DIR)/rv1126b_nir25_cli
+
+NIR25_SRCS := nir25/core.c nir25/stereo.c nir25/wire.c nir25/json.c nir25/cli.c
+NIR25_HDRS := nir25_contract.h $(wildcard nir25/*.h)
+
+$(HOST_DIR)/rv1126b_nir25_cli: $(NIR25_SRCS) $(NIR25_HDRS) | $(HOST_DIR)
+	$(HOST_CC) $(CFLAGS_COMMON) -Werror $(NIR25_SRCS) -lm -o $@
+
+$(RV_DIR)/rv1126b_nir25_cli: $(NIR25_SRCS) $(NIR25_HDRS) | $(RV_DIR)
+	$(ARM_CC) $(CFLAGS_COMMON) -Werror $(NIR25_SRCS) -lm -o $@
 
 $(HOST_DIR)/rv1126b_flame_bench: rv1126b_flame_bench.c | $(HOST_DIR)
 	$(HOST_CC) $(CFLAGS_COMMON) $< -lm -o $@

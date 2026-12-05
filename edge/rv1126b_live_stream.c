@@ -15,13 +15,16 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
+#include <time.h>
 
 #define NUM_BUFS 3
 #define MAGIC0 'D'
 #define MAGIC1 'V'
 #define MAGIC2 'L'
-#define MAGIC3 '2'
+#define CAM0_DEFAULT_FLIP 0
+#define CAM1_DEFAULT_FLIP 1
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_sig(int sig) {
@@ -43,7 +46,7 @@ typedef struct cam_dev {
     size_t buf_lens[NUM_BUFS];
     uint8_t *latest_raw;
     size_t raw_size;
-    double latest_ts_ms;
+    uint64_t latest_ts_us;
     uint32_t latest_seq;
     int has_frame;
 } cam_dev_t;
@@ -52,7 +55,7 @@ static int xioctl(int fd, unsigned long req, void *arg) {
     int r;
     do {
         r = ioctl(fd, req, arg);
-    } while (r == -1 && errno == EINTR);
+    } while (r == -1 && errno == EINTR && !g_stop);
     return r;
 }
 
@@ -92,7 +95,7 @@ static int cam_open(cam_dev_t *c, const char *dev_path, int w, int h, int stride
     req.count = NUM_BUFS;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     req.memory = V4L2_MEMORY_MMAP;
-    if (xioctl(c->fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
+    if (xioctl(c->fd, VIDIOC_REQBUFS, &req) < 0 || (req.count < 2 || req.count > NUM_BUFS)) {
         fprintf(stderr, "VIDIOC_REQBUFS(%s) failed: %s\n", dev_path, strerror(errno));
         return -1;
     }
@@ -149,13 +152,33 @@ static int cam_grab(cam_dev_t *c) {
         if (errno == EAGAIN) return 0;
         return -1;
     }
-    size_t copy_len = plane.bytesused < c->raw_size ? plane.bytesused : c->raw_size;
-    memcpy(c->latest_raw, c->bufs[buf.index], copy_len);
-    c->latest_ts_ms = (double)buf.timestamp.tv_sec * 1000.0 + (double)buf.timestamp.tv_usec * 1e-3;
-    c->latest_seq = buf.sequence;
-    c->has_frame = 1;
+    if (buf.index >= NUM_BUFS) return -1;
+    if (!(buf.flags & V4L2_BUF_FLAG_ERROR) && plane.data_offset <= plane.bytesused &&
+        plane.bytesused <= c->buf_lens[buf.index] &&
+        plane.bytesused - plane.data_offset >= c->raw_size) {
+        memcpy(c->latest_raw, (const uint8_t *)c->bufs[buf.index] + plane.data_offset, c->raw_size);
+        c->latest_ts_us = (uint64_t)buf.timestamp.tv_sec * UINT64_C(1000000) + (uint64_t)buf.timestamp.tv_usec;
+        c->latest_seq = buf.sequence;
+        c->has_frame = 1;
+    }
     if (xioctl(c->fd, VIDIOC_QBUF, &buf) < 0) return -1;
     return 1;
+}
+
+/* Two adjacent pixels start on bit 0 or bit 20 of a packed LE40 group. */
+static unsigned bayer_pair(const uint8_t *row, int sx) {
+    const uint8_t *g = row + (size_t)(sx >> 2) * 5;
+    if (sx & 2)
+        return ((unsigned)g[2] >> 4) | ((unsigned)g[3] << 4) | ((unsigned)g[4] << 12);
+    return (unsigned)g[0] | ((unsigned)g[1] << 8) | (((unsigned)g[2] & 15) << 16);
+}
+
+static void bayer_rgb(const cam_dev_t *c, const uint8_t *r0, const uint8_t *r1,
+                      int sx, unsigned rgb[3]) {
+    unsigned top = bayer_pair(r0, sx), bottom = bayer_pair(r1, sx);
+    rgb[c->is_bg10 ? 2 : 0] = top & 1023;
+    rgb[1] = ((top >> 10) + (bottom & 1023)) >> 1;
+    rgb[c->is_bg10 ? 0 : 2] = bottom >> 10;
 }
 
 /* Fast 4x4 LE40 Bayer -> I420 (YUV420p) downsample: 50% smaller than RGB24 */
@@ -166,27 +189,28 @@ static void downsample_raw10_to_i420(const cam_dev_t *c, uint8_t *i420_out) {
     const int step = c->scale;
     const int bl = 64;
 
-    int max_v = 128;
+    unsigned sums[3] = {0}, samples = 0, peak = 128;
     for (int oy = 0; oy < oh; oy += 8) {
         const uint8_t *r0 = c->latest_raw + (size_t)(oy * step) * (size_t)stride;
-        for (int ox = 0; ox < ow; ox += 8) {
-            int x_grp = (ox * step) >> 2;
-            const uint8_t *g = r0 + (size_t)x_grp * 5;
-            int p0 = (int)g[0] | (((int)g[1] & 0x03) << 8);
-            if (p0 > max_v) max_v = p0;
+        for (int ox = 0; ox < ow; ox += 7) {
+            unsigned rgb[3];
+            bayer_rgb(c, r0, r0 + stride, ox * step, rgb);
+            for (int ch = 0; ch < 3; ++ch) {
+                if (rgb[ch] > peak) peak = rgb[ch];
+                if (rgb[ch] > bl) sums[ch] += rgb[ch] - bl;
+            }
+            ++samples;
         }
     }
-    double gain = 900.0 / (double)(max_v > bl + 20 ? (max_v - bl) : 20);
-    if (gain > 5.5) gain = 5.5;
-    if (gain < 1.0) gain = 1.0;
-
-    uint8_t lut[1024];
-    for (int i = 0; i < 1024; ++i) {
-        double v = ((double)(i - bl) * gain) / 959.0;
-        if (v < 0.0) v = 0.0;
-        if (v > 1.0) v = 1.0;
-        int u = (int)(pow(v, 1.0 / 2.2) * 255.0 + 0.5);
-        lut[i] = (uint8_t)(u > 255 ? 255 : (u < 0 ? 0 : u));
+    double gain = fmin(5.5, fmax(1.0, 900.0 / (peak - bl)));
+    double mean = (sums[0] + sums[1] + sums[2]) / 3.0;
+    uint8_t lut[3][1024];
+    for (int ch = 0; ch < 3; ++ch) {
+        double balance = fmin(2.0, fmax(0.5, (mean + samples) / (sums[ch] + samples)));
+        for (int i = 0; i < 1024; ++i) {
+            double v = fmin(1.0, fmax(0.0, (i - bl) * gain * balance / 959.0));
+            lut[ch][i] = (uint8_t)(pow(v, 1.0 / 2.2) * 255.0 + 0.5);
+        }
     }
 
     uint8_t *y_plane = i420_out;
@@ -199,32 +223,18 @@ static void downsample_raw10_to_i420(const cam_dev_t *c, uint8_t *i420_out) {
         const uint8_t *r1 = r0 + (size_t)stride;
         int dst_y = c->flip_180 ? (oh - 1 - oy) : oy;
         uint8_t *y_row = y_plane + (size_t)dst_y * (size_t)ow;
-        int do_uv = ((dst_y & 1) == 0);
+        int do_uv = ((oy & 1) == 0);
         uint8_t *u_row = u_plane + (size_t)(dst_y >> 1) * (size_t)(ow >> 1);
         uint8_t *v_row = v_plane + (size_t)(dst_y >> 1) * (size_t)(ow >> 1);
 
         for (int ox = 0; ox < ow; ++ox) {
-            int x_grp = (ox * step) >> 2;
-            const uint8_t *g0 = r0 + (size_t)x_grp * 5;
-            const uint8_t *g1 = r1 + (size_t)x_grp * 5;
-            int p00 = (int)g0[0] | (((int)g0[1] & 0x03) << 8);
-            int p01 = ((int)g0[1] >> 2) | (((int)g0[2] & 0x0F) << 6);
-            int p10 = (int)g1[0] | (((int)g1[1] & 0x03) << 8);
-            int p11 = ((int)g1[1] >> 2) | (((int)g1[2] & 0x0F) << 6);
-            int R, G, B;
-            if (c->is_bg10) {
-                B = lut[p00 & 1023];
-                G = lut[((p01 + p10) >> 1) & 1023];
-                R = lut[p11 & 1023];
-            } else {
-                R = lut[p00 & 1023];
-                G = lut[((p01 + p10) >> 1) & 1023];
-                B = lut[p11 & 1023];
-            }
+            unsigned rgb[3];
+            bayer_rgb(c, r0, r1, ox * step, rgb);
+            int R = lut[0][rgb[0]], G = lut[1][rgb[1]], B = lut[2][rgb[2]];
             int dst_x = c->flip_180 ? (ow - 1 - ox) : ox;
             int Y = (77 * R + 150 * G + 29 * B) >> 8;
             y_row[dst_x] = (uint8_t)(Y > 255 ? 255 : Y);
-            if (do_uv && ((dst_x & 1) == 0)) {
+            if (do_uv && ((ox & 1) == 0)) {
                 int U = ((-43 * R - 85 * G + 128 * B) >> 8) + 128;
                 int V = ((128 * R - 107 * G - 21 * B) >> 8) + 128;
                 u_row[dst_x >> 1] = (uint8_t)(U < 0 ? 0 : (U > 255 ? 255 : U));
@@ -240,7 +250,7 @@ static int write_all(int fd, const void *buf, size_t n) {
     while (off < n) {
         ssize_t w = write(fd, p + off, n - off);
         if (w <= 0) {
-            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && errno == EINTR && !g_stop) continue;
             return -1;
         }
         off += (size_t)w;
@@ -248,23 +258,55 @@ static int write_all(int fd, const void *buf, size_t n) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    int max_fps = (argc >= 2) ? atoi(argv[1]) : 15;
-    int tcp_port = (argc >= 3) ? atoi(argv[2]) : 0; /* 0 = stdout, >0 = listen on TCP port */
-    if (max_fps < 1) max_fps = 1;
-    if (max_fps > 30) max_fps = 30;
-    double min_period_ms = 1000.0 / (double)max_fps;
+static int resolve_flip(int setting, const char *subdev, int fallback) {
+    if (setting >= 0) return setting;
+    int fd = open(subdev, O_RDONLY);
+    if (fd < 0) return fallback;
+    struct v4l2_control h = {.id = V4L2_CID_HFLIP}, v = {.id = V4L2_CID_VFLIP};
+    int rc = xioctl(fd, VIDIOC_G_CTRL, &h);
+    int vr = xioctl(fd, VIDIOC_G_CTRL, &v);
+    close(fd);
+    if (rc < 0 || (vr == 0 && h.value != v.value)) return fallback;
+    return !h.value;
+}
 
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
-    signal(SIGPIPE, on_sig);
+static void put_le(uint8_t *out, uint64_t value, unsigned size) {
+    for (unsigned i = 0; i < size; ++i)
+        out[i] = (uint8_t)(value >> (8 * i));
+}
+
+int main(int argc, char **argv) {
+    long args[] = {15, 0, 4, CAM0_DEFAULT_FLIP, CAM1_DEFAULT_FLIP};
+    int valid_args = 1;
+    for (int i = 1; i < argc && i <= 5; ++i) {
+        char *end;
+        errno = 0;
+        args[i-1] = strtol(argv[i], &end, 10);
+        if (errno || end == argv[i] || *end) valid_args = 0;
+    }
+    int extended = argc == 7 && strcmp(argv[6], "DVL3") == 0;
+    if (!valid_args || argc > 7 || (argc == 7 && !extended) || (args[2] != 2 && args[2] != 4) ||
+        args[3] < -1 || args[3] > 1 || args[4] < -1 || args[4] > 1 || args[1] < 0 || args[1] > 65535) {
+        fprintf(stderr, "Usage: %s [max_fps] [tcp_port] [2|4] [-1|0|1] [-1|0|1] [DVL3]\n", argv[0]);
+        return 1;
+    }
+    unsigned max_fps = args[0] < 1 ? 1 : args[0] > 30 ? 30 : (unsigned)args[0];
+    int tcp_port = (int)args[1]; /* 0 = stdout, >0 = listen on TCP port */
+    int scale = (int)args[2], flip0 = (int)args[3], flip1 = (int)args[4];
+    uint64_t min_period_us = UINT64_C(1000000) / max_fps;
+
+    struct sigaction action = {.sa_handler = on_sig};
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGPIPE, &action, NULL);
 
     cam_dev_t cam0, cam1;
-    if (cam_open(&cam0, "/dev/video1", 2880, 1616, 3840, 1, 1, 4) != 0) {
+    if (cam_open(&cam0, "/dev/video1", 2880, 1616, 3840, 1, resolve_flip(flip0, "/dev/v4l-subdev10", CAM0_DEFAULT_FLIP), scale) != 0) {
         cam_close(&cam0);
         return 2;
     }
-    if (cam_open(&cam1, "/dev/video12", 1920, 1080, 2560, 0, 1, 4) != 0) {
+    if (cam_open(&cam1, "/dev/video12", 1920, 1080, 2560, 0, resolve_flip(flip1, "/dev/v4l-subdev5", CAM1_DEFAULT_FLIP), scale) != 0) {
         cam_close(&cam0);
         cam_close(&cam1);
         return 3;
@@ -288,9 +330,14 @@ int main(int argc, char **argv) {
         printf("READY %d\n", tcp_port);
         fflush(stdout);
         out_fd = accept(srv_fd, NULL, NULL);
-        if (out_fd < 0) {
-            close(srv_fd); cam_close(&cam0); cam_close(&cam1); return 7;
+        close(srv_fd);
+        srv_fd = -1;
+        if (out_fd < 0) { cam_close(&cam0); cam_close(&cam1); return 7;
         }
+        int sndbuf = 262144;
+        struct timeval timeout = {.tv_sec = 1};
+        setsockopt(out_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+        setsockopt(out_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
         int nodelay = 1;
         setsockopt(out_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     }
@@ -307,7 +354,7 @@ int main(int argc, char **argv) {
         return 4;
     }
 
-    double last_sent_ms = 0.0;
+    uint64_t last_sent_us = 0;
     struct pollfd pfds[2] = {
         {cam0.fd, POLLIN, 0},
         {cam1.fd, POLLIN, 0},
@@ -319,26 +366,42 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             break;
         }
-        if (pfds[0].revents & POLLIN) cam_grab(&cam0);
-        if (pfds[1].revents & POLLIN) cam_grab(&cam1);
+        if ((pfds[0].revents | pfds[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) break;
+        int grabbed = 0;
+        if (pfds[0].revents & POLLIN)
+            while (!g_stop && (grabbed = cam_grab(&cam0)) > 0) {}
+        if (grabbed < 0) break;
+        if (pfds[1].revents & POLLIN)
+            while (!g_stop && (grabbed = cam_grab(&cam1)) > 0) {}
+        if (grabbed < 0 || g_stop) break;
 
         if (cam0.has_frame && cam1.has_frame) {
-            double dt_sync = fabs(cam0.latest_ts_ms - cam1.latest_ts_ms);
-            if (dt_sync <= 20.0 && (cam0.latest_ts_ms - last_sent_ms) >= min_period_ms - 4.0) {
-                last_sent_ms = cam0.latest_ts_ms;
+            uint64_t t0 = cam0.latest_ts_us, t1 = cam1.latest_ts_us;
+            uint64_t dt_sync = t0 > t1 ? t0 - t1 : t1 - t0;
+            if (dt_sync <= 20000 && t0 > last_sent_us && t0 - last_sent_us >= min_period_us - 4000) {
+                last_sent_us = t0;
+                cam0.has_frame = cam1.has_frame = 0;
                 downsample_raw10_to_i420(&cam0, yuv0);
                 downsample_raw10_to_i420(&cam1, yuv1);
 
-                uint8_t hdr[28];
-                hdr[0] = MAGIC0; hdr[1] = MAGIC1; hdr[2] = MAGIC2; hdr[3] = MAGIC3;
-                uint32_t vals[6] = {
+                /* DVL3 appends two V4L2 timestamps and four native dimensions to DVL2. */
+                uint8_t hdr[60] = {MAGIC0, MAGIC1, MAGIC2, extended ? '3' : '2'};
+                uint32_t vals[] = {
                     (uint32_t)cam0.out_w, (uint32_t)cam0.out_h,
                     (uint32_t)cam1.out_w, (uint32_t)cam1.out_h,
-                    (uint32_t)(dt_sync * 1000.0 + 0.5), cam0.latest_seq
+                    (uint32_t)dt_sync, cam0.latest_seq
                 };
-                memcpy(hdr + 4, vals, 24);
+                for (unsigned i = 0; i < 6; ++i) put_le(hdr + 4 + 4*i, vals[i], 4);
+                if (extended) {
+                    put_le(hdr + 28, t0, 8);
+                    put_le(hdr + 36, t1, 8);
+                    put_le(hdr + 44, (uint32_t)cam0.width, 4);
+                    put_le(hdr + 48, (uint32_t)cam0.height, 4);
+                    put_le(hdr + 52, (uint32_t)cam1.width, 4);
+                    put_le(hdr + 56, (uint32_t)cam1.height, 4);
+                }
 
-                if (write_all(out_fd, hdr, 28) != 0) break;
+                if (write_all(out_fd, hdr, extended ? sizeof(hdr) : 28) != 0) break;
                 if (write_all(out_fd, yuv0, yuv0_len) != 0) break;
                 if (write_all(out_fd, yuv1, yuv1_len) != 0) break;
             }
