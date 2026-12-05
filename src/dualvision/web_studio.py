@@ -176,18 +176,58 @@ class StudioSession:
         self._live_cond = threading.Condition()
         self._live_seq: int = 0
         self._live_telemetry: dict[str, Any] = {"running": False}
+        self._live_mode: str = "track"
+        self._live_latest_frames: tuple[int, np.ndarray, np.ndarray, float, tuple[int, int], tuple[int, int]] | None = None
+        self._calib_live_corners: dict[str, Any] = {
+            "cam0_corners": 0, "cam1_corners": 0, "shared_corners": 0, "pts0_norm": [], "pts1_norm": [],
+        }
         self._nir25_state = unavailable_state()
         self._nir25_config = {"target_id": 1, "spot_reff_mm": 25., "smoothing": "balanced"}
         self._nir25_generation = 0
         self._nir25_updated = 0.
+        self._nir25_tracker: Nir25LiveTracker | None = None
+        self._nir25_tracker_calib_sig: tuple[float, float] = (-1.0, -1.0)
         self.active_model_id: str | None = "demo" if self.demo_dir.is_dir() else None
 
     def close(self) -> None:
         self.stop_live_stream()
+        if self._nir25_tracker is not None:
+            try:
+                self._nir25_tracker.close()
+            except Exception:
+                pass
+            self._nir25_tracker = None
         with self._detector_lock:
             if self._detector is not None:
                 self._detector.close()
                 self._detector = None
+
+    def _calib_signature(self) -> tuple[float, float]:
+        t_json = self.calib_path.stat().st_mtime if self.calib_path.is_file() else -1.0
+        t_bin = self.calib_bin_path.stat().st_mtime if self.calib_bin_path.is_file() else -1.0
+        return (t_json, t_bin)
+
+    def _get_or_reload_nir25_tracker(self) -> Nir25LiveTracker:
+        sig = self._calib_signature()
+        if self._nir25_tracker is None or sig != self._nir25_tracker_calib_sig:
+            if self._nir25_tracker is not None:
+                try:
+                    self._nir25_tracker.close()
+                except Exception:
+                    pass
+                self._nir25_tracker = None
+            self._nir25_tracker = Nir25LiveTracker(self.calib_path)
+            self._nir25_tracker_calib_sig = sig
+        return self._nir25_tracker
+
+    def set_live_mode(self, mode: str) -> dict[str, Any]:
+        mode_clean = str(mode or "track").strip().lower()
+        if mode_clean not in ("track", "calib"):
+            raise ValueError(f"Unsupported live mode: {mode!r}")
+        with self._live_cond:
+            self._live_mode = mode_clean
+            self._live_cond.notify_all()
+        return {"mode": mode_clean}
 
     def _get_detector(self) -> DualViewLandmarkDetector:
         with self._detector_lock:
@@ -435,12 +475,16 @@ class StudioSession:
 
     def get_live_status(self) -> dict[str, Any]:
         with self._live_cond:
-            return dict(self._live_telemetry)
+            return {
+                **self._live_telemetry,
+                "mode": self._live_mode,
+                "calib_corners": dict(self._calib_live_corners),
+            }
 
     def get_nir25_state(self) -> dict[str, Any]:
         with self._live_cond:
             state = self._nir25_state
-            if state["seq"] and (not self._live_telemetry["running"] or time.monotonic() - self._nir25_updated > .5):
+            if state["seq"] and (not self._live_telemetry["running"] or time.monotonic() - self._nir25_updated > 1.2):
                 state = unavailable_state()
             return {**state, "config": dict(self._nir25_config)}
 
@@ -463,7 +507,7 @@ class StudioSession:
                 self._live_cond.notify_all()
             return {"config": dict(config)}
 
-    def start_live_stream(self, *, max_duration_s: float = 120.0) -> dict[str, Any]:
+    def start_live_stream(self, *, max_duration_s: float = 3600.0) -> dict[str, Any]:
         def _live_worker() -> None:
             import select
             import shlex
@@ -476,9 +520,8 @@ class StudioSession:
 
             def _run_tracker() -> None:
                 processed, generation = -1, -1
-                tracker = None
+                last_calib_ts = 0.0
                 try:
-                    tracker = Nir25LiveTracker(self.calib_path)
                     while True:
                         with self._live_cond:
                             self._live_cond.wait_for(
@@ -489,6 +532,43 @@ class StudioSession:
                             seq, frames, timestamps, dimensions, received_at, fps = latest
                             config = dict(self._nir25_config)
                             revision = self._nir25_generation
+                            live_mode = self._live_mode
+                        processed = seq
+                        if live_mode == "calib":
+                            now_t = _time.monotonic()
+                            if now_t - last_calib_ts < 0.16:
+                                continue
+                            last_calib_ts = now_t
+                            bgr0, bgr1 = frames
+                            h0, w0 = bgr0.shape[:2]
+                            h1, w1 = bgr1.shape[:2]
+                            tmp_pair = StereoFramePair(
+                                pair_id=seq,
+                                cam0=CameraFrame(CAM0_DEFAULTS["sensor_id"], bgr0, 0.0, seq, {}),
+                                cam1=CameraFrame(CAM1_DEFAULTS["sensor_id"], bgr1, 0.0, seq, {}),
+                                sync_delta_ms=0.0,
+                                source_mode="live_preview",
+                            )
+                            pts0, pts1, shared = self._detect_board_corners(tmp_pair)
+                            pts0_n = (pts0 / np.array([max(1, w0), max(1, h0)], dtype=np.float64)).tolist() if len(pts0) else []
+                            pts1_n = (pts1 / np.array([max(1, w1), max(1, h1)], dtype=np.float64)).tolist() if len(pts1) else []
+                            with self._live_cond:
+                                self._calib_live_corners = {
+                                    "cam0_corners": int(len(pts0)),
+                                    "cam1_corners": int(len(pts1)),
+                                    "shared_corners": int(shared),
+                                    "pts0_norm": pts0_n,
+                                    "pts1_norm": pts1_n,
+                                }
+                                self._live_telemetry = {
+                                    **self._live_telemetry,
+                                    "cam0_corners": int(len(pts0)),
+                                    "cam1_corners": int(len(pts1)),
+                                    "shared_corners": int(shared),
+                                }
+                            continue
+
+                        tracker = self._get_or_reload_nir25_tracker()
                         smoothing = config.pop("smoothing")
                         if revision != generation:
                             tracker.reset(smoothing)
@@ -496,7 +576,6 @@ class StudioSession:
                         state = tracker.track(
                             *frames, seq=seq, timestamps_us=timestamps, received_at=received_at,
                             fps=fps, native_sizes=dimensions, **config)
-                        processed = seq
                         with self._live_cond:
                             if not finished and not self._live_stop.is_set() and revision == self._nir25_generation:
                                 self._nir25_state = state
@@ -505,12 +584,15 @@ class StudioSession:
                     with self._live_cond:
                         if not finished and not self._live_stop.is_set():
                             self._nir25_state = unavailable_state(CutoffReason.INVALID_INPUT, error=str(exc))
-                finally:
-                    if tracker is not None:
-                        tracker.close()
 
             tracking = threading.Thread(target=_run_tracker, name="studio-nir25", daemon=True)
             tracking.start()
+
+            def _set_stage(msg: str) -> None:
+                with self._live_cond:
+                    if not self._live_stop.is_set():
+                        self._live_telemetry = {**self._live_telemetry, "running": True, "stage": msg, "message": msg}
+                        self._live_cond.notify_all()
 
             def _publish_frames(bgr0, bgr1, sync_ms, t_prev, timestamps, dimensions):
                 nonlocal latest
@@ -523,10 +605,14 @@ class StudioSession:
                     self._image_cache["live_cam1"] = jpg1
                     self._live_seq += 1
                     latest = (self._live_seq, (bgr0, bgr1), timestamps, dimensions, t_now, fps)
+                    self._live_latest_frames = (self._live_seq, bgr0, bgr1, float(sync_ms), dimensions[0], dimensions[1])
                     self._live_telemetry = {
                         "running": True, "seq": self._live_seq, "fps": fps,
                         "sync_delta_ms": round(float(sync_ms), 2),
-                        "cam0_corners": 0, "cam1_corners": 0, "shared_corners": 0,
+                        "stage": "双目实时流已就绪",
+                        "cam0_corners": int(self._calib_live_corners["cam0_corners"]),
+                        "cam1_corners": int(self._calib_live_corners["cam1_corners"]),
+                        "shared_corners": int(self._calib_live_corners["shared_corners"]),
                         "cam0_face_ok": any(self._nir25_state["cam0_overlay"]["points"]),
                         "cam1_face_ok": any(self._nir25_state["cam1_overlay"]["points"]),
                     }
@@ -542,18 +628,27 @@ class StudioSession:
                         ssh_base_fn = getattr(source, "_ssh_base", None)
 
                         if callable(hold_fn) and callable(ssh_base_fn) and live_bin.is_file():
+                            _set_stage("1/3 正在安全切换板端相机通道（约 3 秒）...")
                             with hold_fn(max_duration_s=max_duration_s):
                                 base = ssh_base_fn()
                                 remote_bin = "/tmp/rv1126b_live_stream"
-                                up = subprocess.run(
-                                    [*base, f"cat > {shlex.quote(remote_bin)} && chmod +x {shlex.quote(remote_bin)}"],
-                                    input=live_bin.read_bytes(),
-                                    capture_output=True,
-                                    timeout=20.0,
-                                    check=False,
+                                bin_bytes = live_bin.read_bytes()
+                                _set_stage("2/3 正在启动有线双摄推流...")
+                                chk = subprocess.run(
+                                    [*base, f"[ -x {shlex.quote(remote_bin)} ] && wc -c < {shlex.quote(remote_bin)} || echo 0"],
+                                    capture_output=True, text=True, timeout=5.0, check=False,
                                 )
-                                if up.returncode != 0:
-                                    raise RuntimeError(f"Upload live streamer failed: {up.stderr.decode(errors='replace')}")
+                                remote_sz = int(chk.stdout.strip()) if chk.returncode == 0 and chk.stdout.strip().isdigit() else 0
+                                if remote_sz != len(bin_bytes):
+                                    up = subprocess.run(
+                                        [*base, f"cat > {shlex.quote(remote_bin)} && chmod +x {shlex.quote(remote_bin)}"],
+                                        input=bin_bytes,
+                                        capture_output=True,
+                                        timeout=20.0,
+                                        check=False,
+                                    )
+                                    if up.returncode != 0:
+                                        raise RuntimeError(f"Upload live streamer failed: {up.stderr.decode(errors='replace')}")
                                 import socket as _socket
 
                                 def _recv_exact(sock: _socket.socket, n: int) -> bytes | None:
@@ -635,7 +730,7 @@ class StudioSession:
                                             proc.wait(timeout=2.0)
                                         except Exception:
                                             pass
-                                    source._run_adb_shell("pkill -INT rv1126b_live_stream 2>/dev/null || true; rm -f /tmp/rv1126b_live_stream", check=False)
+                                    source._run_adb_shell("pkill -INT rv1126b_live_stream 2>/dev/null || true", check=False)
                         else:
                             if callable(hold_fn):
                                 ctx = hold_fn(max_duration_s=max_duration_s)
@@ -658,6 +753,7 @@ class StudioSession:
             finally:
                 with self._live_cond:
                     finished = True
+                    self._live_latest_frames = None
                     self._nir25_state = unavailable_state()
                     if self._live_telemetry.get("running"):
                         self._live_telemetry = {**self._live_telemetry, "running": False}
@@ -687,7 +783,25 @@ class StudioSession:
             return dict(self._live_telemetry)
 
     def capture_calib_pose(self, *, min_shared_corners: int = 6, force: bool = False) -> dict[str, Any]:
-        pair, serial = self._capture_one_pair()
+        live_snap = None
+        with self._live_cond:
+            if self._live_telemetry.get("running") and self._live_latest_frames is not None:
+                live_snap = self._live_latest_frames
+        if live_snap is not None:
+            seq, bgr0_s, bgr1_s, sync_ms, native0, native1 = live_snap
+            img0 = bgr0_s if (bgr0_s.shape[1], bgr0_s.shape[0]) == native0 else cv2.resize(bgr0_s, native0, interpolation=cv2.INTER_CUBIC)
+            img1 = bgr1_s if (bgr1_s.shape[1], bgr1_s.shape[0]) == native1 else cv2.resize(bgr1_s, native1, interpolation=cv2.INTER_CUBIC)
+            ts_ms = float(seq) * 66.67
+            pair = StereoFramePair(
+                pair_id=seq,
+                cam0=CameraFrame(CAM0_DEFAULTS["sensor_id"], img0, ts_ms, seq, {"from_live": True}),
+                cam1=CameraFrame(CAM1_DEFAULTS["sensor_id"], img1, ts_ms + float(sync_ms), seq, {"from_live": True}),
+                sync_delta_ms=float(sync_ms),
+                source_mode="live_calib",
+            )
+            serial = self.transport_label
+        else:
+            pair, serial = self._capture_one_pair()
         pts0, pts1, shared = self._detect_board_corners(pair)
         vis0 = _draw_overlays(pair.cam0.image_bgr, board_corners=pts0)
         vis1 = _draw_overlays(pair.cam1.image_bgr, board_corners=pts1)
@@ -724,6 +838,10 @@ class StudioSession:
         self.calib_path.parent.mkdir(parents=True, exist_ok=True)
         save_calibration(calib, self.calib_path)
         save_calibration_bin(calib, self.calib_bin_path)
+        with self._live_cond:
+            self._nir25_tracker_calib_sig = (-1.0, -1.0)
+            self._nir25_generation += 1
+            self._live_cond.notify_all()
         return {
             "calib_path": str(self.calib_path),
             "calib_bin_path": str(self.calib_bin_path),
@@ -1595,8 +1713,11 @@ def create_studio_server(
                 if route == "/api/live/nir25/config":
                     self._send_json(session.configure_nir25(body))
                     return
+                if route == "/api/live/mode":
+                    self._send_json(session.set_live_mode(str(body.get("mode", "track"))))
+                    return
                 if route == "/api/live/start":
-                    self._send_json(session.start_live_stream(max_duration_s=float(body.get("max_duration_s", 120.0))))
+                    self._send_json(session.start_live_stream(max_duration_s=float(body.get("max_duration_s", 3600.0))))
                     return
                 if route == "/api/live/stop":
                     self._send_json(session.stop_live_stream())
@@ -1733,1248 +1854,1557 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>DualVision 实拍双目 3D 扫描工作台</title>
 <style>
   :root {
-    color-scheme: dark;
-    --bg-canvas: #020617;
-    --bg-surface: #0B1120;
-    --bg-panel: #0F172A;
-    --bg-elevated: #162033;
-    --border: #1E293B;
+    --canvas: #020617;
+    --surface: #0b1120;
+    --panel: #0f172a;
+    --elevated: #162033;
+    --border: #1e293b;
     --border-strong: #334155;
-    --ink: #F8FAFC;
-    --muted: #94A3B8;
-    --dim: #64748B;
-    --cyan: #22D3EE;
-    --green: #34D399;
-    --amber: #FBBF24;
-    --violet: #A78BFA;
-    --rose: #FB7185;
+    --ink: #f8fafc;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --cyan: #22d3ee;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --violet: #a78bfa;
+    --rose: #fb7185;
     --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Display", "Segoe UI", sans-serif;
     --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
-    --transition: 160ms cubic-bezier(0.2, 0, 0, 1);
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --ease: cubic-bezier(0.2, 0, 0, 1);
   }
   * { box-sizing: border-box; }
-  [hidden] { display: none !important; }
-  body { margin: 0; background: var(--bg-canvas); color: var(--ink); font: 13px/1.55 var(--font-sans); font-variant-numeric: tabular-nums; }
-  h1, h2, h3, p { margin: 0; }
-  h1 { font-size: 14px; }
-  h2 { font-size: 21px; }
-  h3 { font-size: 14px; }
-  p { color: var(--muted); }
-  :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
-  button, select, input, a { font: inherit; }
-  button, select, input[type=text], .btn-sec, .btn-primary {
-    min-height: 34px; background: var(--bg-panel); border: 1px solid var(--border-strong);
-    border-radius: 5px; color: var(--ink); padding: 5px 10px; text-decoration: none;
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
   }
-  button, select, summary, .btn-sec, .btn-primary { cursor: pointer; }
-  button, a { transition: background var(--transition), border-color var(--transition), color var(--transition); }
-  button:hover:not(:disabled), .btn-sec:hover { border-color: var(--cyan); color: var(--cyan); }
-  button:disabled { opacity: .55; cursor: default; }
-  input, progress { accent-color: var(--cyan); }
-  .btn-primary { background: var(--cyan); border-color: var(--cyan); color: var(--bg-canvas); font-weight: 700; }
-  .btn-primary:hover:not(:disabled) { background: #a5f3fc; color: var(--bg-canvas); }
-  .btn-danger { color: var(--rose); }
-  .chrome, .title-wrap, .tabs, .toolbar, .pose-head, .viewer-bar, .legend, .feed-line {
-    display: flex; align-items: center; gap: 8px;
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  button, select, input { font-family: inherit; }
+
+  /* Header */
+  header {
+    position: sticky; top: 0; z-index: 30;
+    height: 60px;
+    padding: 0 20px;
+    background: rgba(2, 6, 23, 0.92);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
   }
-  .chrome {
-    min-height: 56px; justify-content: space-between; gap: 16px; padding: 0 20px;
-    background: var(--bg-surface); border-bottom: 1px solid var(--border);
+  .brand {
+    display: flex; align-items: center; gap: 10px; min-width: 0;
   }
-  .title-wrap, .toolbar, .viewer-bar, .legend, .feed-line { flex-wrap: wrap; }
-  .brand-icon { flex: none; width: 26px; color: var(--cyan); }
-  .tabs { gap: 2px; overflow-x: auto; }
-  .tabs button { white-space: nowrap; min-height: 55px; border: 0; border-radius: 0; background: none; color: var(--muted); border-bottom: 2px solid transparent; }
-  .tabs button[aria-current=step] { color: var(--cyan); border-color: var(--cyan); background: var(--bg-panel); }
-  .step, .mono, kbd, .sensor, .pill, output, .point-source, .coords { font-family: var(--font-mono); }
-  .step, kbd { color: var(--muted); }
-  kbd { font-size: 10px; border: 1px solid var(--border-strong); border-radius: 3px; padding: 1px 4px; }
-  .btn-primary kbd { color: inherit; border-color: currentColor; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; border: 1px solid var(--border); border-radius: 999px; padding: 2px 7px; color: var(--muted); }
-  .ok, .green { color: var(--green); }
-  .warn, .amber { color: var(--amber); }
-  .cyan { color: var(--cyan); }
-  .violet { color: var(--violet); }
-  .rose { color: var(--rose); }
-  .led::before { content: ""; width: 8px; height: 8px; background: currentColor; border-radius: 50%; display: inline-block; flex: none; }
-  main { max-width: 1800px; margin: auto; padding: 16px 20px 28px; }
-  .live-layout { display: grid; grid-template-columns: minmax(0, 7fr) minmax(310px, 3fr); gap: 16px; align-items: start; }
-  .stage, .instrument, .panel { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 8px; }
-  .stage { overflow: hidden; }
-  .stage > .toolbar, .feed-line, .legend { padding: 10px 12px; }
-  .stage > .toolbar { border-bottom: 1px solid var(--border); }
-  .segment { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 5px; }
-  .segment button { border: 0; border-radius: 0; min-height: 30px; }
-  .segment button + button { border-left: 1px solid var(--border); }
-  [aria-pressed=true] { color: var(--cyan); background: var(--bg-elevated); border-color: var(--cyan); }
-  .toggle { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
-  .dual-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
-  #live-views { position: relative; display: grid; gap: 1px; grid-template-columns: repeat(2, minmax(0, 1fr)); background: var(--border); }
-  #live-views[data-layout="0"], #live-views[data-layout="1"] { grid-template-columns: minmax(0, 1fr); }
-  #live-views[data-layout="0"] .cam-frame:nth-child(2),
-  #live-views[data-layout="1"] .cam-frame:nth-child(1) { display: none; }
-  .cam-frame { position: relative; background: #050a14; aspect-ratio: 16/9; width: 100%; min-width: 0; overflow: hidden; display: grid; place-items: center; }
-  .nir-view { min-height: clamp(245px, 43vh, 500px); }
-  .cam-frame img, .cam-frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-  .cam-frame img { display: none; }
-  .cam-frame canvas { pointer-events: none; }
-  .mirror img { transform: scaleX(-1); }
-  .reticle { position: absolute; inset: 9px; width: calc(100% - 18px); height: calc(100% - 18px); color: var(--border-strong); pointer-events: none; }
-  .sensor { position: absolute; top: 17px; left: 17px; background: #020617de; border: 1px solid var(--border); padding: 3px 6px; color: var(--muted); font-size: 11px; }
-  .cam-empty { color: var(--muted); text-align: center; padding: 36px 10px 10px; }
-  .cam-empty strong { display: block; color: var(--ink); font-size: 14px; margin-bottom: 4px; }
-  .single-guide { display: none; }
-  #live-views:not([data-layout=dual]) .single-guide { display: block; }
-  #live-views:not([data-layout=dual]) .dual-guide { display: none; }
-  .feed-line { justify-content: space-between; border-top: 1px solid var(--border); color: var(--muted); min-height: 40px; }
-  .feed-live { color: var(--cyan); }
-  .feed-live::before { animation: breathe 1.8s ease-in-out infinite; }
-  @keyframes breathe { 50% { opacity: .4; } }
-  .legend { border-top: 1px solid var(--border); gap: 6px 15px; color: var(--muted); font-size: 12px; }
-  .instrument > section, .instrument > details { padding: 12px 14px; }
-  .instrument > * + * { border-top: 1px solid var(--border); }
-  #nir-gate { display: flex; align-items: center; gap: 9px; font-size: 17px; font-weight: 700; }
-  #nir-reasons { margin: 5px 0 8px; }
-  #calib-jump { margin-bottom: 6px; }
-  details > summary { color: var(--muted); }
-  details > code { display: block; margin-top: 6px; overflow-wrap: anywhere; color: var(--muted); }
-  #target-map { display: block; width: 200px; height: 180px; margin: 2px auto 0; }
-  .anatomy { fill: none; stroke: var(--dim); stroke-width: 1.3; }
-  .target-node { cursor: pointer; outline: none; }
-  .target-node .hit { fill: transparent; }
-  .target-node .marker { fill: var(--bg-elevated); stroke: var(--muted); stroke-width: 1.4; }
-  .target-node:hover .marker, .target-node:focus-visible .marker, .target-node[aria-pressed=true] .marker { fill: var(--cyan); stroke: var(--cyan); }
-  .target-node .ring { fill: none; stroke: var(--cyan); opacity: 0; }
-  .target-node[aria-pressed=true] .ring { opacity: 1; animation: breathe 1.8s ease-in-out infinite; }
-  .target-node text { fill: var(--muted); font-size: 10px; text-anchor: middle; }
-  .target-node[aria-pressed=true] text, .target-node:focus-visible text { fill: var(--cyan); }
-  #target-hint { min-height: 20px; text-align: center; font-size: 12px; }
-  #nir-targets { display: flex; flex-wrap: wrap; gap: 4px; margin: 7px 0; }
-  #nir-targets button { min-height: 28px; border-radius: 999px; padding: 3px 7px; font-size: 11px; }
-  #nir-config-msg { color: var(--rose); }
-  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--border); margin: 7px 0 0; }
-  .metrics > div { background: var(--bg-panel); padding: 7px; min-width: 0; }
-  dt { color: var(--muted); font-size: 11px; }
-  dd { margin: 2px 0 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
-  .point-list { max-height: 300px; overflow: auto; margin-top: 8px; }
-  table { width: 100%; border-collapse: collapse; font-size: 11px; text-align: left; }
-  th, td { padding: 5px 3px; border-bottom: 1px solid var(--border); }
-  tbody tr:hover, tbody tr:focus-visible { background: var(--bg-elevated); }
-  th { color: var(--muted); font-weight: 500; }
-  .point-source, .coords { font-size: 10px; }
-  .page-heading { margin: 4px 0 14px; }
-  .panel { padding: 14px; margin-bottom: 12px; }
-  .panel p, .panel .toolbar, .panel .dual-grid, .viewer-bar { margin-top: 8px; }
-  .wizard { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,2fr); gap: 12px; align-items: start; }
-  .wizard .capture { grid-column: 2; grid-row: span 2; }
-  .wizard .panel { margin: 0; }
-  progress { width: min(100%, 210px); }
-  .status-box { margin: 8px 0; color: var(--muted); overflow-wrap: anywhere; }
-  .pose-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; margin: 12px 0; border-block: 1px solid var(--border); }
-  .pose-card { min-width: 0; padding: 10px; border-inline-end: 1px solid var(--border); }
-  .pose-card:last-child { border-inline-end: 0; }
-  .pose-head { justify-content: space-between; flex-wrap: wrap; }
-  .pose-title { font-weight: 700; }
-  .pose-desc, .thumb-box { color: var(--muted); font-size: 12px; }
-  .thumb-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin: 8px 0; }
-  .thumb-box { display: grid; place-items: center; aspect-ratio: 16/10; background: var(--bg-canvas); }
-  .thumb-box img { display: block; width: 100%; }
-  #viewer-frame { width: 100%; height: clamp(360px, 65vh, 800px); border: 1px solid var(--border); margin-top: 10px; }
-  #viewer-frame:fullscreen { height: 100%; }
-  .track-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  @media (max-width: 1020px) { .chrome { flex-wrap: wrap; gap: 0; padding-top: 8px; } }
-  @media (max-width: 1000px) {
-    .live-layout, .wizard { grid-template-columns: 1fr; }
-    .wizard .capture { grid-column: auto; grid-row: auto; }
-    .pose-grid { grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); }
+  .brand-mark {
+    width: 28px; height: 28px; border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--panel);
+    display: grid; place-items: center; flex-shrink: 0;
   }
-  @media (max-width: 570px) {
-    main { padding: 10px; }
-    .chrome { padding-inline: 10px; }
-    .tabs { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: visible; }
-    .tabs button { min-height: 38px; padding-inline: 4px; text-align: left; }
-    .segment { max-width: 100%; }
-    .segment button { white-space: nowrap; }
-    #live-views { grid-template-columns: 1fr; }
-    .nir-view { min-height: 200px; }
-    .track-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    select { max-width: 100%; }
+  .brand h1 {
+    margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
+  .conn-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted); font-size: 11px;
+    font-family: var(--font-mono);
+  }
+  .led {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--dim); flex-shrink: 0;
+  }
+  .led.green { background: var(--green); box-shadow: 0 0 8px rgba(52, 211, 153, 0.65); }
+  .led.amber { background: var(--amber); box-shadow: 0 0 8px rgba(251, 191, 36, 0.55); }
+  .led.rose { background: var(--rose); box-shadow: 0 0 8px rgba(251, 113, 133, 0.65); }
+  .led.cyan { background: var(--cyan); box-shadow: 0 0 8px rgba(34, 211, 238, 0.7); }
+
+  /* 3-Step Guided Stepper */
+  .stepper {
+    display: flex; align-items: center; gap: 6px;
+  }
+  .step-btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 7px 14px; border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface); color: var(--muted);
+    font-size: 13px; font-weight: 500; cursor: pointer;
+    transition: border-color 160ms var(--ease), background 160ms var(--ease), color 160ms var(--ease);
+  }
+  .step-btn:hover { border-color: var(--border-strong); color: var(--ink); }
+  .step-btn.active {
+    border-color: var(--cyan);
+    background: rgba(34, 211, 238, 0.12);
+    color: var(--ink);
+  }
+  .step-btn.done .step-num {
+    background: rgba(52, 211, 153, 0.2);
+    color: var(--green);
+    border-color: rgba(52, 211, 153, 0.5);
+  }
+  .step-num {
+    width: 20px; height: 20px; border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    display: grid; place-items: center;
+    font-size: 11px; font-family: var(--font-mono); font-weight: 700;
+  }
+  .step-btn.active .step-num {
+    background: var(--cyan); color: #020617; border-color: var(--cyan);
+  }
+  .step-sep { width: 16px; height: 1px; background: var(--border); }
+
+  .hdr-right { display: flex; align-items: center; gap: 8px; }
+  .btn-ghost {
+    padding: 6px 11px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border); background: transparent;
+    color: var(--muted); font-size: 12px; cursor: pointer;
+    transition: all 160ms var(--ease);
+  }
+  .btn-ghost:hover, .btn-ghost.active {
+    border-color: var(--border-strong); color: var(--ink); background: var(--panel);
+  }
+
+  /* Main Stage */
+  main { max-width: 1600px; margin: 0 auto; padding: 18px 20px 32px; }
+  .wizard-shell {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 370px;
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 1120px) {
+    .wizard-shell { grid-template-columns: 1fr; }
+  }
+
+  /* Left Video Stage */
+  .stage {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+  .stage-bar {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    background: var(--panel);
+  }
+  .stage-bar-left, .stage-bar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .live-badge {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-size: 12px; color: var(--muted); font-family: var(--font-mono);
+  }
+  .seg-group {
+    display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm);
+    overflow: hidden; background: var(--canvas);
+  }
+  .seg-btn {
+    border: 0; background: transparent; color: var(--muted);
+    padding: 5px 10px; font-size: 12px; cursor: pointer;
+    transition: all 140ms var(--ease);
+  }
+  .seg-btn + .seg-btn { border-left: 1px solid var(--border); }
+  .seg-btn.active { background: var(--elevated); color: var(--ink); }
+  .toggle-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 9px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border); background: var(--canvas);
+    color: var(--muted); font-size: 12px; cursor: pointer; user-select: none;
+  }
+  .toggle-pill input { accent-color: var(--cyan); margin: 0; }
+  .toggle-pill:hover { border-color: var(--border-strong); color: var(--ink); }
+
+  .cam-grid {
+    padding: 14px;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
+  }
+  .cam-grid.solo-0 { grid-template-columns: 1fr; }
+  .cam-grid.solo-0 .cam-box[data-cam="1"] { display: none; }
+  .cam-grid.solo-1 { grid-template-columns: 1fr; }
+  .cam-grid.solo-1 .cam-box[data-cam="0"] { display: none; }
+
+  .cam-box {
+    position: relative;
+    background: #030712;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    display: grid; place-items: center;
+  }
+  .cam-box.flash { border-color: var(--green); box-shadow: inset 0 0 0 2px var(--green); }
+  .cam-box img {
+    width: 100%; height: 100%; object-fit: contain; display: none;
+  }
+  .cam-box.mirrored img { transform: scaleX(-1); }
+  .cam-box canvas {
+    position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+  }
+  .cam-tag {
+    position: absolute; top: 8px; left: 8px; z-index: 2;
+    padding: 3px 8px; border-radius: 4px;
+    background: rgba(2, 6, 23, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    font-family: var(--font-mono); font-size: 11px; color: var(--ink);
+  }
+  .cam-corner-tag {
+    position: absolute; top: 8px; right: 8px; z-index: 2;
+    padding: 3px 8px; border-radius: 4px;
+    background: rgba(2, 6, 23, 0.78);
+    border: 1px solid rgba(52, 211, 153, 0.35);
+    font-family: var(--font-mono); font-size: 11px; color: var(--green);
+    display: none;
+  }
+  .cam-empty {
+    text-align: center; padding: 20px; color: var(--dim); font-size: 13px;
+  }
+  .cam-empty strong { display: block; color: var(--muted); margin-bottom: 4px; font-weight: 500; }
+
+  .legend-strip {
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    font-size: 12px; color: var(--muted);
+    background: var(--panel);
+  }
+  .legend-items { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .lg { display: inline-flex; align-items: center; gap: 6px; }
+  .lg i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+  /* Right Guided Rail */
+  .rail {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .step-panel { display: none; flex-direction: column; gap: 14px; }
+  .step-panel.active { display: flex; }
+
+  .rail-title {
+    margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em;
+  }
+  .rail-desc {
+    margin: 4px 0 0; font-size: 13px; color: var(--muted); line-height: 1.55;
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    padding: 10px 16px; border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    font-size: 13px; font-weight: 600; cursor: pointer;
+    text-decoration: none;
+    transition: all 150ms var(--ease);
+  }
+  .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn-lg { width: 100%; padding: 12px 16px; font-size: 14px; }
+  .btn-cyan { background: var(--cyan); color: #020617; }
+  .btn-cyan:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn-green { background: var(--green); color: #020617; }
+  .btn-green:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn-rose { background: rgba(251, 113, 133, 0.16); color: var(--rose); border-color: rgba(251, 113, 133, 0.45); }
+  .btn-rose:hover:not(:disabled) { background: rgba(251, 113, 133, 0.25); }
+  .btn-sub { background: var(--panel); color: var(--ink); border-color: var(--border-strong); }
+  .btn-sub:hover:not(:disabled) { background: var(--elevated); }
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn-row > .btn { flex: 1; }
+
+  /* Checklist & Info Boxes */
+  .notice {
+    padding: 12px 13px; border-radius: var(--radius-md);
+    border: 1px solid var(--border); background: var(--panel);
+    font-size: 13px; color: var(--muted);
+  }
+  .notice.ok { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.08); color: #d1fae5; }
+  .notice.warn { border-color: rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.08); color: #fef3c7; }
+  .notice.danger { border-color: rgba(251, 113, 133, 0.5); background: rgba(251, 113, 133, 0.1); color: #ffe4e6; }
+  .notice strong { display: block; color: var(--ink); margin-bottom: 3px; font-size: 13px; }
+
+  .checklist { display: flex; flex-direction: column; gap: 8px; }
+  .chk-row {
+    display: flex; align-items: center; gap: 9px;
+    padding: 9px 11px; border-radius: var(--radius-sm);
+    background: var(--panel); border: 1px solid var(--border);
+    font-size: 13px; color: var(--muted);
+  }
+  .chk-row.ok { border-color: rgba(52, 211, 153, 0.4); color: var(--ink); }
+  .chk-icon {
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    display: grid; place-items: center;
+    font-size: 11px; font-family: var(--font-mono); color: var(--dim); flex-shrink: 0;
+  }
+  .chk-row.ok .chk-icon { background: var(--green); color: #020617; border-color: var(--green); font-weight: 700; }
+
+  /* Calibration Stepper Details */
+  .calib-rule {
+    padding: 11px 12px; border-radius: var(--radius-md);
+    border: 1px solid var(--border); background: var(--panel);
+    font-size: 12.5px; color: var(--muted); line-height: 1.6;
+  }
+  .calib-rule b { color: var(--ink); }
+  .prog-head {
+    display: flex; align-items: baseline; justify-content: space-between;
+    font-size: 12px; color: var(--muted); margin-bottom: 6px;
+  }
+  .prog-track {
+    height: 8px; border-radius: 999px; background: var(--canvas);
+    border: 1px solid var(--border); overflow: hidden;
+  }
+  .prog-fill {
+    height: 100%; width: 0%; background: var(--cyan);
+    transition: width 200ms var(--ease), background 200ms var(--ease);
+  }
+  .prog-fill.ready { background: var(--green); }
+  .pose-cue {
+    padding: 10px 12px; border-radius: var(--radius-sm);
+    background: rgba(34, 211, 238, 0.08);
+    border: 1px solid rgba(34, 211, 238, 0.3);
+    font-size: 12.5px; color: var(--ink);
+  }
+  .pose-cue small { display: block; color: var(--cyan); font-family: var(--font-mono); font-size: 11px; margin-bottom: 2px; }
+
+  /* Interactive Anatomical Target SVG */
+  .target-box {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 12px;
+  }
+  .target-head {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;
+    font-size: 12px; color: var(--muted);
+  }
+  .target-svg-wrap { display: flex; justify-content: center; margin-bottom: 10px; }
+  .target-svg { width: 210px; height: 185px; overflow: visible; }
+  .target-node { cursor: pointer; transition: transform 140ms var(--ease); transform-box: fill-box; transform-origin: center; }
+  .target-node:hover { transform: scale(1.18); }
+  .target-node circle.core { fill: var(--elevated); stroke: var(--muted); stroke-width: 1.5; }
+  .target-node.active circle.core { fill: var(--cyan); stroke: #020617; stroke-width: 1.5; }
+  .target-node circle.halo { fill: transparent; stroke: transparent; stroke-width: 1.5; }
+  .target-node.active circle.halo { stroke: rgba(34, 211, 238, 0.55); }
+  .target-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .t-pill {
+    padding: 4px 8px; border-radius: 5px;
+    border: 1px solid var(--border); background: var(--canvas);
+    color: var(--muted); font-size: 11.5px; cursor: pointer;
+    transition: all 140ms var(--ease);
+  }
+  .t-pill:hover { border-color: var(--border-strong); color: var(--ink); }
+  .t-pill.active { border-color: var(--cyan); background: rgba(34, 211, 238, 0.14); color: var(--ink); }
+
+  /* Telemetry 2x2 */
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .metric {
+    padding: 9px 10px; border-radius: var(--radius-sm);
+    background: var(--panel); border: 1px solid var(--border);
+  }
+  .metric span { display: block; font-size: 11px; color: var(--dim); margin-bottom: 2px; }
+  .metric strong { font-family: var(--font-mono); font-size: 14px; color: var(--ink); }
+
+  /* Collapsible details */
+  details {
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--panel); overflow: hidden;
+  }
+  summary {
+    padding: 9px 11px; cursor: pointer; font-size: 12px; color: var(--muted);
+    user-select: none; list-style: none;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary:hover { color: var(--ink); }
+  .details-body { padding: 0 11px 11px; border-top: 1px solid var(--border); }
+  .coord-list { max-height: 220px; overflow-y: auto; margin-top: 8px; }
+  .coord-row {
+    display: grid; grid-template-columns: 36px 1fr 56px 110px;
+    gap: 6px; padding: 4px 5px; border-radius: 4px;
+    font-size: 11px; align-items: center; cursor: default;
+  }
+  .coord-row:hover { background: var(--elevated); }
+
+  /* Engineer Drawer / Page */
+  .eng-page { display: none; flex-direction: column; gap: 16px; }
+  .eng-page.active { display: flex; }
+  .wizard-shell.hidden { display: none; }
+  .eng-tabs { display: flex; gap: 8px; }
+  .eng-sub { display: none; flex-direction: column; gap: 12px; }
+  .eng-sub.active { display: flex; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius-md); padding: 14px;
+  }
+  .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .toolbar select, .toolbar input[type="text"] {
+    background: var(--canvas); color: var(--ink);
+    border: 1px solid var(--border-strong); border-radius: 6px;
+    padding: 6px 9px; font-size: 13px;
+  }
+  .pose-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+  .pose-card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius-md); padding: 12px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .pose-card.done { border-color: rgba(52, 211, 153, 0.5); }
+  .pose-thumbs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .pose-thumb {
+    aspect-ratio: 16/9; background: var(--canvas); border-radius: 5px;
+    overflow: hidden; display: grid; place-items: center; font-size: 11px; color: var(--dim);
+  }
+  .pose-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  #viewer-frame {
+    width: 100%; height: 68vh; border: 1px solid var(--border);
+    border-radius: var(--radius-md); background: #020617;
+  }
+  .dual-mini { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
   @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after { animation: none !important; transition: none !important; }
+    * { transition: none !important; animation: none !important; }
   }
 </style>
 </head>
 <body>
-<header class="chrome">
-  <div class="title-wrap">
-    <svg class="brand-icon" viewBox="0 0 30 20" fill="none" stroke="currentColor" aria-hidden="true">
-      <rect x="1" y="2" width="28" height="16" rx="3"/><circle cx="8" cy="10" r="3.5"/>
-      <circle cx="22" cy="10" r="3.5"/><path d="M12 10h6"/>
-    </svg>
+<header>
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+        <circle cx="5" cy="8" r="3.2" stroke="#22D3EE" stroke-width="1.5"/>
+        <circle cx="11" cy="8" r="3.2" stroke="#34D399" stroke-width="1.5"/>
+      </svg>
+    </div>
     <h1>DualVision 实拍双目 3D 扫描工作台</h1>
-    <span id="hdr-transport" class="pill">连接中</span>
-    <span id="hdr-calib" class="pill led warn">未标定 · 预览</span>
+    <span class="conn-chip"><i id="hdr-led" class="led"></i><span id="hdr-transport">连接中</span></span>
+    <span class="conn-chip"><i id="hdr-calib-led" class="led amber"></i><span id="hdr-calib">未标定</span></span>
   </div>
-  <nav class="tabs" aria-label="工作步骤">
-    <button data-page="live" aria-current="step"><span class="step">01</span> 实时追踪</button>
-    <button data-page="calib"><span class="step">02</span> 双目标定 <span class="pill" id="calib-nav-count">0/10</span></button>
-    <button data-page="scan"><span class="step">03</span> 3D 扫描与查看</button>
-    <button data-page="track"><span class="step">04</span> 仿真与部署</button>
+
+  <nav class="stepper" aria-label="三步操作向导">
+    <button class="step-btn active" id="step-tab-1" data-step="1"><span class="step-num">1</span>开镜头看画面</button>
+    <span class="step-sep"></span>
+    <button class="step-btn" id="step-tab-2" data-step="2"><span class="step-num">2</span>扫标定板解锁 3D</button>
+    <span class="step-sep"></span>
+    <button class="step-btn" id="step-tab-3" data-step="3"><span class="step-num">3</span>实时 25 点与安全球</button>
   </nav>
+
+  <div class="hdr-right">
+    <button class="btn-ghost" id="btn-eng-toggle">工程师工具</button>
+  </div>
 </header>
+
 <main>
-  <section id="page-live" class="tab-page" aria-label="实时追踪">
-    <div class="live-layout">
-      <div class="stage">
-        <div class="toolbar">
-          <button class="btn-primary" id="btn-live-toggle"><span>开启实时双摄</span> <kbd>Space</kbd></button>
-          <div class="segment" role="group" aria-label="取景布局">
-            <button data-layout="dual" aria-pressed="true">双目并排</button><button data-layout="0" aria-pressed="false">Cam0 主屏</button><button data-layout="1" aria-pressed="false">Cam1 主屏</button>
-          </div>
-          <label class="toggle"><input type="checkbox" id="nir-mirror">镜像 <kbd>M</kbd></label>
-          <label class="toggle"><input type="checkbox" id="nir-labels" checked>点号 <kbd>L</kbd></label>
-          <label class="toggle"><input type="checkbox" id="nir-bones" checked>骨架</label>
-          <label>平滑度 <select id="nir-smoothing"><option value="smooth">稳定</option><option value="balanced" selected>均衡</option><option value="fast">灵敏</option></select></label>
-          <button id="btn-preview">单帧抓拍</button>
+  <!-- Primary 3-Step Guided Wizard -->
+  <section id="wizard-shell" class="wizard-shell">
+    <!-- Persistent Shared Dual-Camera Stage -->
+    <div class="stage">
+      <div class="stage-bar">
+        <div class="stage-bar-left">
+          <span class="live-badge"><i id="live-led" class="led"></i><span id="live-stage-text">双摄待机</span></span>
+          <span class="live-badge" id="feed-stats">— fps · 同步 — ms</span>
         </div>
-        <div id="live-views" data-layout="dual">
-          <div class="cam-frame nir-view">
-            <img id="preview-img-0" alt="左目视频">
-            <canvas id="nir-canvas-0" aria-hidden="true"></canvas>
-            <svg class="reticle" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 5V0H4 M96 0H100V5 M100 95V100H96 M4 100H0V95" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
-            </svg>
-            <span class="sensor">CAM0 · SC530AI 2880×1616</span>
-            <div class="cam-empty" id="preview-empty-0">
-              <div class="dual-guide"><strong>01　对着双摄坐好</strong>面朝镜头，距离约 50 cm</div>
-              <div class="single-guide"><strong>01　对着双摄坐好 · 约 50 cm</strong>02　点击上方按钮或按空格键开启双摄</div>
-            </div>
+        <div class="stage-bar-right">
+          <div class="seg-group" role="group" aria-label="画面布局">
+            <button class="seg-btn active" data-layout="dual">双目</button>
+            <button class="seg-btn" data-layout="solo-0">左目</button>
+            <button class="seg-btn" data-layout="solo-1">右目</button>
           </div>
-          <div class="cam-frame nir-view">
-            <img id="preview-img-1" alt="右目视频">
-            <canvas id="nir-canvas-1" aria-hidden="true"></canvas>
-            <svg class="reticle" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 5V0H4 M96 0H100V5 M100 95V100H96 M4 100H0V95" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
-            </svg>
-            <span class="sensor">CAM1 · GC2093 1920×1080</span>
-            <div class="cam-empty" id="preview-empty-1">
-              <div class="dual-guide"><strong>02　开启实时双摄</strong>点击上方按钮或按空格键</div>
-              <div class="single-guide"><strong>01　对着双摄坐好 · 约 50 cm</strong>02　点击上方按钮或按空格键开启双摄</div>
-            </div>
-          </div>
-        </div>
-        <div class="feed-line"><span id="live-message" role="status">双摄待机</span><span id="feed-stats" class="pill led">— fps · — ms</span></div>
-        <div class="legend" aria-label="叠加图例">
-          <span class="led cyan">眼鼻核心 P0–P8</span><span class="led green">口颊 P9–P14</span>
-          <span class="led amber">双耳 P15–P18</span><span class="led violet">颈部 P19–P24</span>
-          <span>◌ 3D 模板回填</span><span class="rose">× 红光过曝抑权</span>
+          <label class="toggle-pill"><input type="checkbox" id="nir-mirror" /> 镜像</label>
+          <label class="toggle-pill"><input type="checkbox" id="nir-labels" checked /> 点号</label>
+          <button class="btn btn-sub" id="btn-top-live" style="padding:5px 12px; font-size:12px;">开启双摄</button>
         </div>
       </div>
-      <aside class="instrument" aria-label="光学诊断">
-        <section>
-          <div id="nir-gate" class="led rose" role="status">安全断光 · 已锁定</div>
-          <p id="nir-reasons">正在读取标定状态。</p>
-          <button data-jump="calib" id="calib-jump">去完成双目标定 →</button>
-          <details><summary>工程熔断码</summary><code id="nir-codes">—</code></details>
-        </section>
-        <section>
-          <h3>诊断靶区</h3>
-          <svg id="target-map" viewBox="0 0 200 180" role="group" aria-label="正面解剖示意图，左右以被摄者为准">
-            <g class="anatomy" aria-hidden="true">
-              <path d="M57 74C48 17 77 8 100 8s52 9 43 66l-5 26c-3 16-25 31-38 31s-35-15-38-31z"/>
-              <path d="M57 72c-19-15-22 20 5 27m81-27c19-15 22 20-5 27M77 121v25l-13 13-30 12m89-50v25l13 13 30 12M77 146l23 24 23-24"/>
-              <path d="M68 65q11-9 22 0m20 0q11-9 22 0M99 67l-6 20 7 4 7-4m-26 23q19-9 38 0-19 12-38 0"/>
-            </g>
-            <g id="target-hotspots"></g>
-          </svg>
-          <p id="target-hint"></p>
-          <div id="nir-targets" role="group" aria-label="靶区快捷选择"></div>
-          <label>光斑直径 <select id="nir-spot"><option value="25">5 cm 标称</option><option value="15">3 cm 聚焦</option></select></label>
-          <p id="nir-config-msg" role="status"></p>
-        </section>
-        <section><h3>光学遥测</h3><dl id="nir-telemetry" class="metrics"></dl></section>
-        <details id="point-drawer">
-          <summary>25 点坐标证据</summary>
-          <div class="toolbar">
-            <label>分区 <select id="point-filter"><option value="all">全部</option><option value="0">眼鼻</option><option value="1">口颊</option><option value="2">双耳</option><option value="3">颈部</option></select></label>
+
+      <div id="cam-grid" class="cam-grid">
+        <div class="cam-box" id="cam-box-0" data-cam="0">
+          <span class="cam-tag">CAM0 · SC530AI</span>
+          <span class="cam-corner-tag" id="corner-tag-0">角点 0</span>
+          <img id="preview-img-0" alt="cam0 live" />
+          <canvas id="nir-canvas-0" aria-hidden="true"></canvas>
+          <div class="cam-empty" id="preview-empty-0">
+            <strong>左目摄像头待机</strong>
+            点击右侧「开启实时双摄」即可看到画面
           </div>
-          <div class="point-list"><table><thead><tr><th scope="col">特征点</th><th scope="col">来源</th><th scope="col">X / Y / Z (mm)</th></tr></thead><tbody id="nir-points"></tbody></table></div>
+        </div>
+        <div class="cam-box" id="cam-box-1" data-cam="1">
+          <span class="cam-tag">CAM1 · GC2093</span>
+          <span class="cam-corner-tag" id="corner-tag-1">角点 0</span>
+          <img id="preview-img-1" alt="cam1 live" />
+          <canvas id="nir-canvas-1" aria-hidden="true"></canvas>
+          <div class="cam-empty" id="preview-empty-1">
+            <strong>右目摄像头待机</strong>
+            两路画面会同步启动并实时叠加标注
+          </div>
+        </div>
+      </div>
+
+      <div class="legend-strip">
+        <div class="legend-items">
+          <span class="lg"><i style="background:var(--cyan)"></i>眼鼻 P0–P8</span>
+          <span class="lg"><i style="background:var(--green)"></i>口颊 P9–P14</span>
+          <span class="lg"><i style="background:var(--amber)"></i>双耳 P15–P18</span>
+          <span class="lg"><i style="background:var(--violet)"></i>颈部 P19–P24</span>
+          <span class="lg"><i style="background:transparent;border:1.5px dashed var(--cyan)"></i>3D 遮挡回填</span>
+        </div>
+        <span class="mono" style="font-size:11px; color:var(--dim);">Space 启停 · M 镜像 · L 点号</span>
+      </div>
+    </div>
+
+    <!-- Right-hand Step-by-Step Guided Panel -->
+    <aside class="rail">
+      <!-- STEP 1 -->
+      <div id="step-panel-1" class="step-panel active">
+        <div>
+          <h2 class="rail-title">第 1 步：打开双摄，确认画面</h2>
+          <p class="rail-desc">坐在两颗摄像头正前方约 50 cm 处，先打开实时画面确认左右两个镜头都能清晰、正立拍到你的脸。</p>
+        </div>
+
+        <button class="btn btn-lg btn-cyan" id="btn-live-toggle">开启实时双摄</button>
+
+        <div id="live-message" class="notice">
+          <strong>等待启动</strong>
+          点击上方按钮，约 3 秒后会出现有线直连实时画面（可持续运行 1 小时不中断）。
+        </div>
+
+        <div class="checklist">
+          <div class="chk-row" id="chk-stream"><span class="chk-icon">1</span>实时双路视频已连通</div>
+          <div class="chk-row" id="chk-face0"><span class="chk-icon">2</span>左目（广角）已识别到人脸</div>
+          <div class="chk-row" id="chk-face1"><span class="chk-icon">3</span>右目（特写）已识别到人脸</div>
+        </div>
+
+        <button class="btn btn-lg btn-green" id="btn-go-step2">画面没问题，进入第 2 步：扫标定板 →</button>
+        <button class="btn btn-sub" id="btn-skip-to-3" style="width:100%;">跳过标定，先看 2D 25 点追踪</button>
+      </div>
+
+      <!-- STEP 2 -->
+      <div id="step-panel-2" class="step-panel">
+        <div>
+          <h2 class="rail-title">第 2 步：扫标定板（解锁 3D）</h2>
+          <p class="rail-desc">只需要做一次！把棋盘格举在两颗镜头前换几个角度，系统就能算出两颗镜头的精确距离与夹角，从而解锁真实 3D 坐标与眼部安全球。</p>
+        </div>
+
+        <div class="calib-rule">
+          <b>操作规则（30 秒搞定）：</b><br />
+          1. 点下方按钮打开棋盘格（A4 打印，或用 iPad / 手机横屏满屏打开）；<br />
+          2. 举在双摄中间（距镜头约 40–60 cm），看到画面里出现<b>绿色小圆点</b>且提示「共视 ≥ 6」就能拍；<br />
+          3. 换 8~10 个不同倾斜角度拍完后，点最下方绿色按钮一键算完。
+        </div>
+
+        <a class="btn btn-sub" href="/api/charuco.pdf" target="_blank" style="width:100%;">① 打开 A4 棋盘格标定板（PDF）</a>
+
+        <div>
+          <div class="prog-head">
+            <span>采集进度（满 3 组可算，建议 8~10 组）</span>
+            <strong class="mono" style="color:var(--ink);"><span id="calib-count">0</span> / 10</strong>
+          </div>
+          <div class="prog-track"><div class="prog-fill" id="calib-prog-fill"></div></div>
+        </div>
+
+        <div class="pose-cue" id="calib-pose-cue">
+          <small>当前建议动作</small>
+          <span id="calib-pose-text">第 1 组：把标定板正对镜头，放在左右画面都能看到的位置</span>
+        </div>
+
+        <div id="calib-live-banner" class="notice">
+          <strong id="calib-corners">等待检测棋盘格...</strong>
+          <span id="calib-msg">请先保持双摄开启，并将棋盘格举到镜头前</span>
+        </div>
+
+        <button class="btn btn-lg btn-cyan" id="btn-calib-cap">② 拍下当前角度（0.05 秒瞬拍）</button>
+
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+          <label class="toggle-pill"><input type="checkbox" id="chk-auto-calib" checked /> 稳住自动连拍</label>
+          <div style="display:flex; gap:6px;">
+            <button class="btn-ghost" id="btn-calib-undo">撤销</button>
+            <button class="btn-ghost" id="btn-calib-clear">清空</button>
+          </div>
+        </div>
+
+        <button class="btn btn-lg btn-green" id="btn-calib-run" disabled>③ 一键计算双目标定</button>
+        <button class="btn btn-sub" id="btn-calib-done-next" style="width:100%; display:none;">进入第 3 步：体验真实 3D 25 点追踪 →</button>
+      </div>
+
+      <!-- STEP 3 -->
+      <div id="step-panel-3" class="step-panel">
+        <div>
+          <h2 class="rail-title">第 3 步：实时 25 点与眼部安全</h2>
+          <p class="rail-desc">直接点击下方解剖图切换目标部位，画面中会实时显示 25 个特征点、眼部安全球保护罩与瞄准方向。</p>
+        </div>
+
+        <div id="nir-status-card" class="notice danger">
+          <strong id="nir-gate">安全锁已开启（等待双目画面）</strong>
+          <div id="nir-human-reason">请点击上方「开启双摄」开始追踪。</div>
+          <button class="btn btn-sub" id="btn-quick-calib" style="margin-top:8px; padding:6px 10px; font-size:12px; display:none;">去第 2 步完成双目标定 →</button>
+        </div>
+
+        <div class="target-box">
+          <div class="target-head">
+            <span>点击部位选择靶区</span>
+            <strong id="nir-target-label" style="color:var(--cyan);">左法令纹</strong>
+          </div>
+          <div class="target-svg-wrap">
+            <svg class="target-svg" viewBox="0 0 210 185" aria-label="交互式面部双耳颈部靶区图">
+              <!-- Stylized minimal head, ears, neck outline -->
+              <path d="M62 66 C62 28, 148 28, 148 66 C148 102, 134 128, 105 132 C76 128, 62 102, 62 66 Z" fill="#0b1120" stroke="#334155" stroke-width="1.5"/>
+              <path d="M60 66 C50 66, 48 92, 60 94" fill="none" stroke="#475569" stroke-width="1.5"/>
+              <path d="M150 66 C160 66, 162 92, 150 94" fill="none" stroke="#475569" stroke-width="1.5"/>
+              <path d="M84 126 L78 164 M126 126 L132 164 M56 172 Q105 156 154 172" fill="none" stroke="#334155" stroke-width="1.5"/>
+              <!-- Eyes keepout guide -->
+              <ellipse cx="86" cy="68" rx="11" ry="6" fill="rgba(34,211,238,0.10)" stroke="#22D3EE" stroke-width="1" stroke-dasharray="2 2"/>
+              <ellipse cx="124" cy="68" rx="11" ry="6" fill="rgba(34,211,238,0.10)" stroke="#22D3EE" stroke-width="1" stroke-dasharray="2 2"/>
+              <path d="M105 64 L105 88 M93 106 Q105 111 117 106" fill="none" stroke="#475569" stroke-width="1.2"/>
+              <!-- Clickable anatomical targets (note: subject's left is on viewer's right) -->
+              <g class="target-node active" data-target="1"><circle class="halo" cx="120" cy="96" r="11"/><circle class="core" cx="120" cy="96" r="6"/><title>左法令纹</title></g>
+              <g class="target-node" data-target="2"><circle class="halo" cx="90" cy="96" r="11"/><circle class="core" cx="90" cy="96" r="6"/><title>右法令纹</title></g>
+              <g class="target-node" data-target="3"><circle class="halo" cx="121" cy="109" r="10"/><circle class="core" cx="121" cy="109" r="5.5"/><title>左嘴角</title></g>
+              <g class="target-node" data-target="4"><circle class="halo" cx="89" cy="109" r="10"/><circle class="core" cx="89" cy="109" r="5.5"/><title>右嘴角</title></g>
+              <g class="target-node" data-target="5"><circle class="halo" cx="156" cy="80" r="11"/><circle class="core" cx="156" cy="80" r="6"/><title>左耳</title></g>
+              <g class="target-node" data-target="6"><circle class="halo" cx="54" cy="80" r="11"/><circle class="core" cx="54" cy="80" r="6"/><title>右耳</title></g>
+              <g class="target-node" data-target="7"><circle class="halo" cx="105" cy="150" r="11"/><circle class="core" cx="105" cy="150" r="6"/><title>正颈</title></g>
+              <g class="target-node" data-target="8"><circle class="halo" cx="128" cy="147" r="10"/><circle class="core" cx="128" cy="147" r="5.5"/><title>左颈</title></g>
+              <g class="target-node" data-target="9"><circle class="halo" cx="82" cy="147" r="10"/><circle class="core" cx="82" cy="147" r="5.5"/><title>右颈</title></g>
+            </svg>
+          </div>
+          <div id="nir-targets" class="target-pills"></div>
+        </div>
+
+        <div class="btn-row" style="align-items:center;">
+          <label class="toggle-pill" style="flex:1; justify-content:space-between;">
+            光斑
+            <select id="nir-spot" style="background:transparent;color:var(--ink);border:0;font-size:12px;">
+              <option value="25">5 cm</option>
+              <option value="15">3 cm</option>
+            </select>
+          </label>
+          <label class="toggle-pill" style="flex:1; justify-content:space-between;">
+            丝滑度
+            <select id="nir-smoothing" style="background:transparent;color:var(--ink);border:0;font-size:12px;">
+              <option value="balanced">均衡</option>
+              <option value="smooth">更稳</option>
+              <option value="fast">更快</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="metrics">
+          <div class="metric"><span>视频 / 追踪</span><strong id="m-fps">— / —</strong></div>
+          <div class="metric"><span>头骨 3D 共视</span><strong id="m-common">0 / 19</strong></div>
+          <div class="metric"><span>重投影误差</span><strong id="m-rmse">— px</strong></div>
+          <div class="metric"><span>安全球 / 入射角</span><strong id="m-safe">—</strong></div>
+        </div>
+
+        <details id="details-coords">
+          <summary><span>查看 25 点 3D 坐标（mm）</span><span class="mono" style="font-size:11px;">展开</span></summary>
+          <div class="details-body"><div id="nir-points" class="coord-list"></div></div>
         </details>
-      </aside>
-    </div>
-  </section>
-  <section id="page-calib" class="tab-page" hidden>
-    <div class="page-heading"><h2>双目标定</h2><p>让左右镜头对齐，把画面中的位置换算为真实毫米坐标。</p></div>
-    <div class="wizard">
-      <section class="panel">
-        <h3><span class="step">01</span> 准备标定板</h3>
-        <p>打印 A4 标定板或用平板全屏打开，保持平整。</p>
-        <div class="toolbar"><a class="btn-sec" href="/api/charuco.pdf" target="_blank" rel="noopener">打开 ChArUco PDF ↗</a></div>
-      </section>
-      <section class="panel capture" id="calib-capture">
-        <h3><span class="step">02</span> 多角度采集</h3>
-        <p>把标定板放在双目都看得见的位置，每次改变距离或倾角。至少需要 6 个共视角点。</p>
-        <div class="toolbar"><progress id="calib-progress" max="12" value="0" aria-label="标定采集进度"></progress><output id="calib-count">0 / 12 组</output></div>
-        <div class="dual-grid">
-          <div class="cam-frame"><img id="calib-img-0" alt="左目标定板"><span class="cam-empty" id="calib-empty-0">左目 · 等待抓拍</span></div>
-          <div class="cam-frame"><img id="calib-img-1" alt="右目标定板"><span class="cam-empty" id="calib-empty-1">右目 · 等待抓拍</span></div>
-        </div>
-        <p class="mono" id="calib-corners">左目 — · 右目 — · 共视 —</p>
-        <div class="toolbar">
-          <button id="btn-calib-preview">抓拍检查角点</button>
-          <button class="btn-primary" id="btn-calib-cap">采集当前标定板姿态</button>
-          <button id="btn-calib-undo" disabled>撤销一组</button>
-          <button class="btn-danger" id="btn-calib-clear" disabled>清空</button>
-        </div>
-        <p id="calib-msg" role="status">等待采集。若双摄正在推流，抓拍会先停止推流。</p>
-        <details><summary>采集设置</summary><label><input type="checkbox" id="chk-force-calib">强制采纳角点不足的样本</label></details>
-      </section>
-      <section class="panel" id="calib-solve">
-        <h3><span class="step">03</span> 计算双目外参</h3>
-        <p>至少采集 3 组不同姿态，建议采足 12 组。</p>
-        <div class="toolbar"><button class="btn-primary" id="btn-calib-run" disabled>一键计算</button></div>
-        <p id="calib-result" role="status"></p>
-        <div class="toolbar" id="calib-return" hidden><button data-jump="live">返回实时 3D 追踪 →</button></div>
-      </section>
-    </div>
+
+        <details>
+          <summary><span>工程熔断与诊断详情</span><span class="mono" style="font-size:11px;">展开</span></summary>
+          <div class="details-body" style="padding-top:8px;">
+            <div id="nir-reasons" class="mono" style="font-size:11px; color:var(--muted);">—</div>
+            <div id="nir-telemetry" class="mono" style="font-size:11px; color:var(--dim); margin-top:4px;">—</div>
+          </div>
+        </details>
+      </div>
+    </aside>
   </section>
 
-  <section id="page-scan" class="tab-page" hidden>
-    <div class="page-heading"><h2>3D 扫描与查看</h2><p>采集姿态，重建模型，再旋转查看双耳、下颌和颈部细节。</p></div>
-    <section class="panel">
-    <h3>采集 5 个姿态 <output id="scan-count">0 / 5</output></h3>
-    <div class="toolbar">
-      <label style="font-size:13px;">被试 ID：<input type="text" id="input-subject" value="me_01" /></label>
-      <label style="font-size:13px;">建模模式：
-        <select id="select-mode">
-          <option value="head_neck">完整头部+双耳+颈部（1~5视角通用 + 真人贴图）</option>
-          <option value="face_only">快速单帧面部建模（正脸 + 真人贴图）</option>
-        </select>
-      </label>
-      <label style="font-size:12px; color:var(--muted);">
-        <input type="checkbox" id="chk-countdown" checked /> 拍摄前倒计时 2 秒（方便摆好角度）
-      </label>
-      <button class="btn-danger" id="btn-scan-clear">清空当前扫描照片</button>
-    </div>
-    <div id="pose-grid" class="pose-grid"></div>
-    <div class="toolbar">
-      <button class="btn-primary" id="btn-reconstruct" disabled>一键 3D 建模</button>
-      <progress id="scan-progress" max="1" value="0" aria-label="重建进度" hidden></progress>
-      <button data-jump="calib" id="scan-calib-jump" hidden>先完成双目标定 →</button>
-    </div>
-    <div id="scan-msg" role="status" class="status-box">提示：至少拍摄「正面 0°」1 组即可生成带真人贴图的 3D 面部；拍齐 5 个角度可完整重建双耳、侧面下颌与颈部。</div>
-    </section>
-    <section id="model-viewer" class="panel">
-    <h3 class="violet">3D 模型检视</h3>
-    <div class="viewer-bar">
-      <span style="font-size:13px; color:var(--muted);">当前 3D 模型：</span>
-      <select id="model-select"></select>
-      <button class="btn-sec" id="btn-refresh-models">刷新列表</button>
-      <button id="btn-viewer-fullscreen">全屏</button>
-      <a id="link-fullscreen" rel="noopener" class="btn-sec" href="/viewer/demo" target="_blank" style="text-decoration:none;">新标签全屏打开</a>
-      <span id="viewer-hint" style="font-size:12px; color:var(--muted);">实拍人像默认进入「真人贴图」模式，也可切换「肤质光影」/「解剖分区」</span>
-    </div>
-    <iframe id="viewer-frame" loading="lazy" allowfullscreen src="/viewer/demo" title="DualVision 3D Viewer"></iframe>
-  </section>
-  </section>
-  <section id="page-track" class="tab-page" hidden>
-    <div class="page-heading"><h2>仿真与部署</h2><p>验证双目追踪结果，再为 RV1126B 打包选定模型。</p></div>
-    <section class="panel">
-    <h3>实拍与离线 5 视角验证</h3>
-    <div class="toolbar">
-      <label style="font-size:13px;">模型：<select id="track-model"></select></label>
-      <label style="font-size:13px;">瞄准目标：
-        <select id="track-target">
-          <option value="neck_front">颈前</option>
-          <option value="forehead_center">额头</option>
-          <option value="chin_menton">下巴</option>
-          <option value="left_gonion">左下颌角</option>
-          <option value="right_gonion">右下颌角</option>
-          <option value="left_ear_tragus">左耳屏</option>
-          <option value="right_ear_tragus">右耳屏</option>
-          <option value="left_eye_outer">左眼外角</option>
-        </select>
-      </label>
-      <label style="font-size:13px;">后端：
-        <select id="track-backend">
-          <option value="auto">自动</option>
-          <option value="edge-host">edge-host (C99)</option>
-          <option value="python">python</option>
-        </select>
-      </label>
-      <button class="btn-primary" id="btn-track-live">抓取双目并追踪</button>
-    </div>
-    <div class="toolbar">
-      <label style="font-size:13px;">离线 5 视角仿真：
-        <select id="track-view">
-          <option value="0">0° 正面</option>
-          <option value="1">-58° 右侧</option>
-          <option value="2">+58° 左侧</option>
-          <option value="3">-80° 大侧颜（无 FaceMesh）</option>
-          <option value="4">+12° / -20° 抬头颈部</option>
-        </select>
-      </label>
-      <button class="btn-sec" id="btn-track-sim">验证所选视角</button>
-      <button class="btn-sec" id="btn-track-all">依次验证 5 个视角</button>
-    </div>
-    <div id="track-msg" role="status" class="status-box">选择模型与目标，运行实拍追踪或离线仿真。</div>
-    <ul class="mono" id="track-sweep" hidden></ul>
-    <div class="dual-grid">
-      <div><h3>Cam0 追踪叠加</h3><div class="cam-frame"><img id="track-img-0" alt="track cam0" /><span id="track-empty-0">暂无画面</span></div></div>
-      <div><h3>Cam1 追踪叠加</h3><div class="cam-frame"><img id="track-img-1" alt="track cam1" /><span id="track-empty-1">暂无画面</span></div></div>
-    </div>
-    <div class="metrics track-metrics">
-      <div><h3>眼部安全</h3><div id="track-safety" class="mono">--</div><div id="track-clearance" class="mono"></div></div>
-      <div><h3>云台瞄准</h3><div id="track-aim" class="mono">--</div></div>
-      <div><h3>头部姿态</h3><div id="track-pose" class="mono">--</div></div>
-      <div><h3>延迟 &amp; 后端</h3><div id="track-latency" class="mono">--</div></div>
-    </div>
-    </section>
-    <section class="panel">
-      <h3>RV1126B 打包与部署</h3>
-      <p>使用上方选定的模型。可先本地打包，也可通过 SSH 上传并验证板端连接。</p>
-      <div class="toolbar">
-      <button class="btn-sec" id="btn-deploy-stage">打包 RV1126B 部署包</button>
-      <button class="btn-primary" id="btn-deploy-ssh">一键部署到 RV1126B</button>
+  <!-- Collapsed Engineer Tools (3D Face Scan, 3D Viewer, Offline 5-View Sim & Board Deploy) -->
+  <section id="eng-page" class="eng-page">
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+      <div class="eng-tabs">
+        <button class="btn btn-sub active" data-eng="scan">5 姿态 3D 重建扫描</button>
+        <button class="btn btn-sub" data-eng="viewer">3D 模型查看器</button>
+        <button class="btn btn-sub" data-eng="track">离线 5 视角仿真 &amp; 板端部署</button>
       </div>
-      <p id="deploy-msg" role="status"></p>
-    </section>
+      <button class="btn btn-cyan" id="btn-back-wizard">← 返回三步向导</button>
+    </div>
+
+    <div id="eng-scan" class="eng-sub active card">
+      <div class="toolbar">
+        <label>被试 ID：<input type="text" id="input-subject" value="me_01" /></label>
+        <label>建模模式：
+          <select id="select-mode">
+            <option value="head_neck">完整头部+双耳+颈部（1~5视角）</option>
+            <option value="face_only">快速单帧面部建模</option>
+          </select>
+        </label>
+        <label class="toggle-pill"><input type="checkbox" id="chk-countdown" checked /> 拍前倒计时 2 秒</label>
+        <button class="btn btn-rose" id="btn-scan-clear">清空扫描</button>
+        <button class="btn btn-cyan" id="btn-reconstruct">开始双目 3D 建模</button>
+      </div>
+      <div id="scan-msg" class="notice" style="margin-top:10px;">至少拍摄「正面 0°」1 组即可生成 3D 面部；拍齐 5 个角度可完整重建双耳与颈部。</div>
+      <div id="pose-grid" class="pose-grid" style="margin-top:12px;"></div>
+    </div>
+
+    <div id="eng-viewer" class="eng-sub card">
+      <div class="toolbar" style="margin-bottom:10px;">
+        <label>当前 3D 模型：<select id="model-select"></select></label>
+        <button class="btn btn-sub" id="btn-refresh-models">刷新列表</button>
+        <a id="link-fullscreen" class="btn btn-sub" href="/viewer/demo" target="_blank">新标签全屏打开</a>
+      </div>
+      <iframe id="viewer-frame" src="/viewer/demo" title="DualVision 3D Viewer"></iframe>
+    </div>
+
+    <div id="page-track" class="eng-sub card">
+      <div class="toolbar">
+        <label>模型：<select id="track-model"></select></label>
+        <label>瞄准目标：
+          <select id="track-target">
+            <option value="neck_front">neck_front 颈前</option>
+            <option value="forehead_center">forehead_center 额头</option>
+            <option value="chin_menton">chin_menton 下巴</option>
+            <option value="left_gonion">left_gonion 左下颌角</option>
+            <option value="right_gonion">right_gonion 右下颌角</option>
+            <option value="left_ear_tragus">left_ear_tragus 左耳屏</option>
+            <option value="right_ear_tragus">right_ear_tragus 右耳屏</option>
+            <option value="left_eye_outer">left_eye_outer 左眼外角</option>
+          </select>
+        </label>
+        <label>后端：
+          <select id="track-backend">
+            <option value="auto">auto</option>
+            <option value="edge-host">edge-host (C99)</option>
+            <option value="python">python</option>
+          </select>
+        </label>
+        <button class="btn btn-cyan" id="btn-track-live">抓取双目并追踪</button>
+        <label>仿真视角：
+          <select id="track-view">
+            <option value="0">0° 正面</option>
+            <option value="1">-58° 右侧</option>
+            <option value="2">+58° 左侧</option>
+            <option value="3">-80° 大侧颜</option>
+            <option value="4">抬头颈部</option>
+          </select>
+        </label>
+        <button class="btn btn-sub" id="btn-track-sim">运行仿真</button>
+        <button class="btn btn-sub" id="btn-deploy-stage">打包部署包</button>
+        <button class="btn btn-green" id="btn-deploy-ssh">一键部署到 RV1126B</button>
+      </div>
+      <div id="track-msg" class="notice" style="margin-top:10px;">用于研发验证单帧 5 视角追踪与 RV1126B 部署打包。</div>
+      <div class="dual-mini" style="margin-top:12px;">
+        <div class="cam-box"><span class="cam-tag">CAM0</span><img id="track-img-0" alt="track0"/><span class="cam-empty" id="track-empty-0">暂无画面</span></div>
+        <div class="cam-box"><span class="cam-tag">CAM1</span><img id="track-img-1" alt="track1"/><span class="cam-empty" id="track-empty-1">暂无画面</span></div>
+      </div>
+      <div class="metrics" style="margin-top:12px; grid-template-columns:repeat(4,1fr);">
+        <div class="metric"><span>眼部安全</span><strong id="track-safety">--</strong></div>
+        <div class="metric"><span>云台瞄准</span><strong id="track-aim">--</strong></div>
+        <div class="metric"><span>头部姿态</span><strong id="track-pose">--</strong></div>
+        <div class="metric"><span>延迟 / 后端</span><strong id="track-latency">--</strong></div>
+      </div>
+    </div>
   </section>
 </main>
-
 
 <script>
 (function () {
   "use strict";
 
-  var appState = {
-    pollTimer: null,
+  var $ = function (id) { return document.getElementById(id); };
+  var esc = function (s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  };
+  var num = function (v, d) {
+    return typeof v === "number" && Number.isFinite(v) ? v.toFixed(d === undefined ? 1 : d) : "—";
   };
 
-  function esc(s) {
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  async function apiGet(url) {
+    var r = await fetch(url, { cache: "no-store" });
+    var data = await r.json();
+    if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+    return data;
   }
-
-  var $ = id => document.getElementById(id);
-  var pages = ["live", "calib", "scan", "track"];
-  var activePage = "live";
-  var navButtons = document.querySelectorAll(".tabs [data-page]");
-
-  function showTab(name) {
-    activePage = name;
-    pages.forEach(page => { $("page-" + page).hidden = page !== name; });
-    navButtons.forEach(function (button) {
-      if (button.dataset.page === name) button.setAttribute("aria-current", "step");
-      else button.removeAttribute("aria-current");
-    });
-    hoveredPoints = [];
-    window.scrollTo(0, 0);
-  }
-
-  navButtons.forEach(button => { button.onclick = () => showTab(button.dataset.page); });
-  document.querySelectorAll("[data-jump]").forEach(function (button) {
-    button.onclick = function () {
-      showTab(button.dataset.jump);
-      Array.from(navButtons).find(el => el.dataset.page === activePage).focus();
-    };
-  });
-  document.addEventListener("keydown", function (event) {
-    if (event.defaultPrevented || event.repeat || event.metaKey || event.ctrlKey || event.altKey ||
-        event.target.isContentEditable || event.target.closest("input, select, textarea")) return;
-    if (/^[1-4]$/.test(event.key)) {
-      event.preventDefault();
-      showTab(pages[Number(event.key) - 1]);
-    } else if (activePage === "live" && event.code === "Space" && !event.target.closest("button, a, summary, [role=button]")) {
-      event.preventDefault();
-      $("btn-live-toggle").click();
-    } else if (activePage === "live" && /^[ml]$/i.test(event.key)) {
-      event.preventDefault();
-      $(event.key.toLowerCase() === "m" ? "nir-mirror" : "nir-labels").click();
-    }
-  });
-
   async function apiPost(url, payload) {
-    var resp = await fetch(url, {
+    var r = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload || {}),
     });
-    var data = await resp.json();
-    if (!resp.ok || data.error) {
-      throw new Error(data.error || ("HTTP " + resp.status));
-    }
+    var data = await r.json();
+    if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
     return data;
   }
 
-  async function apiGet(url) {
-    var resp = await fetch(url);
-    var data = await resp.json();
-    if (!resp.ok || data.error) {
-      throw new Error(data.error || ("HTTP " + resp.status));
-    }
-    return data;
-  }
-
-  function updatePreviewImages(cam0Url, cam1Url, prefix = "preview") {
-    var ts = Date.now();
-    [0, 1].forEach(function (idx) {
-      var u = idx === 0 ? cam0Url : cam1Url;
-      var img = $(prefix + "-img-" + idx);
-      var empty = $(prefix + "-empty-" + idx);
-      if (u) {
-        img.src = u + "?t=" + ts;
-        img.style.display = "block";
-        empty.style.display = "none";
-      }
-    });
-  }
-
-  function renderPoseCards(slots) {
-    var grid = document.getElementById("pose-grid");
-    var ts = Date.now();
-    grid.innerHTML = slots.map(function (s) {
-      var faceTag = s.captured
-        ? ((s.cam0_face_ok && s.cam1_face_ok) ? '<span class="pill ok">双目人脸OK</span>' : '<span class="pill">已采轮廓</span>')
-        : '<span class="pill warn">待拍摄</span>';
-      var t0 = s.cam0_url ? ('<img src="' + esc(s.cam0_url) + '?t=' + ts + '" />') : "左目 Cam0";
-      var t1 = s.cam1_url ? ('<img src="' + esc(s.cam1_url) + '?t=' + ts + '" />') : "右目 Cam1";
-      return '<div class="pose-card ' + (s.captured ? "done" : "") + '">' +
-        '<div class="pose-head"><span class="pose-title">' + (s.slot + 1) + '. ' + esc(s.title) + '</span>' + faceTag + '</div>' +
-        '<div class="pose-desc">' + esc(s.instruction) + '</div>' +
-        '<div class="thumb-pair"><div class="thumb-box">' + t0 + '</div><div class="thumb-box">' + t1 + '</div></div>' +
-        '<div style="display:flex; gap:8px;">' +
-          '<button class="btn-primary" data-cap-slot="' + s.slot + '">' + (s.captured ? "重新拍摄" : "拍摄此姿态") + '</button>' +
-          '<button class="btn-sec" data-clr-slot="' + s.slot + '"' + (s.captured ? "" : " disabled") + '>清除</button>' +
-        '</div>' +
-      '</div>';
-    }).join("");
-
-    Array.from(grid.querySelectorAll("[data-cap-slot]")).forEach(function (btn) {
-      btn.onclick = function () { captureSlot(Number(btn.getAttribute("data-cap-slot"))); };
-    });
-    Array.from(grid.querySelectorAll("[data-clr-slot]")).forEach(function (btn) {
-      btn.onclick = function () { clearSlot(Number(btn.getAttribute("data-clr-slot"))); };
-    });
-  }
-
-  var viewerModel = "demo";
-  function setViewerModel(modelId, force = false) {
-    if (!modelId || (viewerModel === modelId && !force)) return;
-    viewerModel = modelId;
-    var url = "/viewer/" + encodeURIComponent(modelId) + "?t=" + Date.now();
-    var iframe = document.getElementById("viewer-frame");
-    if (iframe.getAttribute("src") !== url) {
-      iframe.setAttribute("src", url);
-    }
-    document.getElementById("link-fullscreen").setAttribute("href", "/viewer/" + encodeURIComponent(modelId));
-    var sel = document.getElementById("model-select");
-    if (sel.value !== modelId) sel.value = modelId;
-  }
-
-  async function refreshStatus(selectModelId) {
-    var requestedSubject = currentSubject();
-    var st = await apiGet("/api/status?subject_id=" + encodeURIComponent(requestedSubject));
-    if (requestedSubject !== currentSubject()) return;
-    $("hdr-transport").textContent = "已连 · " + st.transport;
-    calibrated = Boolean(st.calibrated);
-    var badge = $("hdr-calib");
-    badge.textContent = calibrated ? "已标定 · 公制3D" : "未标定 · 预览";
-    badge.className = "pill led " + (calibrated ? "ok" : "warn");
-    boardPairs = st.board_pairs_count;
-    $("calib-nav-count").textContent = boardPairs + "/10";
-    $("calib-count").textContent = boardPairs + " / 12 组";
-    $("calib-progress").value = boardPairs;
-    $("calib-return").hidden = !calibrated;
-    var cal = st.calibration;
-    $("calib-result").textContent = calibrated ? "基线 " + cal.baseline_mm + " mm · 立体 RMS " +
-      cal.stereo_rms_px + " px · 极线中位误差 " + cal.epipolar_median_px + " px · " + cal.pairs_used + " 组" :
-      "计算完成后，在这里查看标定质量。";
-    $("scan-count").textContent = st.captured_slots_count + " / 5";
-    $("scan-calib-jump").hidden = calibrated;
-    capturedSlots = st.captured_slots_count;
-    if (st.job?.status === "running" && !appState.pollTimer) monitorJob();
-    updateScanButton();
-    updateCalibrationButtons();
-    drawNirStatus(nirState);
-    renderPoseCards(st.slots || []);
-
-    var tsel = document.getElementById("track-model");
-    var tprev = tsel.value || st.active_model_id;
-    tsel.innerHTML = (st.models || []).map(function (m) {
-      return '<option value="' + esc(m.id) + '">' + esc(m.label) + '</option>';
-    }).join("");
-    if (tprev && Array.from(tsel.options).some(function (o) { return o.value === tprev; })) tsel.value = tprev;
-
-    var sel = document.getElementById("model-select");
-    var prev = selectModelId || sel.value || st.active_model_id;
-    sel.innerHTML = (st.models || []).map(function (m) {
-      return '<option value="' + esc(m.id) + '">' + esc(m.label) + '</option>';
-    }).join("");
-    if (prev && Array.from(sel.options).some(function (o) { return o.value === prev; })) {
-      sel.value = prev;
-      setViewerModel(prev, Boolean(selectModelId));
-    } else if (sel.options.length > 0) {
-      setViewerModel(sel.options[0].value);
-    }
-  }
-
-  var nirState = null;
-  var nirFetching = false;
-  var nirConfigPending = false;
-  var nirRevision = 0;
-  var nirDisplay = [[], []];
-  var nirLastResponse = 0;
-  var calibrated = null;
-  var nirColors = ["--cyan", "--green", "--amber", "--violet"].map(function (name) {
-    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  });
-  var pointNames = ["左内眼角","左外眼角","右内眼角","右外眼角","鼻根","鼻梁中点","鼻尖","左鼻翼","右鼻翼",
-    "左嘴角","右嘴角","上唇中点","下巴尖","左颧突","右颧突","左耳屏","左耳轮上缘","右耳屏","右耳轮上缘",
-    "胸骨上切迹","前颈中点","左上侧颈","右上侧颈","左颈肩交界","右颈肩交界"];
-  var nirEdges = [[0,1],[2,3],[0,4],[2,4],[4,5],[5,6],[6,7],[6,8],
-    [7,9],[8,10],[9,11],[11,10],[9,13],[10,14],[9,12],[10,12],[15,16],[17,18],
-    [19,20],[20,21],[20,22],[21,23],[22,24],[23,19],[24,19]];
-  var hoveredPoints = [];
-  var pointGroup = i => i < 9 ? 0 : i < 15 ? 1 : i < 19 ? 2 : 3;
-  var targets = [
-    ["无靶区", [], 100, 39], ["左法令纹", [7,9], 117, 88], ["右法令纹", [8,10], 83, 88],
-    ["左嘴角", [9,11,13], 119, 110], ["右嘴角", [10,11,14], 81, 110], ["左耳", [15,16], 152, 83],
-    ["右耳", [17,18], 48, 83], ["正颈", [19,20], 100, 151], ["左颈", [21,23], 125, 149], ["右颈", [22,24], 75, 149]
+  /* Constants & Anatomy */
+  var TARGETS = [
+    [0, "无靶区"], [1, "左法令纹"], [2, "右法令纹"],
+    [3, "左嘴角"], [4, "右嘴角"], [5, "左耳"], [6, "右耳"],
+    [7, "正颈"], [8, "左颈"], [9, "右颈"],
   ];
-  var activeTarget = 1;
-  function targetHint(i) {
-    var [name, points] = targets[i];
-    $("target-hint").textContent = points.length ? name + " · " + points.map(p => "P" + p).join("–") + " 参考锚点" : "无靶区 · 仅观察";
+  var POINT_NAMES = [
+    "左内眼角", "左外眼角", "右内眼角", "右外眼角", "鼻根", "鼻梁中点", "鼻尖", "左鼻翼", "右鼻翼",
+    "左嘴角", "右嘴角", "上唇中点", "下巴尖", "左颧骨", "右颧骨",
+    "左耳屏", "左耳轮", "右耳屏", "右耳轮",
+    "锁骨窝", "前颈中点", "左颈上", "右颈上", "左颈肩", "右颈肩",
+  ];
+  var EDGES = [
+    [0,1],[2,3],[0,4],[2,4],[4,5],[5,6],[6,7],[6,8],
+    [7,9],[8,10],[9,11],[10,11],[9,12],[10,12],[9,13],[10,14],
+    [15,16],[17,18],[19,20],[19,23],[19,24],[20,21],[20,22],[21,23],[22,24],
+  ];
+  var CALIB_POSES = [
+    "第 1 组：将标定板正对两颗镜头，放在中央约 50 cm 处",
+    "第 2 组：标定板稍微向左倾斜约 20°",
+    "第 3 组：标定板稍微向右倾斜约 20°",
+    "第 4 组：标定板稍微向后仰（上倾）约 20°",
+    "第 5 组：标定板稍微向前倾（下俯）约 20°",
+    "第 6 组：稍微靠近镜头一点（约 40 cm）正对拍摄",
+    "第 7 组：稍微离远镜头一点（约 60 cm）正对拍摄",
+    "第 8 组：把标定板移到画面偏左一点位置",
+    "第 9 组：把标定板移到画面偏右一点位置",
+    "第 10 组：任意换一个新角度完成最后一组！",
+  ];
+  function groupColor(i) {
+    return i < 9 ? "#22d3ee" : i < 15 ? "#34d399" : i < 19 ? "#fbbf24" : "#a78bfa";
   }
-  function highlightOn(element, points, onEnter, onLeave) {
-    function enter() { hoveredPoints = points; if (onEnter) onEnter(); }
-    function leave() { hoveredPoints = []; if (onLeave) onLeave(); }
-    element.addEventListener("pointerenter", enter);
-    element.addEventListener("pointerleave", leave);
-    element.addEventListener("focus", enter);
-    element.addEventListener("blur", leave);
+
+  /* App State */
+  var currentStep = 1;
+  var engOpen = false;
+  var liveRunning = false;
+  var liveAttached = false;
+  var liveGeneration = 0;
+  var monitorTimer = null;
+  var nirTimer = null;
+  var nirFetching = false;
+  var nirState = null;
+  var nirDisplay = [[], []];
+  var nirLastUpdate = 0;
+  var hoveredIdx = -1;
+  var calibCorners = { cam0_corners: 0, cam1_corners: 0, shared_corners: 0, pts0_norm: [], pts1_norm: [] };
+  var autoHoldStart = 0;
+  var autoCooldownUntil = 0;
+  var calibBusy = false;
+  var boardPairs = 0;
+  var isCalibrated = false;
+  var currentTargetId = 1;
+  var appState = { subjectId: "me_01", pollTimer: null };
+
+  /* Step & Engineer Navigation */
+  function setStep(step) {
+    currentStep = step;
+    engOpen = false;
+    $("wizard-shell").classList.remove("hidden");
+    $("eng-page").classList.remove("active");
+    $("btn-eng-toggle").classList.remove("active");
+    [1, 2, 3].forEach(function (n) {
+      $("step-tab-" + n).classList.toggle("active", n === step);
+      $("step-panel-" + n).classList.toggle("active", n === step);
+    });
+    var mode = step === 2 ? "calib" : "track";
+    $("corner-tag-0").style.display = step === 2 && liveRunning ? "block" : "none";
+    $("corner-tag-1").style.display = step === 2 && liveRunning ? "block" : "none";
+    apiPost("/api/live/mode", { mode: mode }).catch(function () {});
   }
-  var nirTargetControls = targets.map(function ([name, points, x, y], i) {
-    var button = document.createElement("button");
-    button.textContent = i === 0 ? "仅观察" : name;
-    $("nir-targets").appendChild(button);
-    var node = document.createElementNS($("target-map").namespaceURI, "g");
-    node.setAttribute("class", "target-node");
-    node.setAttribute("transform", "translate(" + x + " " + y + ")");
-    node.setAttribute("role", "button");
-    node.setAttribute("tabindex", "0");
-    node.setAttribute("aria-label", name + (i === 0 ? "，仅观察" : "，" + points.map(p => "P" + p).join("–")));
-    node.innerHTML = i === 0 ?
-      '<rect class="hit" x="-25" y="-10" width="50" height="20"/><rect class="ring" x="-24" y="-9" width="48" height="18" rx="4"/><text y="3">仅观察</text>' :
-      '<circle class="hit" r="11"/><circle class="ring" r="9"/><circle class="marker" r="4"/>';
-    $("target-hotspots").appendChild(node);
-    node.addEventListener("keydown", function (event) {
-      if (event.key !== "Enter" && event.code !== "Space") return;
-      event.preventDefault();
-      configureNir({target_id:i});
-    });
-    [button, node].forEach(function (el) {
-      el.onclick = () => configureNir({target_id:i});
-      highlightOn(el, points, () => targetHint(i), () => targetHint(activeTarget));
-    });
-    return [button, node];
+
+  [1, 2, 3].forEach(function (n) {
+    $("step-tab-" + n).onclick = function () { setStep(n); };
   });
-  var nirCoordinates = pointNames.map(function (name, i) {
-    var row = $("nir-points").insertRow();
-    row.tabIndex = 0;
-    var label = row.insertCell();
-    label.innerHTML = '<span class="mono ' + ["cyan","green","amber","violet"][pointGroup(i)] + '">P' + i + '</span> ' + name;
-    var source = row.insertCell();
-    var xyz = row.insertCell();
-    source.className = "point-source";
-    xyz.className = "coords";
-    highlightOn(row, [i]);
-    return {row, source, xyz};
-  });
-  $("point-filter").onchange = function (event) {
-    hoveredPoints = [];
-    nirCoordinates.forEach(({row}, i) => { row.hidden = event.target.value !== "all" && Number(event.target.value) !== pointGroup(i); });
+  $("btn-go-step2").onclick = function () { setStep(2); };
+  $("btn-skip-to-3").onclick = function () { setStep(3); };
+  $("btn-quick-calib").onclick = function () { setStep(2); };
+  $("btn-calib-done-next").onclick = function () { setStep(3); };
+
+  $("btn-eng-toggle").onclick = function () {
+    engOpen = !engOpen;
+    $("wizard-shell").classList.toggle("hidden", engOpen);
+    $("eng-page").classList.toggle("active", engOpen);
+    $("btn-eng-toggle").classList.toggle("active", engOpen);
   };
-  $("point-drawer").ontoggle = function (event) {
-    if (!event.target.open) hoveredPoints = [];
-    drawCoordinates(nirState);
-  };
-  $("nir-spot").onchange = event => configureNir({spot_reff_mm:Number(event.target.value)});
-  $("nir-smoothing").onchange = event => configureNir({smoothing:event.target.value});
-  $("nir-mirror").onchange = event => document.querySelectorAll(".nir-view").forEach(el => el.classList.toggle("mirror", event.target.checked));
-  document.querySelectorAll(".segment [data-layout]").forEach(function (button, _, buttons) {
-    button.onclick = function () {
-      $("live-views").dataset.layout = button.dataset.layout;
-      buttons.forEach(el => el.setAttribute("aria-pressed", String(el === button)));
+  $("btn-back-wizard").onclick = function () { setStep(currentStep); };
+
+  document.querySelectorAll("[data-eng]").forEach(function (btn) {
+    btn.onclick = function () {
+      var tab = btn.getAttribute("data-eng");
+      document.querySelectorAll("[data-eng]").forEach(function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+      ["scan", "viewer", "track"].forEach(function (k) {
+        $(k === "track" ? "page-track" : "eng-" + k).classList.toggle("active", k === tab);
+      });
     };
   });
 
-  var appliedConfig = null;
-  function applyNirConfig(config) {
-    if (!config) return;
-    var changed = config.target_id !== activeTarget || !appliedConfig;
-    appliedConfig = config;
-    activeTarget = config.target_id;
-    nirTargetControls.forEach((controls, i) => controls.forEach(el => el.setAttribute("aria-pressed", String(i === activeTarget))));
-    if (changed) targetHint(activeTarget);
-    $("nir-spot").value = config.spot_reff_mm;
-    $("nir-smoothing").value = config.smoothing;
-  }
-
-  async function configureNir(config) {
-    if (nirConfigPending) return;
-    nirConfigPending = true;
-    $("nir-spot").disabled = $("nir-smoothing").disabled = true;
-    ++nirRevision;
-    nirState = null;
-    nirDisplay = [[], []];
-    drawNirStatus(null);
-    $("nir-config-msg").textContent = "";
-    try {
-      var result = await apiPost("/api/live/nir25/config", config);
-      applyNirConfig(result.config);
-    } catch (e) {
-      applyNirConfig(appliedConfig);
-      $("nir-config-msg").textContent = "设置未保存 · " + e.message;
-    } finally {
-      nirConfigPending = false;
-      $("nir-spot").disabled = $("nir-smoothing").disabled = false;
-    }
-  }
-
-  var metricValues = ["视频 / 追踪 fps", "延迟 / 同步差 ms", "头骨共视", "重投影 RMSE px", "眼部安全半径 mm", "入射角 ° / 头速 mm/s"].map(function (name) {
-    var item = document.createElement("div");
-    var label = document.createElement("dt");
-    label.textContent = name;
-    var value = document.createElement("dd");
-    item.append(label, value);
-    $("nir-telemetry").appendChild(item);
-    return value;
+  /* Layout & Mirror Controls */
+  document.querySelectorAll("[data-layout]").forEach(function (btn) {
+    btn.onclick = function () {
+      var layout = btn.getAttribute("data-layout");
+      document.querySelectorAll("[data-layout]").forEach(function (b) { b.classList.toggle("active", b === btn); });
+      var grid = $("cam-grid");
+      grid.className = "cam-grid" + (layout === "dual" ? "" : " " + layout);
+    };
   });
-  function setText(el, value) { if (el.textContent !== value) el.textContent = value; }
-  function number(value, digits = 1) { return Number.isFinite(value) ? value.toFixed(digits) : "—"; }
+  $("nir-mirror").onchange = function () {
+    var m = $("nir-mirror").checked;
+    $("cam-box-0").classList.toggle("mirrored", m);
+    $("cam-box-1").classList.toggle("mirrored", m);
+  };
 
-  function drawCoordinates(state) {
-    if (!$("point-drawer").open) return;
-    nirCoordinates.forEach(function ({source, xyz}, i) {
-      var point = state?.points_mm?.[i];
-      var observed = state?.cam0_overlay?.points[i] || state?.cam1_overlay?.points[i];
-      var kind = point?.source;
-      source.className = "point-source " + (kind === "TRIANGULATED" ? "green" : kind === "TEMPLATE_FILLED" ? "violet" : "");
-      setText(source, kind === "TRIANGULATED" ? "双目实测" : kind === "TEMPLATE_FILLED" ? "模板回填" : observed ? "2D 观测" : "—");
-      setText(xyz, point ? point.xyz_cam0_mm.map(x => number(x)).join(" / ") : "—");
+  /* Target Picker (SVG + Pills) */
+  function syncTargetUi(id) {
+    currentTargetId = id;
+    var found = TARGETS.find(function (t) { return t[0] === id; });
+    $("nir-target-label").textContent = found ? found[1] : "无靶区";
+    document.querySelectorAll(".target-node").forEach(function (g) {
+      g.classList.toggle("active", Number(g.getAttribute("data-target")) === id);
+    });
+    document.querySelectorAll(".t-pill").forEach(function (p) {
+      p.classList.toggle("active", Number(p.getAttribute("data-target")) === id);
+    });
+  }
+  function sendNirConfig(patch) {
+    apiPost("/api/live/nir25/config", patch).then(function (res) {
+      if (res && res.config) {
+        syncTargetUi(res.config.target_id);
+        $("nir-spot").value = String(res.config.spot_reff_mm);
+        $("nir-smoothing").value = res.config.smoothing;
+      }
+    }).catch(function () {});
+  }
+  $("nir-targets").innerHTML = TARGETS.map(function (t) {
+    return '<button class="t-pill' + (t[0] === 1 ? " active" : "") + '" data-target="' + t[0] + '">' + t[1] + "</button>";
+  }).join("");
+  document.querySelectorAll(".t-pill, .target-node").forEach(function (el) {
+    el.onclick = function () {
+      var id = Number(el.getAttribute("data-target"));
+      syncTargetUi(id);
+      sendNirConfig({ target_id: id });
+    };
+  });
+  $("nir-spot").onchange = function () { sendNirConfig({ spot_reff_mm: Number($("nir-spot").value) }); };
+  $("nir-smoothing").onchange = function () { sendNirConfig({ smoothing: $("nir-smoothing").value }); };
+
+  /* MJPEG Stream Management (Wait for seq > 0 + auto-reconnect) */
+  function attachMjpeg() {
+    var ts = Date.now();
+    [0, 1].forEach(function (i) {
+      var img = $("preview-img-" + i);
+      img.onerror = function () {
+        if (liveRunning && liveAttached) {
+          setTimeout(function () {
+            if (liveRunning) img.src = "/api/live/cam" + i + ".mjpg?t=" + Date.now();
+          }, 600);
+        }
+      };
+      img.src = "/api/live/cam" + i + ".mjpg?t=" + ts;
+      img.style.display = "block";
+      $("preview-empty-" + i).style.display = "none";
+    });
+    liveAttached = true;
+  }
+  function detachMjpeg() {
+    liveAttached = false;
+    [0, 1].forEach(function (i) {
+      var img = $("preview-img-" + i);
+      img.onerror = null;
+      img.removeAttribute("src");
+      img.style.display = "none";
+      $("preview-empty-" + i).style.display = "";
+      $("corner-tag-" + i).style.display = "none";
     });
   }
 
-  function drawNirStatus(state) {
-    var safety = state?.safety;
-    var reasons = safety?.cutoff_reasons_list || [];
-    var missingCalib = state?.calibration_mode === "nominal_preview" || calibrated === false;
-    var open = Boolean(state?.seq && safety && safety.cutoff_laser === false && !missingCalib);
-    $("nir-gate").className = "led " + (open ? "green" : "rose");
-    setText($("nir-gate"), open ? "门控通过 · 可瞄准" : "安全断光 · 已锁定");
-    $("calib-jump").hidden = !missingCalib;
-    var turn = Boolean(state?.seq && (safety?.guidance_flags & 1));
-    var message = "等待新鲜的双目追踪结果。";
-    if (missingCalib) {
-      message = "当前为未标定 2D 预览，安全锁强制开启。完成双目标定后可查看真实 3D 坐标与眼部安全球。";
-    } else if (reasons.includes("EYE_SPHERE_INTRUSION")) {
-      message = "诊断检测到光轴触及眼部安全球，门控要求立即断光。";
-    } else if (state?.seq && safety?.skull_common_count < 4) {
-      message = "双目共视头骨点不足（" + safety.skull_common_count + "/4）。请正对镜头，让双眼与鼻梁出现在两路画面中。";
-    } else if (turn) {
-      message = "当前靶区入射角偏大（" + number(safety.incidence_deg) + "° > 35°）。请微微转头，让靶区正对镜头。";
-    } else if (state?.seq) {
-      message = open ? "当前诊断门控通过。" : "实时光轴与硬件互锁尚未验证，诊断保持断光。";
+  function updateLiveButtons(on) {
+    liveRunning = on;
+    var label = on ? "停止实时双摄" : "开启实时双摄";
+    $("btn-live-toggle").textContent = label;
+    $("btn-live-toggle").className = "btn btn-lg " + (on ? "btn-rose" : "btn-cyan");
+    $("btn-top-live").textContent = on ? "停止双摄" : "开启双摄";
+    $("btn-top-live").className = "btn " + (on ? "btn-rose" : "btn-cyan");
+    $("live-led").className = "led " + (on ? "green" : "");
+    $("step-tab-1").classList.toggle("done", on);
+    if (!on) {
+      detachMjpeg();
+      nirState = null;
+      nirDisplay = [[], []];
+      $("live-stage-text").textContent = "双摄待机";
+      $("feed-stats").textContent = "— fps · 同步 — ms";
+      $("chk-stream").classList.remove("ok");
+      $("chk-face0").classList.remove("ok");
+      $("chk-face1").classList.remove("ok");
+      updateNirUi(null);
     }
-    $("nir-reasons").className = reasons.includes("EYE_SPHERE_INTRUSION") ? "rose" : turn ? "amber" : "";
-    setText($("nir-reasons"), message);
-    setText($("nir-codes"), [state?.error, ...reasons].filter(Boolean).join(" · ") || "—");
-    var readings = state?.seq ? [
-      number(state.fps) + " / " + number(state.track_fps),
-      number(state.latency_ms) + " / " + number(state.sync_delta_ms),
-      number(safety.skull_common_count, 0) + " / 19",
-      number(safety.reproj_rmse_px, 2), number(safety.eye_safe_radius_mm),
-      number(safety.incidence_deg) + " / " + number(safety.head_speed_mm_s)
-    ] : metricValues.map(() => "—");
-    metricValues.forEach((el, i) => setText(el, readings[i]));
-    drawCoordinates(state);
   }
 
-  setInterval(async function () {
-    if (!liveRunning || nirFetching || nirConfigPending) return;
-    nirFetching = true;
-    var revision = nirRevision;
+  async function startLive() {
+    var gen = ++liveGeneration;
+    updateLiveButtons(true);
+    $("live-stage-text").textContent = "正在连接双摄...";
+    $("live-message").className = "notice warn";
+    $("live-message").innerHTML = "<strong>正在启动双摄（约 3 秒）</strong>1/3 正在安全切换板端相机通道，请稍候...";
     try {
-      var state = await apiGet("/api/live/nir25");
-      if (liveRunning && revision === nirRevision) {
-        nirState = state;
-        nirLastResponse = performance.now();
-        applyNirConfig(state.config);
-        drawNirStatus(state);
+      await apiPost("/api/live/mode", { mode: currentStep === 2 ? "calib" : "track" });
+      await apiPost("/api/live/start", { max_duration_s: 3600 });
+    } catch (e) {
+      updateLiveButtons(false);
+      $("live-message").className = "notice danger";
+      $("live-message").innerHTML = "<strong>启动失败</strong>" + esc(e.message);
+      return;
+    }
+
+    async function pollLiveStatus() {
+      if (gen !== liveGeneration || !liveRunning) return;
+      try {
+        var st = await apiGet("/api/live/status");
+        if (gen !== liveGeneration) return;
+        if (!st.running) {
+          updateLiveButtons(false);
+          $("live-message").className = st.error ? "notice danger" : "notice";
+          $("live-message").innerHTML = "<strong>双摄已停止</strong>" + esc(st.error || "可随时再次点击开启。");
+          return;
+        }
+        if (st.stage) $("live-stage-text").textContent = st.stage;
+        if (st.seq > 0) {
+          if (!liveAttached) attachMjpeg();
+          $("feed-stats").textContent = num(st.fps) + " fps · 同步 " + num(st.sync_delta_ms) + " ms";
+          $("chk-stream").classList.add("ok");
+          $("chk-face0").classList.toggle("ok", !!st.cam0_face_ok);
+          $("chk-face1").classList.toggle("ok", !!st.cam1_face_ok);
+          $("live-message").className = "notice ok";
+          $("live-message").innerHTML = "<strong>双目画面已连通（" + num(st.fps) + " fps）</strong>确认左右两张画面清晰正立后，点击下方按钮进入下一步。";
+          if (currentStep === 2 && st.calib_corners) {
+            handleLiveCalibrationCorners(st.calib_corners);
+          }
+        } else if (st.stage) {
+          $("live-message").innerHTML = "<strong>正在启动双摄</strong>" + esc(st.stage);
+        }
+      } catch (e) {
+        // Keep polling gently on transient hiccup
+      }
+      if (gen === liveGeneration && liveRunning) {
+        monitorTimer = setTimeout(pollLiveStatus, currentStep === 2 ? 220 : 400);
+      }
+    }
+    clearTimeout(monitorTimer);
+    monitorTimer = setTimeout(pollLiveStatus, 180);
+  }
+
+  async function stopLive() {
+    ++liveGeneration;
+    clearTimeout(monitorTimer);
+    try { await apiPost("/api/live/stop", {}); } catch (e) {}
+    updateLiveButtons(false);
+    $("live-message").className = "notice";
+    $("live-message").innerHTML = "<strong>双摄已停止</strong>板端已安全恢复待机，随时可重新开启。";
+  }
+
+  async function toggleLive() {
+    if (liveRunning) await stopLive();
+    else await startLive();
+  }
+  $("btn-live-toggle").onclick = toggleLive;
+  $("btn-top-live").onclick = toggleLive;
+
+  /* Live Calibration Guidance + Auto-Capture */
+  function updateCalibrationProgress(count) {
+    boardPairs = count;
+    $("calib-count").textContent = String(count);
+    var pct = Math.min(100, Math.round((count / 10) * 100));
+    $("calib-prog-fill").style.width = pct + "%";
+    $("calib-prog-fill").classList.toggle("ready", count >= 3);
+    $("btn-calib-run").disabled = count < 3 || calibBusy;
+    $("btn-calib-undo").disabled = count === 0 || calibBusy;
+    $("btn-calib-clear").disabled = count === 0 || calibBusy;
+    $("calib-pose-text").textContent = CALIB_POSES[Math.min(count, CALIB_POSES.length - 1)];
+    if (count >= 8) {
+      $("calib-pose-text").textContent = "已采集 " + count + " 组，数量已足够！现在可以直接点下方绿色按钮一键标定。";
+    }
+  }
+
+  function handleLiveCalibrationCorners(c) {
+    calibCorners = c;
+    $("corner-tag-0").style.display = "block";
+    $("corner-tag-1").style.display = "block";
+    $("corner-tag-0").textContent = "角点 " + c.cam0_corners;
+    $("corner-tag-1").textContent = "角点 " + c.cam1_corners;
+    var banner = $("calib-live-banner");
+    var now = performance.now();
+    if (c.shared_corners >= 6) {
+      banner.className = "notice ok";
+      $("calib-corners").textContent = "已锁定棋盘格 · 共视 " + c.shared_corners + " 个角点 ✓";
+      if ($("chk-auto-calib").checked && !calibBusy && boardPairs < 10 && now > autoCooldownUntil) {
+        if (!autoHoldStart) autoHoldStart = now;
+        var held = (now - autoHoldStart) / 1000;
+        if (held >= 0.85) {
+          autoHoldStart = 0;
+          autoCooldownUntil = now + 2200;
+          doCaptureCalibPose();
+        } else {
+          $("calib-msg").textContent = "稳住别动… " + (0.85 - held).toFixed(1) + " 秒后自动拍下第 " + (boardPairs + 1) + " 组";
+        }
+      } else {
+        $("calib-msg").textContent = "角度良好！点下方「拍下当前角度」即可瞬时采纳。";
+      }
+    } else {
+      autoHoldStart = 0;
+      banner.className = "notice";
+      $("calib-corners").textContent = "左目 " + c.cam0_corners + " · 右目 " + c.cam1_corners + " · 共视 " + c.shared_corners + "（需 ≥ 6）";
+      if (c.cam0_corners >= 6 && c.cam1_corners < 6) {
+        $("calib-msg").textContent = "左目已看到棋盘格，请把板子往右目视野中心微移一点。";
+      } else if (c.cam1_corners >= 6 && c.cam0_corners < 6) {
+        $("calib-msg").textContent = "右目已看到棋盘格，请稍微拉远一点让左目也能看全。";
+      } else {
+        $("calib-msg").textContent = "请将棋盘格平稳举到两颗镜头中间（距镜头约 40–60 cm）。";
+      }
+    }
+  }
+
+  async function doCaptureCalibPose() {
+    if (calibBusy) return;
+    calibBusy = true;
+    $("btn-calib-cap").disabled = true;
+    try {
+      var res = await apiPost("/api/calib/capture", { min_shared_corners: 6, force: false });
+      updateCalibrationProgress(res.board_pairs_count);
+      if (res.accepted) {
+        ["cam-box-0", "cam-box-1"].forEach(function (id) {
+          $(id).classList.add("flash");
+          setTimeout(function () { $(id).classList.remove("flash"); }, 320);
+        });
+        $("calib-live-banner").className = "notice ok";
+        $("calib-corners").textContent = "已成功拍下第 " + res.board_pairs_count + " 组 ✓";
+        $("calib-msg").textContent = "换下一个新角度继续，满 8~10 组后即可一键计算标定。";
+      } else {
+        $("calib-live-banner").className = "notice warn";
+        $("calib-msg").textContent = res.message;
       }
     } catch (e) {
-      if (revision === nirRevision) {
-        nirState = null;
-        drawNirStatus(null);
+      $("calib-live-banner").className = "notice danger";
+      $("calib-msg").textContent = "采图失败：" + e.message;
+    } finally {
+      calibBusy = false;
+      $("btn-calib-cap").disabled = false;
+      updateCalibrationProgress(boardPairs);
+    }
+  }
+  $("btn-calib-cap").onclick = doCaptureCalibPose;
+
+  $("btn-calib-undo").onclick = async function () {
+    var r = await apiPost("/api/calib/reset", { last_only: true });
+    updateCalibrationProgress(r.board_pairs_count);
+  };
+  $("btn-calib-clear").onclick = async function () {
+    var r = await apiPost("/api/calib/reset", { last_only: false });
+    updateCalibrationProgress(r.board_pairs_count);
+    $("calib-msg").textContent = "已清空标定图，可重新开始采集。";
+  };
+  $("btn-calib-run").onclick = async function () {
+    calibBusy = true;
+    $("btn-calib-run").disabled = true;
+    $("calib-live-banner").className = "notice warn";
+    $("calib-corners").textContent = "正在计算双目几何标定...";
+    $("calib-msg").textContent = "请稍候 2~3 秒（无需关闭实时画面）";
+    try {
+      var res = await apiPost("/api/calib/run", {});
+      isCalibrated = true;
+      $("hdr-calib-led").className = "led green";
+      $("hdr-calib").textContent = "已标定 · 基线 " + res.baseline_mm + " mm";
+      $("step-tab-2").classList.add("done");
+      $("calib-live-banner").className = "notice ok";
+      $("calib-corners").textContent = "双目标定成功 ✓";
+      $("calib-msg").textContent = "实测基线 " + res.baseline_mm + " mm · 立体误差 " + res.stereo_rms_px + " px（已热加载到 3D 追踪引擎）";
+      $("btn-calib-done-next").style.display = "inline-flex";
+    } catch (e) {
+      $("calib-live-banner").className = "notice danger";
+      $("calib-corners").textContent = "标定计算未通过";
+      $("calib-msg").textContent = e.message + "（建议再补拍 2~3 组不同倾斜角度的标定板）";
+    } finally {
+      calibBusy = false;
+      updateCalibrationProgress(boardPairs);
+    }
+  };
+
+  /* Step 3: Live NIR25 Telemetry & Human-Friendly Status */
+  function updateNirUi(state) {
+    var card = $("nir-status-card");
+    if (!state || !state.seq) {
+      card.className = "notice";
+      $("nir-gate").textContent = liveRunning ? "等待人脸进入双目画面" : "双摄未开启";
+      $("nir-human-reason").textContent = liveRunning ? "请正对两颗摄像头（约 50 cm）坐好。" : "点击顶部「开启双摄」即可开始实时 25 点追踪。";
+      $("btn-quick-calib").style.display = !isCalibrated ? "inline-flex" : "none";
+      $("m-fps").textContent = "— / —";
+      $("m-common").textContent = "0 / 19";
+      $("m-rmse").textContent = "— px";
+      $("m-safe").textContent = "—";
+      $("nir-reasons").textContent = "—";
+      $("nir-telemetry").textContent = "—";
+      return;
+    }
+    var s = state.safety || {};
+    var reasons = s.cutoff_reasons_list || [];
+    var isPreview = state.calibration_mode === "nominal_preview";
+    $("btn-quick-calib").style.display = isPreview ? "inline-flex" : "none";
+
+    if (reasons.indexOf("EYE_SPHERE_INTRUSION") >= 0) {
+      card.className = "notice danger";
+      $("nir-gate").textContent = "眼部安全保护已触发 · 断光锁定";
+      $("nir-human-reason").textContent = "光轴接近眼部保护球，系统已立即切断出光许可。";
+    } else if (isPreview) {
+      card.className = "notice warn";
+      $("nir-gate").textContent = "2D 追踪预览中（安全锁已开启）";
+      $("nir-human-reason").textContent = "当前未加载双目标定，仅展示 2D 跟随。完成第 2 步扫标定板即可解锁真实 3D 坐标与眼部安全球。";
+    } else if (s.skull_common_count < 4) {
+      card.className = "notice warn";
+      $("nir-gate").textContent = "请回正头部（共视点不足）";
+      $("nir-human-reason").textContent = "当前仅 " + s.skull_common_count + " 个头骨点同时被两路看到（需 ≥ 4 个），请正对镜头。";
+    } else if (s.guidance_flags & 1) {
+      card.className = "notice warn";
+      $("nir-gate").textContent = "请微调转头（入射角 > 35°）";
+      $("nir-human-reason").textContent = "当前靶区入射角 " + num(s.incidence_deg) + "°，请微微转头使照射区正对镜头。";
+    } else {
+      card.className = "notice ok";
+      $("nir-gate").textContent = "3D 精准追踪中 · 安全互锁待机";
+      $("nir-human-reason").textContent = "已实时锁定 " + s.skull_common_count + "/19 头骨共视点与眼部安全球（无硬件急停板阶段按规范保持软件断光）。";
+    }
+
+    $("m-fps").textContent = num(state.fps, 0) + " / " + num(state.track_fps, 0) + " fps";
+    $("m-common").textContent = (s.skull_common_count || 0) + " / 19";
+    $("m-rmse").textContent = s.reproj_rmse_px !== null && s.reproj_rmse_px !== undefined ? (num(s.reproj_rmse_px, 2) + " px") : "— px";
+    $("m-safe").textContent = (s.eye_safe_radius_mm ? (num(s.eye_safe_radius_mm, 0) + " mm") : "—") + " / " + (s.incidence_deg !== null && s.incidence_deg !== undefined ? (num(s.incidence_deg, 1) + "°") : "—");
+    $("nir-reasons").textContent = reasons.length ? reasons.join(" · ") : "NONE";
+    $("nir-telemetry").textContent = "延迟 " + num(state.latency_ms) + " ms · 同步 " + num(state.sync_delta_ms) + " ms · 头速 " + num(s.head_speed_mm_s) + " mm/s";
+
+    // Only rebuild 25-row DOM table when user actually opened <details>
+    if ($("details-coords").open) {
+      var pts = state.points_mm || [];
+      $("nir-points").innerHTML = POINT_NAMES.map(function (name, i) {
+        var p = pts[i];
+        var src = p ? (p.source === "TRIANGULATED" ? "实测3D" : "模板回填") : "仅2D";
+        var xyz = p ? p.xyz_cam0_mm.map(function (v) { return num(v, 1); }).join(", ") : "—";
+        return '<div class="coord-row" data-pidx="' + i + '">' +
+          '<span class="mono" style="color:' + groupColor(i) + ';font-weight:700;">P' + i + '</span>' +
+          '<span>' + name + '</span>' +
+          '<span style="color:var(--dim);">' + src + '</span>' +
+          '<span class="mono" style="text-align:right;">' + xyz + '</span></div>';
+      }).join("");
+      $("nir-points").querySelectorAll(".coord-row").forEach(function (row) {
+        row.onmouseenter = function () { hoveredIdx = Number(row.getAttribute("data-pidx")); };
+        row.onmouseleave = function () { hoveredIdx = -1; };
+      });
+    }
+  }
+
+  /* Throttled 10 Hz NIR25 polling (only active when liveRunning & not in calib mode) */
+  nirTimer = setInterval(async function () {
+    if (!liveRunning || currentStep === 2 || engOpen || nirFetching) return;
+    nirFetching = true;
+    try {
+      var st = await apiGet("/api/live/nir25");
+      if (liveRunning) {
+        nirState = st;
+        nirLastUpdate = performance.now();
+        updateNirUi(st);
       }
+    } catch (e) {
+      // Ignore single transient poll failure
     } finally {
       nirFetching = false;
     }
-  }, 50);
-  applyNirConfig({target_id:1, spot_reff_mm:25, smoothing:"balanced"});
-  drawNirStatus(null);
+  }, 100);
 
+  /* 60fps HiDPI Canvas Renderer (Draws either live ChArUco corners on Step 2 OR 25-pt + Eye Spheres on Step 1/3) */
+  var lastDraw = 0;
+  function renderLoop(now) {
+    requestAnimationFrame(renderLoop);
+    var dt = Math.max(1, now - lastDraw);
+    lastDraw = now;
+    if (engOpen) return;
+    var alpha = 1 - Math.exp(-dt / 26);
+    var mirror = $("nir-mirror").checked;
+    var showLabels = $("nir-labels").checked;
 
-  var nirDrawTime = 0;
-  function drawNir(now) {
-    requestAnimationFrame(drawNir);
-    if (nirState && now - nirLastResponse > 500) {
-      nirState = null;
-      drawNirStatus(null);
-    }
-    if (activePage !== "live") return;
-    var alpha = 1 - Math.exp(-Math.max(0, now - nirDrawTime) / 24);
-    nirDrawTime = now;
     for (var view = 0; view < 2; view++) {
-      var canvas = document.getElementById("nir-canvas-" + view);
-      var img = document.getElementById("preview-img-" + view);
-      var w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
+      var canvas = $("nir-canvas-" + view);
+      var img = $("preview-img-" + view);
+      var w = canvas.clientWidth, h = canvas.clientHeight;
       if (!w || !h) continue;
-      if (canvas.width !== Math.round(w*dpr)) canvas.width = Math.round(w*dpr);
-      if (canvas.height !== Math.round(h*dpr)) canvas.height = Math.round(h*dpr);
+      var dpr = window.devicePixelRatio || 1;
+      var cw = Math.round(w * dpr), ch = Math.round(h * dpr);
+      if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
       var ctx = canvas.getContext("2d");
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
-      if (!liveRunning || !nirState || !img.naturalWidth) {
-        nirDisplay[view] = [];
+      if (!liveRunning || !img.naturalWidth) { nirDisplay[view] = []; continue; }
+
+      // Compute exact letterboxed image rect inside canvas
+      var scale = Math.min(w / img.naturalWidth, h / img.naturalHeight);
+      var rw = img.naturalWidth * scale, rh = img.naturalHeight * scale;
+      var ox = (w - rw) / 2, oy = (h - rh) / 2;
+      var toPx = function (u, v) { return [ox + (mirror ? 1 - u : u) * rw, oy + v * rh]; };
+
+      // Step 2: Draw real-time ChArUco green corners!
+      if (currentStep === 2) {
+        var cpts = view === 0 ? calibCorners.pts0_norm : calibCorners.pts1_norm;
+        if (cpts && cpts.length) {
+          ctx.fillStyle = "#34d399";
+          ctx.strokeStyle = "#020617";
+          ctx.lineWidth = 1.5;
+          for (var k = 0; k < cpts.length; k++) {
+            var cp = toPx(cpts[k][0], cpts[k][1]);
+            ctx.beginPath();
+            ctx.arc(cp[0], cp[1], 4.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
         continue;
       }
-      var scale = Math.min(w/img.naturalWidth, h/img.naturalHeight);
-      var iw = img.naturalWidth*scale, ih = img.naturalHeight*scale;
-      var mirror = document.getElementById("nir-mirror").checked;
-      var screen = (u,v) => [(w-iw)/2 + iw*(mirror ? 1-u : u), (h-ih)/2 + ih*v];
-      var overlay = nirState["cam" + view + "_overlay"];
-      var display = nirDisplay[view];
-      var points = overlay.points.map(function (point, i) {
-        if (!point) return display[i] = null;
-        var previous = display[i];
-        var u = previous ? previous.u + alpha*(point.u-previous.u) : point.u;
-        var v = previous ? previous.v + alpha*(point.v-previous.v) : point.v;
-        display[i] = {u:u, v:v};
-        return screen(u,v);
-      });
-      var color = i => nirColors[i < 9 ? 0 : i < 15 ? 1 : i < 19 ? 2 : 3];
-      var line = function (a,b) {
-        ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...b); ctx.stroke();
-      };
-      ctx.lineWidth = 1.2;
-      if ($("nir-bones").checked) nirEdges.forEach(function (edge) {
-        if (points[edge[0]] && points[edge[1]]) {
-          ctx.strokeStyle = color(edge[0]) + "95";
-          line(points[edge[0]],points[edge[1]]);
-        }
-      });
-      var intrusion = nirState.safety.cutoff_reasons_list.includes("EYE_SPHERE_INTRUSION");
-      overlay.eye_spheres.forEach(function (ring) {
-        if (!ring || !ring.length) return;
+
+      // Step 1 & Step 3: Draw 25-pt landmarks, eye safety spheres, target normal
+      if (!nirState || now - nirLastUpdate > 1500) continue;
+      var ov = view === 0 ? nirState.cam0_overlay : nirState.cam1_overlay;
+      if (!ov || !ov.points) continue;
+
+      var disp = nirDisplay[view];
+      var screenPts = new Array(25);
+      for (var i = 0; i < 25; i++) {
+        var pt = ov.points[i];
+        if (!pt) { disp[i] = null; continue; }
+        var prev = disp[i];
+        var next = prev ? [prev[0] + alpha * (pt.u - prev[0]), prev[1] + alpha * (pt.v - prev[1])] : [pt.u, pt.v];
+        disp[i] = next;
+        screenPts[i] = toPx(next[0], next[1]);
+      }
+
+      // Eye safety spheres
+      var intruded = ((nirState.safety && nirState.safety.cutoff_reasons) || 0) & 1;
+      (ov.eye_spheres || []).forEach(function (ring) {
+        if (!ring || ring.length < 3) return;
         ctx.beginPath();
-        ctx.moveTo(...screen(...ring[0]));
-        ring.slice(1).forEach(uv => ctx.lineTo(...screen(...uv)));
+        ring.forEach(function (uv, idx) {
+          var q = toPx(uv[0], uv[1]);
+          if (idx === 0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]);
+        });
         ctx.closePath();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = intrusion ? "#FB7185" : "#22D3EE";
-        ctx.fillStyle = intrusion ? "#ff284a55" : "#38bdf833";
+        ctx.fillStyle = intruded ? "rgba(251, 113, 133, 0.24)" : "rgba(34, 211, 238, 0.14)";
+        ctx.strokeStyle = intruded ? "#fb7185" : "#22d3ee";
+        ctx.lineWidth = 1.6;
         ctx.fill(); ctx.stroke();
       });
-      if (overlay.target) {
-        var c = screen(...overlay.target[0]), end = screen(...overlay.target[1]);
-        ctx.strokeStyle = "#f8fafc"; ctx.lineWidth = 2;
-        line([c[0]-8,c[1]],[c[0]+8,c[1]]);
-        line([c[0],c[1]-8],[c[0],c[1]+8]);
-        line(c,end);
-        var angle = Math.atan2(end[1]-c[1],end[0]-c[0]);
-        for (var sign of [-1,1]) line(end,[end[0]-7*Math.cos(angle+sign*.5),end[1]-7*Math.sin(angle+sign*.5)]);
-      }
-      ctx.font = "11px monospace";
-      points.forEach(function (p, i) {
-        if (!p) return;
-        var point = overlay.points[i];
-        ctx.fillStyle = ctx.strokeStyle = color(i);
-        ctx.lineWidth = 1.5;
+
+      // Skeleton edges
+      ctx.lineWidth = 1.25;
+      EDGES.forEach(function (e) {
+        var a = screenPts[e[0]], b = screenPts[e[1]];
+        if (!a || !b) return;
+        ctx.strokeStyle = groupColor(e[0]);
+        ctx.globalAlpha = 0.45;
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      });
+      ctx.globalAlpha = 1;
+
+      // Target aim reticle & outward normal
+      if (ov.target && ov.target.length === 2) {
+        var tc = toPx(ov.target[0][0], ov.target[0][1]);
+        var tn = toPx(ov.target[1][0], ov.target[1][1]);
+        ctx.strokeStyle = "#fbbf24"; ctx.lineWidth = 2;
         ctx.beginPath();
-        var highlighted = hoveredPoints.includes(i);
-        var radius = highlighted ? 6 : point.source === "TEMPLATE_FILLED" ? 4.5 : 3;
-        ctx.arc(p[0],p[1],radius,0,2*Math.PI);
-        if (point.source !== "TEMPLATE_FILLED") {
-          ctx.globalAlpha = point.source === "OBSERVED" && !highlighted ? .55 : 1;
+        ctx.arc(tc[0], tc[1], 8, 0, Math.PI * 2);
+        ctx.moveTo(tc[0] - 12, tc[1]); ctx.lineTo(tc[0] + 12, tc[1]);
+        ctx.moveTo(tc[0], tc[1] - 12); ctx.lineTo(tc[0], tc[1] + 12);
+        ctx.moveTo(tc[0], tc[1]); ctx.lineTo(tn[0], tn[1]);
+        ctx.stroke();
+      }
+
+      // 25 Points
+      ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
+      for (var j = 0; j < 25; j++) {
+        var sp = screenPts[j], raw = ov.points[j];
+        if (!sp || !raw) continue;
+        var col = groupColor(j);
+        var hl = j === hoveredIdx;
+        ctx.fillStyle = col; ctx.strokeStyle = col;
+        ctx.lineWidth = hl ? 2.2 : 1.5;
+        ctx.beginPath();
+        ctx.arc(sp[0], sp[1], hl ? 6.5 : (raw.source === "TEMPLATE_FILLED" ? 4.5 : 3.2), 0, Math.PI * 2);
+        if (raw.source === "TEMPLATE_FILLED") {
+          ctx.setLineDash([2.5, 2]); ctx.stroke(); ctx.setLineDash([]);
+        } else {
           ctx.fill();
-          ctx.globalAlpha = 1;
         }
-        else {
-          if (point.source === "TEMPLATE_FILLED") ctx.setLineDash([2,2]);
-          ctx.stroke();
-          ctx.setLineDash([]);
+        if (hl) {
+          ctx.beginPath(); ctx.arc(sp[0], sp[1], 11, 0, Math.PI * 2); ctx.stroke();
         }
-        if (highlighted) {
+        if (!raw.glare_weight) {
+          ctx.strokeStyle = "#fb7185"; ctx.lineWidth = 1.8;
           ctx.beginPath();
-          ctx.arc(p[0], p[1], 10, 0, 2*Math.PI);
+          ctx.moveTo(sp[0] + 4, sp[1] + 4); ctx.lineTo(sp[0] + 9, sp[1] + 9);
+          ctx.moveTo(sp[0] + 9, sp[1] + 4); ctx.lineTo(sp[0] + 4, sp[1] + 9);
           ctx.stroke();
         }
-        if (highlighted || $("nir-labels").checked) {
-          var label = "P" + i + (highlighted ? " " + pointNames[i] : "");
-          var x = Math.max(4, Math.min(p[0] + 12, w - ctx.measureText(label).width - 4));
-          var y = Math.max(13, p[1] - 7);
-          ctx.strokeStyle = "#08131b"; ctx.lineWidth = 3;
-          ctx.strokeText(label,x,y); ctx.fillText(label,x,y);
-        }
-        if (!point.glare_weight) {
-          ctx.strokeStyle = "#ff3e59"; ctx.lineWidth = 2;
-          line([p[0]+4,p[1]+4],[p[0]+9,p[1]+9]);
-          line([p[0]+4,p[1]+9],[p[0]+9,p[1]+4]);
-        }
-      });
-    }
-  }
-  requestAnimationFrame(drawNir);
-
-  var liveRunning = false;
-  var liveStreamTimer = null;
-  var liveGeneration = 0;
-  var cameraBusy = false;
-  var boardPairs = 0;
-
-  function updateCalibrationButtons() {
-    updateScanButton();
-    $("btn-calib-run").disabled = cameraBusy || boardPairs < 3;
-    $("btn-calib-undo").disabled = $("btn-calib-clear").disabled = cameraBusy || boardPairs === 0;
-  }
-
-  async function cameraAction(box, action) {
-    if (cameraBusy) return;
-    cameraBusy = true;
-    var buttons = ["btn-live-toggle", "btn-preview", "btn-calib-preview", "btn-calib-cap",
-      "btn-track-live", "btn-track-sim", "btn-track-all"];
-    buttons.forEach(id => { $(id).disabled = true; });
-    updateCalibrationButtons();
-    try {
-      await action();
-    } catch (error) {
-      box.textContent = "操作失败 · " + error.message;
-    } finally {
-      cameraBusy = false;
-      buttons.forEach(id => { $(id).disabled = false; });
-      updateCalibrationButtons();
-    }
-  }
-
-  function setLiveBtn(on) {
-    ++liveGeneration;
-    liveRunning = on;
-    $("btn-live-toggle").querySelector("span").textContent = on ? "停止实时双摄" : "开启实时双摄";
-    $("btn-live-toggle").className = on ? "btn-danger" : "btn-primary";
-    $("feed-stats").classList.toggle("feed-live", on);
-    if (on) return;
-    ++nirRevision;
-    nirState = null;
-    nirDisplay = [[], []];
-    drawNirStatus(null);
-    $("feed-stats").textContent = "— fps · — ms";
-    [0, 1].forEach(function (i) {
-      var img = $("preview-img-" + i);
-      if ((img.getAttribute("src") || "").startsWith("/api/live/")) {
-        img.removeAttribute("src");
-        img.style.display = "none";
-        $("preview-empty-" + i).style.display = "";
-      }
-    });
-  }
-
-  async function stopLiveIfRunning() {
-    if (!liveRunning) return;
-    await apiPost("/api/live/stop", {});
-    clearTimeout(liveStreamTimer);
-    setLiveBtn(false);
-    $("live-message").textContent = "双摄已停止";
-  }
-
-  function startMonitoring() {
-    setLiveBtn(true);
-    var generation = liveGeneration;
-    $("live-message").textContent = "正在接收双目画面";
-    updatePreviewImages("/api/live/cam0.mjpg", "/api/live/cam1.mjpg");
-    async function monitor() {
-      try {
-        var state = await apiGet("/api/live/status");
-        if (generation !== liveGeneration) return;
-        if (!state.running) {
-          setLiveBtn(false);
-          $("live-message").textContent = state.error ? "双摄已停止 · " + state.error : "双摄已停止";
-          return;
-        }
-        if (state.seq > 0) {
-          $("feed-stats").textContent = number(state.fps) + " fps · " + number(state.sync_delta_ms) + " ms";
-          $("live-message").textContent = "实时双目视频";
-        }
-      } catch (e) {
-        if (generation === liveGeneration) $("live-message").textContent = "暂时无法读取双摄状态";
-      }
-      if (generation === liveGeneration) liveStreamTimer = setTimeout(monitor, 450);
-    }
-    clearTimeout(liveStreamTimer);
-    liveStreamTimer = setTimeout(monitor, 450);
-  }
-
-  $("btn-live-toggle").onclick = () => cameraAction($("live-message"), async function () {
-    if (liveRunning) {
-      $("live-message").textContent = "正在停止双摄";
-      await stopLiveIfRunning();
-    } else {
-      $("live-message").textContent = "正在连接 RV1126B 并启动双摄";
-      await apiPost("/api/live/start", {max_duration_s: 120});
-      startMonitoring();
-    }
-  });
-
-  function showCalibrationCorners(state) {
-    $("calib-corners").textContent = "左目 " + state.cam0_corners + " · 右目 " + state.cam1_corners +
-      " · 共视 " + state.shared_corners + "（需 ≥ 6）";
-    $("calib-corners").className = "mono " + (state.shared_corners >= 6 ? "green" : "amber");
-  }
-
-  function capturePreview(forCalib) {
-    var box = $(forCalib ? "calib-msg" : "live-message");
-    return cameraAction(box, async function () {
-      await stopLiveIfRunning();
-      box.textContent = "正在抓取同步双目画面";
-      var res = await apiPost("/api/preview", {});
-      updatePreviewImages(res.cam0_url, res.cam1_url, forCalib ? "calib" : "preview");
-      if (forCalib) showCalibrationCorners(res);
-      box.textContent = "抓拍完成 · 同步差 " + res.sync_delta_ms + " ms";
-    });
-  }
-  $("btn-preview").onclick = () => capturePreview(false);
-  $("btn-calib-preview").onclick = () => capturePreview(true);
-
-  $("btn-calib-cap").onclick = () => cameraAction($("calib-msg"), async function () {
-    await stopLiveIfRunning();
-    $("calib-msg").textContent = "正在检测两路画面中的标定板角点";
-    var res = await apiPost("/api/calib/capture", {force: $("chk-force-calib").checked, min_shared_corners: 6});
-    updatePreviewImages(res.cam0_url, res.cam1_url, "calib");
-    showCalibrationCorners(res);
-    $("calib-msg").textContent = res.message + " · 同步差 " + res.sync_delta_ms + " ms";
-    await refreshStatus();
-  });
-
-  function resetCalibration(lastOnly) {
-    return cameraAction($("calib-msg"), async function () {
-      await apiPost("/api/calib/reset", {last_only: lastOnly});
-      $("calib-msg").textContent = lastOnly ? "已撤销最近一组标定图像。" : "已清空本次标定样本。";
-      await refreshStatus();
-    });
-  }
-  $("btn-calib-undo").onclick = () => resetCalibration(true);
-  $("btn-calib-clear").onclick = () => resetCalibration(false);
-
-  $("btn-calib-run").onclick = () => cameraAction($("calib-result"), async function () {
-    await stopLiveIfRunning();
-    $("calib-result").textContent = "正在计算双目内外参";
-    await apiPost("/api/calib/run", {});
-    await refreshStatus();
-  });
-
-
-  function sleepMs(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
-  function currentSubject() { return $("input-subject").value.trim() || "me_01"; }
-
-  function captureSlot(slotIdx) {
-    var box = $("scan-msg");
-    var sid = currentSubject();
-    return cameraAction(box, async function () {
-      await stopLiveIfRunning();
-      if ($("chk-countdown").checked) {
-        for (var seconds = 2; seconds > 0; seconds--) {
-          box.textContent = "请对准姿态 " + (slotIdx + 1) + " · " + seconds + " 秒后抓拍";
-          await sleepMs(1000);
+        if (showLabels || hl) {
+          var txt = "P" + j + (hl ? " " + POINT_NAMES[j] : "");
+          var lx = Math.max(4, Math.min(sp[0] + 7, w - 58));
+          var ly = Math.max(13, sp[1] - 6);
+          ctx.strokeStyle = "rgba(2, 6, 23, 0.9)"; ctx.lineWidth = 3;
+          ctx.strokeText(txt, lx, ly);
+          ctx.fillStyle = col;
+          ctx.fillText(txt, lx, ly);
         }
       }
-      box.textContent = "正在抓取第 " + (slotIdx + 1) + " 个姿态";
-      var res = await apiPost("/api/scan/capture", {subject_id: sid, slot: slotIdx});
-      box.textContent = "姿态 " + (slotIdx + 1) + " 已保存 · 同步差 " + res.sync_delta_ms + " ms";
-      await refreshStatus();
-    });
-  }
-
-  function clearSlot(slotIdx) {
-    return cameraAction($("scan-msg"), async function () {
-      var payload = {subject_id: currentSubject()};
-      if (slotIdx !== undefined) payload.slot = slotIdx;
-      await apiPost("/api/scan/clear", payload);
-      $("scan-msg").textContent = slotIdx === undefined ? "已清空当前被试的扫描照片。" : "已清除姿态 " + (slotIdx + 1) + "。";
-      await refreshStatus();
-    });
-  }
-  $("btn-scan-clear").onclick = () => clearSlot();
-
-  var capturedSlots = 0;
-  function updateScanButton() {
-    $("btn-reconstruct").disabled = cameraBusy || !calibrated || !capturedSlots || Boolean(appState.pollTimer);
-  }
-
-  function monitorJob() {
-    var progress = $("scan-progress");
-    var box = $("scan-msg");
-    progress.hidden = false;
-    progress.removeAttribute("value");
-    async function poll() {
-      var job;
-      try {
-        job = await apiGet("/api/job");
-      } catch (error) {
-        box.textContent = "暂时无法读取重建状态，正在重试。";
-        appState.pollTimer = setTimeout(poll, 900);
-        return;
-      }
-      box.textContent = job.message || "等待重建";
-      if (job.status === "running") {
-        appState.pollTimer = setTimeout(poll, 450);
-        return;
-      }
-      appState.pollTimer = null;
-      progress.hidden = job.status !== "done";
-      progress.value = job.status === "done" ? 1 : 0;
-      updateScanButton();
-      if (job.status !== "done") return;
-      try {
-        await refreshStatus(job.subject_id);
-        if (activePage === "scan") $("model-viewer").scrollIntoView({block:"start"});
-      } catch (error) {
-        box.textContent = "重建完成，模型列表刷新失败 · " + error.message;
-      }
     }
-    appState.pollTimer = setTimeout(poll, 450);
-    updateScanButton();
   }
+  requestAnimationFrame(renderLoop);
 
-  $("btn-reconstruct").onclick = () => cameraAction($("scan-msg"), async function () {
-    var sid = currentSubject();
-    await apiPost("/api/scan/reconstruct", {subject_id: sid, mode: $("select-mode").value});
-    $("scan-msg").textContent = "正在重建三维模型与烘焙贴图";
-    monitorJob();
-  });
-
-
-  function showTrackResult(res) {
+  /* Engineer Mode: Scan / Viewer / Track / Deploy */
+  function renderPoseCards(slots) {
     var ts = Date.now();
-    [0, 1].forEach(function (i) {
-      var img = document.getElementById("track-img-" + i);
-      img.src = (i === 0 ? res.cam0_url : res.cam1_url) + "?t=" + ts;
-      img.style.display = "block";
-      document.getElementById("track-empty-" + i).style.display = "none";
-    });
-    var lvl = res.aim.safety;
-    var box = document.getElementById("track-safety");
-    box.textContent = lvl === "OK" ? "净空通过" : lvl === "WARN" ? "净空需复核" : "净空未通过";
-    box.className = "mono " + (lvl === "OK" ? "green" : lvl === "WARN" ? "amber" : "rose");
-    document.getElementById("track-clearance").textContent = "眼球净空 " + res.aim.eye_clearance_mm + " mm（目标 " + res.target + "）";
-    document.getElementById("track-aim").textContent = "yaw " + res.aim.aim_yaw_deg + "° · pitch " + res.aim.aim_pitch_deg + "° · world [x,z,-y] = " + res.world_mm.join(", ") + " mm";
-    document.getElementById("track-pose").textContent = "yaw " + res.yaw_deg + "° · pitch " + res.pitch_deg + "° · roll " + res.roll_deg + "° · " + res.regime;
-    document.getElementById("track-latency").textContent = res.backend + " · " + res.latency_ms + " ms · 三角化 468 点: " + res.triangulated_mp468 + " · 锚点: " + res.triangulated_anchors;
-    var extra = res.truth ? (" | 真值误差: 旋转 " + res.truth.rot_err_deg + "°, 目标 " + res.truth.target_err_mm + " mm（" + (res.view_label || "") + "）") : "";
-    document.getElementById("track-msg").textContent = (res.source === "live" ? "实拍追踪完成" : "离线仿真完成") + extra;
-  }
-
-  function trackPayload(extra) {
-    var p = {
-      model_id: document.getElementById("track-model").value || "demo",
-      target: document.getElementById("track-target").value,
-      backend: document.getElementById("track-backend").value,
-    };
-    for (var k in extra) p[k] = extra[k];
-    return p;
-  }
-
-  $("btn-track-live").onclick = () => cameraAction($("track-msg"), async function () {
-    await stopLiveIfRunning();
-    $("track-sweep").hidden = true;
-    $("track-msg").textContent = "正在抓取双目画面并追踪";
-    showTrackResult(await apiPost("/api/track/frame", trackPayload({})));
-  });
-
-  function simulateViews(all) {
-    var box = $("track-msg");
-    return cameraAction(box, async function () {
-      var select = $("track-view");
-      var views = all ? Array.from(select.options) : Array.from(select.selectedOptions);
-      var sweep = $("track-sweep");
-      var payload = trackPayload({});
-      var errors = 0;
-      sweep.hidden = !all;
-      sweep.replaceChildren();
-      for (var option of views) {
-        box.textContent = "正在验证 · " + option.textContent;
-        var row = document.createElement("li");
-        try {
-          var result = await apiPost("/api/track/frame", {...payload, synthetic_view: Number(option.value)});
-          showTrackResult(result);
-          row.textContent = option.textContent + " · 净空 " + result.aim.eye_clearance_mm + " mm · " +
-            result.latency_ms + " ms · " + result.aim.safety;
-        } catch (error) {
-          if (!all) throw error;
-          errors++;
-          row.textContent = option.textContent + " · " + error.message;
+    $("pose-grid").innerHTML = (slots || []).map(function (s) {
+      var t0 = s.cam0_url ? '<img src="' + esc(s.cam0_url) + '?t=' + ts + '"/>' : "左目";
+      var t1 = s.cam1_url ? '<img src="' + esc(s.cam1_url) + '?t=' + ts + '"/>' : "右目";
+      return '<div class="pose-card ' + (s.captured ? "done" : "") + '">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;"><strong>' + (s.slot + 1) + ". " + esc(s.title) + '</strong><span class="mono" style="font-size:11px;color:' + (s.captured ? "var(--green)" : "var(--dim)") + ';">' + (s.captured ? "已拍 ✓" : "待拍") + "</span></div>" +
+        '<div style="font-size:12px;color:var(--muted);">' + esc(s.instruction) + "</div>" +
+        '<div class="pose-thumbs"><div class="pose-thumb">' + t0 + '</div><div class="pose-thumb">' + t1 + "</div></div>" +
+        '<button class="btn btn-sub" data-slot="' + s.slot + '">拍摄此姿态</button></div>';
+    }).join("");
+    $("pose-grid").querySelectorAll("[data-slot]").forEach(function (b) {
+      b.onclick = async function () {
+        var slot = Number(b.getAttribute("data-slot"));
+        if (liveRunning) await stopLive();
+        if ($("chk-countdown").checked) {
+          $("scan-msg").textContent = "倒计时 2 秒，请保持姿态...";
+          await new Promise(function (r) { setTimeout(r, 2000); });
         }
-        if (all) sweep.appendChild(row);
-      }
-      if (all) box.textContent = "完成 " + (views.length - errors) + " / " + views.length + " 视角 · 双目画面显示最近一次成功结果";
+        $("scan-msg").textContent = "正在抓拍姿态 #" + (slot + 1) + "...";
+        try {
+          await apiPost("/api/scan/capture", { subject_id: $("input-subject").value.trim() || "me_01", slot: slot });
+          $("scan-msg").textContent = "姿态 #" + (slot + 1) + " 采集完成 ✓";
+          await refreshStatus();
+        } catch (e) {
+          $("scan-msg").textContent = "抓拍失败：" + e.message;
+        }
+      };
     });
   }
-  $("btn-track-sim").onclick = () => simulateViews(false);
-  $("btn-track-all").onclick = () => simulateViews(true);
 
-  async function doDeploy(stageOnly) {
-    var box = $("deploy-msg");
-    $("btn-deploy-stage").disabled = $("btn-deploy-ssh").disabled = true;
-    box.textContent = stageOnly ? "正在打包部署包..." : "正在通过 SSH 上传并校验部署包...";
-    try {
-      var res = await apiPost("/api/deploy", {
-        model_id: document.getElementById("track-model").value || "demo",
-        stage_only: stageOnly,
-      });
-      var msg = "部署包已生成：" + res.staged.stage_dir + "（" + res.staged.files.length + " 个文件）";
-      if (res.deployed) msg += " ｜ 已部署到 " + res.deployed.ssh_host + ":" + res.deployed.remote_dir + "，板端 PING 成功";
-      box.textContent = msg;
-    } catch (err) { box.textContent = "部署失败: " + err.message; }
-  }
-  document.getElementById("btn-deploy-stage").onclick = function () { doDeploy(true); };
-  document.getElementById("btn-deploy-ssh").onclick = function () { doDeploy(false); };
-
-  function refreshFromControl(box) {
-    return refreshStatus().catch(error => { box.textContent = "刷新失败 · " + error.message; });
-  }
-  $("input-subject").onchange = () => refreshFromControl($("scan-msg"));
-  $("btn-refresh-models").onclick = () => refreshFromControl($("scan-msg"));
-  $("model-select").onchange = event => setViewerModel(event.target.value);
-  $("btn-viewer-fullscreen").onclick = async function () {
-    try {
-      await $("viewer-frame").requestFullscreen();
-    } catch (error) {
-      $("viewer-hint").textContent = "浏览器无法进入全屏，可在新标签中打开模型。";
+  $("btn-scan-clear").onclick = async function () {
+    await apiPost("/api/scan/clear", { subject_id: $("input-subject").value.trim() || "me_01" });
+    await refreshStatus();
+  };
+  $("btn-reconstruct").onclick = async function () {
+    var sid = $("input-subject").value.trim() || "me_01";
+    await apiPost("/api/scan/reconstruct", { subject_id: sid, mode: $("select-mode").value });
+    $("scan-msg").textContent = "后台 3D 重建已启动...";
+    clearInterval(appState.pollTimer);
+    appState.pollTimer = setInterval(async function () {
+      var job = await apiGet("/api/job");
+      $("scan-msg").textContent = job.message || job.status;
+      if (job.status === "done" || job.status === "error") {
+        clearInterval(appState.pollTimer);
+        await refreshStatus();
+        if (job.status === "done" && job.viewer_url) {
+          $("viewer-frame").src = job.viewer_url + "?t=" + Date.now();
+          $("link-fullscreen").href = job.viewer_url;
+        }
+      }
+    }, 600);
+  };
+  $("btn-refresh-models").onclick = refreshStatus;
+  $("model-select").onchange = function () {
+    var id = $("model-select").value;
+    if (id) {
+      $("viewer-frame").src = "/viewer/" + encodeURIComponent(id) + "?t=" + Date.now();
+      $("link-fullscreen").href = "/viewer/" + encodeURIComponent(id);
     }
   };
 
-  refreshStatus().catch(function (error) {
-    $("hdr-transport").textContent = "连接失败";
-    $("live-message").textContent = "无法读取工作台状态 · " + error.message;
+  async function runTrackFrame(syntheticView) {
+    if (syntheticView === null && liveRunning) await stopLive();
+    $("track-msg").textContent = "正在运行追踪验证...";
+    try {
+      var res = await apiPost("/api/track/frame", {
+        model_id: $("track-model").value || "demo",
+        target: $("track-target").value,
+        backend: $("track-backend").value,
+        synthetic_view: syntheticView,
+      });
+      var ts = Date.now();
+      if (res.cam0_url) { $("track-img-0").src = res.cam0_url + "?t=" + ts; $("track-img-0").style.display = "block"; $("track-empty-0").style.display = "none"; }
+      if (res.cam1_url) { $("track-img-1").src = res.cam1_url + "?t=" + ts; $("track-img-1").style.display = "block"; $("track-empty-1").style.display = "none"; }
+      $("track-safety").textContent = res.safety || "--";
+      $("track-aim").textContent = res.aim ? ("Y " + num(res.aim.yaw_deg) + "° / P " + num(res.aim.pitch_deg) + "°") : "--";
+      $("track-pose").textContent = res.pose ? ("Y " + num(res.pose.yaw_deg) + "°") : "--";
+      $("track-latency").textContent = num(res.latency_ms) + " ms · " + (res.backend || "");
+      $("track-msg").textContent = "追踪完成 ✓";
+    } catch (e) {
+      $("track-msg").textContent = "追踪失败：" + e.message;
+    }
+  }
+  $("btn-track-live").onclick = function () { runTrackFrame(null); };
+  $("btn-track-sim").onclick = function () { runTrackFrame(Number($("track-view").value)); };
+  $("btn-deploy-stage").onclick = async function () {
+    var r = await apiPost("/api/deploy", { model_id: $("track-model").value || "demo", stage_only: true });
+    $("track-msg").textContent = "部署包已生成：" + (r.stage_dir || "ok");
+  };
+  $("btn-deploy-ssh").onclick = async function () {
+    var r = await apiPost("/api/deploy", { model_id: $("track-model").value || "demo", stage_only: false });
+    $("track-msg").textContent = "已部署到板端：" + (r.remote_dir || "ok");
+  };
+
+  /* Keyboard Shortcuts */
+  document.addEventListener("keydown", function (e) {
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA")) return;
+    if (e.code === "Space" && !engOpen) { e.preventDefault(); toggleLive(); }
+    else if (e.key === "m" || e.key === "M") { $("nir-mirror").checked = !$("nir-mirror").checked; $("nir-mirror").onchange(); }
+    else if (e.key === "l" || e.key === "L") { $("nir-labels").checked = !$("nir-labels").checked; }
+    else if (e.key === "1") setStep(1);
+    else if (e.key === "2") setStep(2);
+    else if (e.key === "3") setStep(3);
   });
-  apiGet("/api/live/nir25").then(state => {
-    if (!nirRevision && !nirConfigPending) applyNirConfig(state.config);
-  }).catch(() => {});
+
+  /* Initial Status Hydration */
+  async function refreshStatus() {
+    var sid = $("input-subject").value.trim() || "me_01";
+    var st = await apiGet("/api/status?subject_id=" + encodeURIComponent(sid));
+    $("hdr-led").className = "led green";
+    $("hdr-transport").textContent = st.transport || "已连接";
+    isCalibrated = !!st.calibrated;
+    $("hdr-calib-led").className = "led " + (isCalibrated ? "green" : "amber");
+    $("hdr-calib").textContent = isCalibrated && st.calibration
+      ? ("已标定 · " + num(st.calibration.baseline_mm, 1) + " mm")
+      : ("未标定 (" + (st.board_pairs_count || 0) + " 组)");
+    $("step-tab-2").classList.toggle("done", isCalibrated);
+    updateCalibrationProgress(st.board_pairs_count || 0);
+    renderPoseCards(st.slots || []);
+
+    var models = st.models || [];
+    ["model-select", "track-model"].forEach(function (selId) {
+      var sel = $(selId);
+      var prev = sel.value;
+      sel.innerHTML = models.map(function (m) {
+        return '<option value="' + esc(m.id) + '">' + esc(m.label || m.id) + "</option>";
+      }).join("");
+      if (prev) sel.value = prev;
+    });
+  }
+
+  refreshStatus().catch(function (err) {
+    $("hdr-led").className = "led rose";
+    $("hdr-transport").textContent = "连接异常";
+    $("live-message").textContent = "无法读取工作台状态：" + err.message;
+  });
+  apiGet("/api/live/nir25").then(function (st) {
+    if (st && st.config) {
+      syncTargetUi(st.config.target_id);
+      $("nir-spot").value = String(st.config.spot_reff_mm);
+      $("nir-smoothing").value = st.config.smoothing;
+    }
+  }).catch(function () {});
 })();
 </script>
 </body>
