@@ -768,6 +768,7 @@ class RV1126BAdbFrameSource(FrameSource):
         was_running = False
         stop_info: dict[str, Any] | None = None
         restore_info: dict[str, Any] = {}
+        session_active = False
         try:
             busy = self._run_adb_shell(
                 "ps | grep '[v]4l2-ctl' || true; "
@@ -785,13 +786,15 @@ class RV1126BAdbFrameSource(FrameSource):
                 self._run_adb_shell(ctrl_cmd)
 
             session = HeldCaptureSession(self, max_duration_s=max_duration_s, stop_info=stop_info)
+            session_active = True
             yield session
         finally:
             cleanup_err: Exception | None = None
             try:
-                cleared = self._run_adb_shell(f"rm -f {capture_files} && printf 'cleared\\n'", check=False)
-                if cleared.returncode != 0 or cleared.stdout.strip() != "cleared":
-                    cleanup_err = RuntimeError("Could not verify removal of the board capture files")
+                if session_active:
+                    cleared = self._run_adb_shell(f"rm -f {capture_files} && printf 'cleared\\n'", check=False)
+                    if cleared.returncode != 0 or cleared.stdout.strip() != "cleared":
+                        cleanup_err = RuntimeError("Could not verify removal of the board capture files")
             finally:
                 try:
                     if self.restore_rkipc and was_running and (stop_info is not None or not self.is_rkipc_running()):
