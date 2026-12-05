@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 import threading
+import time
 import traceback
 from typing import Any, Callable
 import webbrowser
@@ -53,6 +54,8 @@ from .head_multiview import (
     fit_multiview_head_neck,
 )
 from .landmarks import DualViewLandmarkDetector
+from .nir25_live import NATIVE_SIZES, Nir25LiveTracker, unavailable_state
+from .spec_25pt import CutoffReason, TargetId
 from .triangulation import project_cam0_points, triangulate_landmarks
 from .web_viewer import VIEWER_HTML_NAME, export_web_viewer
 
@@ -173,6 +176,10 @@ class StudioSession:
         self._live_cond = threading.Condition()
         self._live_seq: int = 0
         self._live_telemetry: dict[str, Any] = {"running": False}
+        self._nir25_state = unavailable_state()
+        self._nir25_config = {"target_id": 1, "spot_reff_mm": 25., "smoothing": "balanced"}
+        self._nir25_generation = 0
+        self._nir25_updated = 0.
         self.active_model_id: str | None = "demo" if self.demo_dir.is_dir() else None
 
     def close(self) -> None:
@@ -430,105 +437,98 @@ class StudioSession:
         with self._live_cond:
             return dict(self._live_telemetry)
 
-    def start_live_stream(self, *, max_duration_s: float = 120.0) -> dict[str, Any]:
+    def get_nir25_state(self) -> dict[str, Any]:
         with self._live_cond:
-            if self._live_thread is not None and self._live_thread.is_alive():
-                return dict(self._live_telemetry)
-            self._live_stop.clear()
-            self._live_telemetry = {"running": True, "seq": self._live_seq, "message": "正在连接 RV1126B 启动高速双目流..."}
+            state = self._nir25_state
+            if state["seq"] and (not self._live_telemetry["running"] or time.monotonic() - self._nir25_updated > .5):
+                state = unavailable_state()
+            return {**state, "config": dict(self._nir25_config)}
 
+    def configure_nir25(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict) or set(body) - {"target_id", "spot_reff_mm", "smoothing", "reset"}:
+            raise ValueError("Invalid NI25 configuration keys")
+        with self._live_cond:
+            config = {**self._nir25_config, **{k: v for k, v in body.items() if k != "reset"}}
+            target, spot, smoothing = (config[k] for k in ("target_id", "spot_reff_mm", "smoothing"))
+            if type(target) is not int or target not in {int(t) for t in TargetId}:
+                raise ValueError("target_id must be an integer from 0 to 9")
+            if type(spot) not in (int, float) or spot not in (15., 25.):
+                raise ValueError("spot_reff_mm must be 15 or 25")
+            if smoothing not in ("smooth", "balanced", "fast") or type(body.get("reset", False)) is not bool:
+                raise ValueError("Invalid smoothing or reset value")
+            if config != self._nir25_config or body.get("reset"):
+                self._nir25_config = config
+                self._nir25_generation += 1
+                self._nir25_state = unavailable_state()
+                self._live_cond.notify_all()
+            return {"config": dict(config)}
+
+    def start_live_stream(self, *, max_duration_s: float = 120.0) -> dict[str, Any]:
         def _live_worker() -> None:
+            import select
             import shlex
             import struct
             import subprocess
             import time as _time
 
-            ai_lock = threading.Lock()
-            ai_state: dict[str, Any] = {
-                "busy": False,
-                "cam0_corners": 0,
-                "cam1_corners": 0,
-                "shared_corners": 0,
-                "cam0_face_ok": False,
-                "cam1_face_ok": False,
-                "pts0": None,
-                "pts1": None,
-                "lm0_pts": None,
-                "lm0_ok": False,
-                "lm1_pts": None,
-                "lm1_ok": False,
-            }
+            latest = None
+            finished = False
 
-            def _run_ai(bgr0: np.ndarray, bgr1: np.ndarray) -> None:
+            def _run_tracker() -> None:
+                processed, generation = -1, -1
+                tracker = None
                 try:
-                    tmp_pair = StereoFramePair(
-                        pair_id=0,
-                        cam0=CameraFrame(CAM0_DEFAULTS["sensor_id"], bgr0, 0.0, 0, {}),
-                        cam1=CameraFrame(CAM1_DEFAULTS["sensor_id"], bgr1, 0.0, 0, {}),
-                        sync_delta_ms=0.0,
-                        source_mode="live_preview",
-                    )
-                    lm0, lm1 = self._get_detector().detect_pair(tmp_pair)
-                    pts0, pts1, shared = self._detect_board_corners(tmp_pair)
-                    with ai_lock:
-                        ai_state.update(
-                            {
-                                "cam0_corners": int(len(pts0)),
-                                "cam1_corners": int(len(pts1)),
-                                "shared_corners": int(shared),
-                                "cam0_face_ok": bool(lm0.detected),
-                                "cam1_face_ok": bool(lm1.detected),
-                                "pts0": pts0,
-                                "pts1": pts1,
-                                "lm0_pts": lm0.points_px,
-                                "lm0_ok": bool(lm0.detected),
-                                "lm1_pts": lm1.points_px,
-                                "lm1_ok": bool(lm1.detected),
-                            }
-                        )
-                except Exception:
-                    pass
+                    tracker = Nir25LiveTracker(self.calib_path)
+                    while True:
+                        with self._live_cond:
+                            self._live_cond.wait_for(
+                                lambda: finished or self._live_stop.is_set()
+                                or (latest is not None and latest[0] != processed))
+                            if finished or self._live_stop.is_set():
+                                return
+                            seq, frames, timestamps, dimensions, received_at, fps = latest
+                            config = dict(self._nir25_config)
+                            revision = self._nir25_generation
+                        smoothing = config.pop("smoothing")
+                        if revision != generation:
+                            tracker.reset(smoothing)
+                            generation = revision
+                        state = tracker.track(
+                            *frames, seq=seq, timestamps_us=timestamps, received_at=received_at,
+                            fps=fps, native_sizes=dimensions, **config)
+                        processed = seq
+                        with self._live_cond:
+                            if not finished and not self._live_stop.is_set() and revision == self._nir25_generation:
+                                self._nir25_state = state
+                                self._nir25_updated = received_at
+                except Exception as exc:
+                    with self._live_cond:
+                        if not finished and not self._live_stop.is_set():
+                            self._nir25_state = unavailable_state(CutoffReason.INVALID_INPUT, error=str(exc))
                 finally:
-                    with ai_lock:
-                        ai_state["busy"] = False
+                    if tracker is not None:
+                        tracker.close()
 
-            def _publish_frames(bgr0: np.ndarray, bgr1: np.ndarray, sync_ms: float, t_prev: float) -> float:
-                with ai_lock:
-                    if not ai_state["busy"]:
-                        ai_state["busy"] = True
-                        threading.Thread(target=_run_ai, args=(bgr0.copy(), bgr1.copy()), daemon=True).start()
-                    snap = dict(ai_state)
+            tracking = threading.Thread(target=_run_tracker, name="studio-nir25", daemon=True)
+            tracking.start()
 
-                vis0 = _draw_overlays(
-                    bgr0,
-                    board_corners=snap["pts0"],
-                    face_points_px=snap["lm0_pts"],
-                    face_detected=snap["lm0_ok"],
-                )
-                vis1 = _draw_overlays(
-                    bgr1,
-                    board_corners=snap["pts1"],
-                    face_points_px=snap["lm1_pts"],
-                    face_detected=snap["lm1_ok"],
-                )
-                jpg0 = _encode_preview_jpeg(vis0, max_width=860, quality=76)
-                jpg1 = _encode_preview_jpeg(vis1, max_width=860, quality=76)
+            def _publish_frames(bgr0, bgr1, sync_ms, t_prev, timestamps, dimensions):
+                nonlocal latest
                 t_now = _time.monotonic()
-                dt = max(1e-3, t_now - t_prev)
+                fps = round(1.0 / max(1e-3, t_now - t_prev), 1)
+                jpg0 = _encode_preview_jpeg(bgr0, max_width=860, quality=76)
+                jpg1 = _encode_preview_jpeg(bgr1, max_width=860, quality=76)
                 with self._live_cond:
                     self._image_cache["live_cam0"] = jpg0
                     self._image_cache["live_cam1"] = jpg1
                     self._live_seq += 1
+                    latest = (self._live_seq, (bgr0, bgr1), timestamps, dimensions, t_now, fps)
                     self._live_telemetry = {
-                        "running": True,
-                        "seq": self._live_seq,
-                        "fps": round(1.0 / dt, 1),
+                        "running": True, "seq": self._live_seq, "fps": fps,
                         "sync_delta_ms": round(float(sync_ms), 2),
-                        "cam0_corners": snap["cam0_corners"],
-                        "cam1_corners": snap["cam1_corners"],
-                        "shared_corners": snap["shared_corners"],
-                        "cam0_face_ok": snap["cam0_face_ok"],
-                        "cam1_face_ok": snap["cam1_face_ok"],
+                        "cam0_corners": 0, "cam1_corners": 0, "shared_corners": 0,
+                        "cam0_face_ok": any(self._nir25_state["cam0_overlay"]["points"]),
+                        "cam1_face_ok": any(self._nir25_state["cam1_overlay"]["points"]),
                     }
                     self._live_cond.notify_all()
                 return t_now
@@ -569,24 +569,46 @@ class StudioSession:
 
                                 tcp_port = 18765
                                 proc = subprocess.Popen(
-                                    [*base, f"{shlex.quote(remote_bin)} 15 {tcp_port}"],
+                                    [*base, f"{shlex.quote(remote_bin)} 15 {tcp_port} 4 0 1 DVL3"],
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE,
                                 )
                                 sock: _socket.socket | None = None
                                 try:
                                     assert proc.stdout is not None
+                                    startup_deadline = _time.monotonic() + 10
+                                    while not self._live_stop.is_set() and _time.monotonic() < startup_deadline:
+                                        if select.select([proc.stdout], [], [], .2)[0]:
+                                            break
+                                    else:
+                                        raise TimeoutError("Timed out waiting for live streamer")
                                     ready_line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
-                                    if not ready_line.startswith("READY"):
-                                        err_txt = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                                        raise RuntimeError(f"Live streamer failed to start: {ready_line!r} {err_txt}")
+                                    if ready_line != f"READY {tcp_port}":
+                                        raise RuntimeError(f"Live streamer failed to start: {ready_line!r}")
                                     sock = _socket.create_connection((str(source.host), tcp_port), timeout=5.0)
                                     deadline = _time.monotonic() + max_duration_s
                                     while not self._live_stop.is_set() and _time.monotonic() < deadline:
                                         hdr = _recv_exact(sock, 28)
-                                        if hdr is None or hdr[:4] != b"DVL2":
+                                        if hdr is None:
                                             break
-                                        w0, h0, w1, h1, sync_us, _seq = struct.unpack("<6I", hdr[4:28])
+                                        w0, h0, w1, h1, sync_us, _seq = struct.unpack("<6I", hdr[4:])
+                                        if hdr[:4] == b"DVL3":
+                                            extension = _recv_exact(sock, 32)
+                                            if extension is None:
+                                                break
+                                            t0, t1, nw0, nh0, nw1, nh1 = struct.unpack("<2Q4I", extension)
+                                            dimensions = ((nw0, nh0), (nw1, nh1))
+                                        elif hdr[:4] == b"DVL2":
+                                            t0 = _time.monotonic_ns() // 1000
+                                            t1 = t0 - sync_us
+                                            dimensions = NATIVE_SIZES
+                                        else:
+                                            raise ValueError("Unknown live stream protocol")
+                                        if dimensions != NATIVE_SIZES or any(
+                                            d <= 0 or d > limit or d % 2
+                                            for d, limit in zip((w0, h0, w1, h1), (*dimensions[0], *dimensions[1]))
+                                        ):
+                                            raise ValueError("Invalid DVL stream dimensions")
                                         n0 = (w0 * h0 * 3) // 2
                                         n1 = (w1 * h1 * 3) // 2
                                         b0 = _recv_exact(sock, n0)
@@ -597,7 +619,7 @@ class StudioSession:
                                         yuv1 = np.frombuffer(b1, dtype=np.uint8).reshape((h1 * 3) // 2, w1)
                                         bgr0 = cv2.cvtColor(yuv0, cv2.COLOR_YUV2BGR_I420)
                                         bgr1 = cv2.cvtColor(yuv1, cv2.COLOR_YUV2BGR_I420)
-                                        t_prev = _publish_frames(bgr0, bgr1, sync_us / 1000.0, t_prev)
+                                        t_prev = _publish_frames(bgr0, bgr1, sync_us / 1000.0, t_prev, (t0, t1), dimensions)
                                 finally:
                                     if sock is not None:
                                         try:
@@ -610,6 +632,7 @@ class StudioSession:
                                     except Exception:
                                         try:
                                             proc.kill()
+                                            proc.wait(timeout=2.0)
                                         except Exception:
                                             pass
                                     source._run_adb_shell("pkill -INT rv1126b_live_stream 2>/dev/null || true; rm -f /tmp/rv1126b_live_stream", check=False)
@@ -620,28 +643,41 @@ class StudioSession:
                                 from contextlib import nullcontext
                                 ctx = nullcontext(source)
                             with ctx as sess:
-                                while not self._live_stop.is_set():
+                                deadline = _time.monotonic() + max_duration_s
+                                while not self._live_stop.is_set() and _time.monotonic() < deadline:
                                     pair = sess.capture_pair(self.max_sync_ms)
-                                    t_prev = _publish_frames(pair.cam0.image_bgr, pair.cam1.image_bgr, pair.sync_delta_ms, t_prev)
+                                    frames = (pair.cam0, pair.cam1)
+                                    timestamps = tuple(max(0, round(f.timestamp_ms * 1000)) for f in frames)
+                                    dimensions = tuple((f.image_bgr.shape[1], f.image_bgr.shape[0]) for f in frames)
+                                    t_prev = _publish_frames(*(f.image_bgr for f in frames), pair.sync_delta_ms,
+                                                             t_prev, timestamps, dimensions)
             except Exception as exc:
                 with self._live_cond:
                     self._live_telemetry = {"running": False, "error": str(exc), "seq": self._live_seq}
                     self._live_cond.notify_all()
             finally:
                 with self._live_cond:
+                    finished = True
+                    self._nir25_state = unavailable_state()
                     if self._live_telemetry.get("running"):
                         self._live_telemetry = {**self._live_telemetry, "running": False}
                     self._live_cond.notify_all()
+                tracking.join(timeout=2)
 
-        t = threading.Thread(target=_live_worker, daemon=True)
         with self._live_cond:
-            self._live_thread = t
-        t.start()
-        return self.get_live_status()
+            if self._live_thread is not None and self._live_thread.is_alive():
+                return dict(self._live_telemetry)
+            self._live_stop.clear()
+            self._nir25_state = unavailable_state()
+            self._live_telemetry = {"running": True, "seq": self._live_seq, "message": "正在连接 RV1126B 启动高速双目流..."}
+            self._live_thread = threading.Thread(target=_live_worker, name="studio-video", daemon=True)
+            self._live_thread.start()
+            return dict(self._live_telemetry)
 
     def stop_live_stream(self) -> dict[str, Any]:
-        self._live_stop.set()
         with self._live_cond:
+            self._live_stop.set()
+            self._nir25_state = unavailable_state()
             self._live_cond.notify_all()
             t = self._live_thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
@@ -1474,6 +1510,9 @@ def create_studio_server(
                         subject_id = kv.split("=", 1)[1]
                 self._send_json(session.faceid_status(subject_id))
                 return
+            if path_part == "/api/live/nir25":
+                self._send_json(session.get_nir25_state())
+                return
             if path_part == "/api/live/status":
                 self._send_json(session.get_live_status())
                 return
@@ -1553,6 +1592,9 @@ def create_studio_server(
             route = self.path.split("?", 1)[0]
             try:
                 body = self._read_json_body()
+                if route == "/api/live/nir25/config":
+                    self._send_json(session.configure_nir25(body))
+                    return
                 if route == "/api/live/start":
                     self._send_json(session.start_live_stream(max_duration_s=float(body.get("max_duration_s", 120.0))))
                     return
@@ -1844,6 +1886,14 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-size: 13px;
   }
   .cam-frame img { width: 100%; height: 100%; object-fit: contain; display: none; }
+  .nir-view { position: relative; }
+  .nir-view canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .nir-view.mirror img { transform: scaleX(-1); }
+  #nir-gate { font-size: 1.3rem; font-weight: 750; color: #ff8997; }
+  #nir-gate.open { color: #6ee7a6; }
+  #nir-reasons { color: #ffadb6; overflow-wrap: anywhere; }
+  #nir-points { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 4px 14px; font-variant-numeric: tabular-nums; }
   .pose-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
@@ -2023,7 +2073,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <span id="hdr-calib" class="pill warn">未标定</span>
   </div>
   <nav class="tabs">
-    <button class="tab-btn active" id="tab-calib">1. 实时双目 &amp; 标定</button>
+    <button class="tab-btn active" id="tab-calib">实时双目 &amp; 标定</button>
     <button class="tab-btn" id="tab-scan">2. 扫描我的脸</button>
     <button class="tab-btn" id="tab-viewer">3. 3D 网页查看</button>
     <button class="tab-btn" id="tab-track">4. 追踪 &amp; 板端部署</button>
@@ -2032,6 +2082,19 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <main>
   <section id="page-calib" class="tab-page active">
+    <h2>实时双目 25 点安全追踪</h2>
+    <div class="status-box" aria-live="polite">
+      <div id="nir-gate">🔴 硬件断光 CUTOFF_LASER</div>
+      <div id="nir-reasons">等待双目追踪结果</div>
+      <div id="nir-telemetry"></div>
+    </div>
+    <div class="toolbar">
+      <div id="nir-targets" role="group" aria-label="照射靶区"></div>
+      <label>光斑 <select id="nir-spot"><option value="25">5 cm</option><option value="15">3 cm</option></select></label>
+      <label>平滑 <select id="nir-smoothing"><option value="balanced">均衡</option><option value="smooth">稳定</option><option value="fast">灵敏</option></select></label>
+      <label><input type="checkbox" id="nir-mirror"> 镜像</label>
+      <label><input type="checkbox" id="nir-labels" checked> 点号</label>
+    </div>
     <div class="toolbar">
       <button class="btn-primary" id="btn-live-toggle">▶ 开启连续实时视频</button>
       <button class="btn-sec" id="btn-preview">单帧抓拍预览</button>
@@ -2048,19 +2111,22 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="dual-grid">
       <div class="cam-card">
         <h3>左目 Cam0 (sc530ai · 2880×1616)</h3>
-        <div class="cam-frame">
+        <div class="cam-frame nir-view">
           <img id="preview-img-0" alt="cam0 preview" />
+          <canvas id="nir-canvas-0" aria-hidden="true"></canvas>
           <span id="preview-empty-0">点击上方「拍摄实时预览」获取实时画面</span>
         </div>
       </div>
       <div class="cam-card">
         <h3>右目 Cam1 (gc2093 · 1920×1080)</h3>
-        <div class="cam-frame">
+        <div class="cam-frame nir-view">
           <img id="preview-img-1" alt="cam1 preview" />
+          <canvas id="nir-canvas-1" aria-hidden="true"></canvas>
           <span id="preview-empty-1">点击上方「拍摄实时预览」获取实时画面</span>
         </div>
       </div>
     </div>
+    <details><summary>25 点 3D 坐标（X · Y · Z mm）</summary><div id="nir-points"></div></details>
   </section>
 
   <section id="page-scan" class="tab-page">
@@ -2281,11 +2347,215 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
+  var nirState = null;
+  var nirFetching = false;
+  var nirRevision = 0;
+  var nirDisplay = [[], []];
+  var nirColors = ["#6be8ff", "#58e5a4", "#ffd17a", "#c6a3ff"];
+  var nirEdges = [[0,1],[2,3],[0,4],[2,4],[4,5],[5,6],[6,7],[6,8],
+                  [9,11],[11,10],[9,13],[10,14],[9,12],[10,12],[15,16],[17,18],
+                  [19,20],[20,21],[20,22],[21,23],[22,24],[23,19],[24,19]];
+  var nirTargetButtons = [];
+  var nirTargetNames = ["无靶区","左法令纹","右法令纹","左嘴角","右嘴角","左耳","右耳","正颈","左颈","右颈"];
+  nirTargetNames.forEach(function (name, i) {
+    var button = document.createElement("button");
+    button.className = "btn-sec";
+    button.textContent = name;
+    button.onclick = function () { configureNir({target_id:i}); };
+    document.getElementById("nir-targets").appendChild(button);
+    nirTargetButtons.push(button);
+  });
+  var nirCoordinates = Array.from({length:25}, function (_, i) {
+    var el = document.createElement("span");
+    el.textContent = "P" + i + " · —";
+    document.getElementById("nir-points").appendChild(el);
+    return el;
+  });
+  document.getElementById("nir-spot").onchange = function (event) {
+    configureNir({spot_reff_mm:Number(event.target.value)});
+  };
+  document.getElementById("nir-smoothing").onchange = function (event) {
+    configureNir({smoothing:event.target.value});
+  };
+  document.getElementById("nir-mirror").onchange = function (event) {
+    document.querySelectorAll(".nir-view").forEach(function (el) {
+      el.classList.toggle("mirror", event.target.checked);
+    });
+  };
+
+  function applyNirConfig(config) {
+    if (!config) return;
+    nirTargetButtons.forEach(function (button, i) {
+      button.className = i === config.target_id ? "btn-primary" : "btn-sec";
+      button.setAttribute("aria-pressed", String(i === config.target_id));
+    });
+    document.getElementById("nir-spot").value = config.spot_reff_mm;
+    document.getElementById("nir-smoothing").value = config.smoothing;
+  }
+
+  async function configureNir(config) {
+    ++nirRevision;
+    nirState = null;
+    drawNirStatus(null);
+    try {
+      var result = await apiPost("/api/live/nir25/config", config);
+      applyNirConfig(result.config);
+    } catch (e) {
+      document.getElementById("nir-reasons").textContent = e.message;
+    }
+  }
+
+  function drawNirStatus(state) {
+    var safety = state && state.safety;
+    var open = safety && !safety.cutoff_laser;
+    var gate = document.getElementById("nir-gate");
+    gate.classList.toggle("open", Boolean(open));
+    gate.textContent = open ? "🟢 允许出光 GATE OPEN" : "🔴 硬件断光 CUTOFF_LASER";
+    var reasons = state && (state.error || [safety.message, ...safety.cutoff_reasons_list].filter(Boolean).join(" · "));
+    document.getElementById("nir-reasons").textContent = (reasons || "等待双目追踪结果") +
+      (safety && (safety.guidance_flags & 1) ? " · ⚠️ 请微调转头（入射角 > 35°）" : "");
+    document.getElementById("nir-telemetry").textContent = state && state.seq ?
+      state.fps + " fps 视频 · " + state.track_fps + " fps 追踪 · " + state.latency_ms + " ms 延迟 · " +
+      state.sync_delta_ms + " ms 同步差 · " + (safety.reproj_rmse_px?.toFixed(2) ?? "—") +
+      " px RMSE · " + safety.skull_common_count + " 头骨共视 · " + safety.head_speed_mm_s.toFixed(1) +
+      " mm/s · 入射角 " + (safety.incidence_deg?.toFixed(1) ?? "—") + "°" : "";
+    nirCoordinates.forEach(function (el, i) {
+      var point = state && state.points_mm[i];
+      el.textContent = "P" + i + " · " + (point ? point.xyz_cam0_mm.map(x => x.toFixed(1)).join(" / ") : "—");
+      el.title = point?.source || "";
+    });
+  }
+
+  var nirLastResponse = 0;
+  setInterval(async function () {
+    if (!liveRunning || nirFetching) return;
+    nirFetching = true;
+    var revision = nirRevision;
+    try {
+      var state = await apiGet("/api/live/nir25");
+      if (liveRunning && revision === nirRevision) {
+        nirState = state;
+        nirLastResponse = performance.now();
+        applyNirConfig(state.config);
+        drawNirStatus(state);
+      }
+    } catch (e) {
+      nirState = null;
+      drawNirStatus(null);
+    } finally {
+      nirFetching = false;
+    }
+  }, 50);
+  applyNirConfig({target_id:1, spot_reff_mm:25, smoothing:"balanced"});
+
+  var nirDrawTime = 0;
+  function drawNir(now) {
+    requestAnimationFrame(drawNir);
+    if (nirState && now - nirLastResponse > 500) {
+      nirState = null;
+      drawNirStatus(null);
+    }
+    var alpha = 1 - Math.exp(-Math.max(0, now - nirDrawTime) / 24);
+    nirDrawTime = now;
+    for (var view = 0; view < 2; view++) {
+      var canvas = document.getElementById("nir-canvas-" + view);
+      var img = document.getElementById("preview-img-" + view);
+      var w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
+      if (!w || !h) continue;
+      if (canvas.width !== Math.round(w*dpr)) canvas.width = Math.round(w*dpr);
+      if (canvas.height !== Math.round(h*dpr)) canvas.height = Math.round(h*dpr);
+      var ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      if (!liveRunning || !nirState || !img.naturalWidth) {
+        nirDisplay[view] = [];
+        continue;
+      }
+      var scale = Math.min(w/img.naturalWidth, h/img.naturalHeight);
+      var iw = img.naturalWidth*scale, ih = img.naturalHeight*scale;
+      var mirror = document.getElementById("nir-mirror").checked;
+      var screen = (u,v) => [(w-iw)/2 + iw*(mirror ? 1-u : u), (h-ih)/2 + ih*v];
+      var overlay = nirState["cam" + view + "_overlay"];
+      var display = nirDisplay[view];
+      var points = overlay.points.map(function (point, i) {
+        if (!point) return display[i] = null;
+        var previous = display[i];
+        var u = previous ? previous.u + alpha*(point.u-previous.u) : point.u;
+        var v = previous ? previous.v + alpha*(point.v-previous.v) : point.v;
+        display[i] = {u:u, v:v};
+        return screen(u,v);
+      });
+      var color = i => nirColors[i < 9 ? 0 : i < 15 ? 1 : i < 19 ? 2 : 3];
+      var line = function (a,b) {
+        ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...b); ctx.stroke();
+      };
+      ctx.lineWidth = 1.2;
+      nirEdges.forEach(function (edge) {
+        if (points[edge[0]] && points[edge[1]]) {
+          ctx.strokeStyle = color(edge[0]) + "95";
+          line(points[edge[0]],points[edge[1]]);
+        }
+      });
+      var intrusion = nirState.safety.cutoff_reasons_list.includes("EYE_SPHERE_INTRUSION");
+      overlay.eye_spheres.forEach(function (ring) {
+        if (!ring || !ring.length) return;
+        ctx.beginPath();
+        ctx.moveTo(...screen(...ring[0]));
+        ring.slice(1).forEach(uv => ctx.lineTo(...screen(...uv)));
+        ctx.closePath();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = intrusion ? (Math.floor(now/170)%2 ? "#ff2f52" : "#fff2f4") : "#52dbff";
+        ctx.fillStyle = intrusion ? "#ff284a55" : "#38bdf833";
+        ctx.fill(); ctx.stroke();
+      });
+      if (overlay.target) {
+        var c = screen(...overlay.target[0]), end = screen(...overlay.target[1]);
+        ctx.strokeStyle = "#f8fafc"; ctx.lineWidth = 2;
+        line([c[0]-8,c[1]],[c[0]+8,c[1]]);
+        line([c[0],c[1]-8],[c[0],c[1]+8]);
+        line(c,end);
+        var angle = Math.atan2(end[1]-c[1],end[0]-c[0]);
+        for (var sign of [-1,1]) line(end,[end[0]-7*Math.cos(angle+sign*.5),end[1]-7*Math.sin(angle+sign*.5)]);
+      }
+      ctx.font = "11px monospace";
+      points.forEach(function (p, i) {
+        if (!p) return;
+        var point = overlay.points[i];
+        ctx.fillStyle = ctx.strokeStyle = color(i);
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(p[0],p[1],point.source === "TEMPLATE_FILLED" ? 4.5 : 3,0,2*Math.PI);
+        if (point.source === "TRIANGULATED") ctx.fill();
+        else {
+          if (point.source === "TEMPLATE_FILLED") ctx.setLineDash([2,2]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        if (document.getElementById("nir-labels").checked) {
+          ctx.strokeStyle = "#08131b"; ctx.lineWidth = 2.5;
+          ctx.strokeText("P"+i,p[0]+5,p[1]-4); ctx.fillText("P"+i,p[0]+5,p[1]-4);
+        }
+        if (!point.glare_weight) {
+          ctx.strokeStyle = "#ff3e59"; ctx.lineWidth = 2;
+          line([p[0]+4,p[1]+4],[p[0]+9,p[1]+9]);
+          line([p[0]+4,p[1]+9],[p[0]+9,p[1]+4]);
+        }
+      });
+    }
+  }
+  requestAnimationFrame(drawNir);
+
   var liveStreamTimer = null;
   var liveRunning = false;
 
   function setLiveBtn(on) {
     liveRunning = on;
+    if (!on) {
+      ++nirRevision;
+      nirState = null;
+      nirDisplay = [[], []];
+      drawNirStatus(null);
+    }
     var btn = document.getElementById("btn-live-toggle");
     btn.textContent = on ? "⏹ 停止实时视频" : "▶ 开启连续实时视频";
     btn.className = on ? "btn-danger" : "btn-primary";
@@ -2324,9 +2594,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
           if (st.seq > 0) {
             box.textContent = "实时双目视频流中 · 帧 #" + st.seq + " · " + (st.fps || "-") + " fps | 同步差 " +
-              st.sync_delta_ms + " ms | 左角点 " + st.cam0_corners + " 右角点 " + st.cam1_corners +
-              " 共视 " + st.shared_corners + " | 人脸: 左=" + (st.cam0_face_ok ? "OK" : "未检出") +
-              " 右=" + (st.cam1_face_ok ? "OK" : "未检出");
+              st.sync_delta_ms + " ms";
           }
         } catch (e) {}
       }, 450);
