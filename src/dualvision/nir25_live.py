@@ -21,9 +21,9 @@ from .landmarks import DualViewLandmarkDetector
 from .spec_25pt import CutoffReason, PointSource, TargetId
 
 NATIVE_SIZES = ((2880, 1616), (1920, 1080))
-# The neutral ICT correspondence puts the iBUG alar edges and chin
-# closer to MP391/165 and MP175. P13/P14 use the exact template vertices.
-FACE_INDICES = (362, 263, 133, 33, 6, 197, 4, 391, 165, 291, 61, 11, 175, 280, 50)
+# Map MediaPipe 468 indices to anatomical P0-P14:
+# P7/P8 use true alar outer edges (358/129); P13/P14 match nir25_skull_template.h (280/50).
+FACE_INDICES = (362, 263, 133, 33, 6, 197, 4, 358, 129, 291, 61, 11, 175, 280, 50)
 PROFILE_POINTS = {
     0: "left_eye_inner", 1: "left_eye_outer", 2: "right_eye_inner",
     3: "right_eye_outer", 6: "nose_tip", 9: "mouth_left", 10: "mouth_right",
@@ -81,16 +81,41 @@ def nominal_calibration():
 
 
 def _glare(image, points, confidence):
+    h, w = image.shape[:2]
+    is_preview = max(w, h) <= 960
+    radius = 1 if is_preview else 3
+    arr = np.asarray(image)
+    weights = np.ones(len(points), dtype=float)
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        for i in np.flatnonzero(confidence):
+            u, v = float(points[i, 0]), float(points[i, 1])
+            if not (np.isfinite(u) and np.isfinite(v)) or u < 0 or u >= w or v < 0 or v >= h:
+                weights[i] = 0.0
+                continue
+            x, y = int(round(u)), int(round(v))
+            patch = arr[max(0, y - radius):min(h, y + radius + 1), max(0, x - radius):min(w, x + radius + 1)]
+            if patch.size == 0:
+                weights[i] = 0.0
+                continue
+            b_f = patch[:, :, 0].astype(np.float64)
+            g_f = patch[:, :, 1].astype(np.float64)
+            r_f = patch[:, :, 2].astype(np.float64)
+            gb_max = np.maximum(g_f, b_f)
+            # Suppress genuine red/NIR LED glare (strong R channel dominance) or severe R-channel clip
+            # without false-triggering on single specular pixels or bright neutral white indoor lighting.
+            red_glare = (r_f >= 235.0) & ((r_f - gb_max) >= 40.0)
+            hard_clip_frac = float(np.mean(r_f >= 253.0))
+            if np.any(red_glare) or hard_clip_frac >= 0.5:
+                weights[i] = 0.0
+        return weights
     try:
         from .glare_weight import compute_point_glare_weights
     except ImportError:
-        weights = np.ones(len(points))
-        for i in np.flatnonzero(confidence):
-            x, y = points[i].astype(int)
-            patch = image[max(0, y-2):y+3, max(0, x-2):x+3, 2]
-            weights[i] = float(not np.any(patch >= 250))
         return weights
-    return np.asarray(compute_point_glare_weights(image, points), dtype=float)
+    return np.asarray(
+        compute_point_glare_weights(image, points, patch_radius_px=radius, dilate_radius_px=1, soft_falloff_px=2.0),
+        dtype=float,
+    )
 
 
 class _Ni25Pipe:
@@ -249,26 +274,40 @@ class Nir25LiveTracker:
 
         for side, i, brow, rim, jaw in (("left", 15, 454, 356, 397), ("right", 17, 234, 127, 172)):
             name = side + "_ear_tragus"
-            if name in pose.points_px:
-                points[i], confidence[i] = pose.points_px[name], pose.confidence[name]
-                if face.detected:
-                    points[i] = .75 * points[i] + .25 * face.points_px[brow]
-            elif face.detected:
-                points[i], confidence[i] = face.points_px[brow], .35
+            other_name = ("right" if side == "left" else "left") + "_ear_tragus"
+            occluded = False
             if face.detected:
                 cheek_width = np.linalg.norm(face.points_px[brow] - points[6])
                 opposite_width = np.linalg.norm(face.points_px[234 if i == 15 else 454] - points[6])
-                if cheek_width < .53 * opposite_width:
-                    confidence[i] *= .35
-            if confidence[i] and face_height > 1:
-                points[i+1] = points[i] + .22 * face_height * up
-                if face.detected:
-                    points[i+1] = .8 * points[i+1] + .2 * face.points_px[rim]
-                confidence[i+1] = .85 * confidence[i]
+                if opposite_width > 1.0 and cheek_width < 0.55 * opposite_width:
+                    occluded = True
+            elif name in pose.points_px and other_name in pose.points_px and confidence[6] > 0:
+                # At steep profile turns (>60 deg), hide the occluded far-side ear that collapses near nose/eye.
+                d_self = np.linalg.norm(np.asarray(pose.points_px[name]) - points[6])
+                d_other = np.linalg.norm(np.asarray(pose.points_px[other_name]) - points[6])
+                if d_other > 1.0 and d_self < 0.62 * d_other:
+                    occluded = True
+
+            if not occluded:
+                if name in pose.points_px:
+                    points[i], confidence[i] = pose.points_px[name], pose.confidence[name]
+                    if face.detected:
+                        # Blend toward preauricular contour so P15/P17 sit on the anatomical tragus (耳屏).
+                        points[i] = 0.45 * points[i] + 0.55 * face.points_px[brow]
+                elif face.detected:
+                    points[i], confidence[i] = face.points_px[brow], 0.35
+                if confidence[i] and face_height > 1:
+                    points[i + 1] = points[i] + 0.18 * face_height * up
+                    if face.detected:
+                        points[i + 1] = 0.75 * points[i + 1] + 0.25 * face.points_px[rim]
+                    confidence[i + 1] = 0.85 * confidence[i]
+
             if face.detected:
                 neck = 21 if i == 15 else 22
-                points[neck] = face.points_px[jaw] - .22 * face_height * up
-                confidence[neck] = .78 * face.confidence[jaw]
+                # Pull upper lateral neck inward from wide jaw corner toward anatomical neck silhouette.
+                jaw_inward = 0.78 * face.points_px[jaw] + 0.22 * points[12]
+                points[neck] = jaw_inward - 0.22 * face_height * up
+                confidence[neck] = 0.78 * face.confidence[jaw]
 
         shoulders = ("shoulder_left", "shoulder_right")
         if all(name in pose.points_px for name in shoulders):
@@ -367,12 +406,15 @@ class Nir25LiveTracker:
                 if all(index in raw_head for index in (2*i, 2*i + 1)):
                     raw_head[25+i] = np.asarray(center)
         if self.previous_time is not None and 0 < ts - self.previous_time < .4:
+            dt = ts - self.previous_time
             common = raw_head.keys() & self.previous_head.keys()
             velocity = [np.linalg.norm(raw_head[i] - self.previous_head[i]) for i in common]
-            sample = float(np.median(velocity)) / (ts - self.previous_time) if velocity else self.speed
-            self.speed = max(sample, self.speed * np.exp(-(ts - self.previous_time) / .18))
+            sample = min(float(np.median(velocity)) / dt, 2000.0) if velocity else 0.0
+            self.speed = max(sample, self.speed * np.exp(-dt / .18))
+            if self.speed < 0.5:
+                self.speed = 0.0
         else:
-            self.speed = 0.
+            self.speed = 0.0
         self.previous_head, self.previous_time = raw_head, ts
 
         overlays = []

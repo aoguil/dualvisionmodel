@@ -114,8 +114,8 @@ def _scene(calibration):
         points[list(FACE_INDICES)] = uv[:15]
         points[[454, 234]] = uv[[15, 17]]
         # This fixture uses exact helix projections for the blended ROI cues.
-        up = .22 * (uv[4] - uv[12])
-        points[[356, 127]] = (uv[[16, 18]] - .8 * (uv[[15, 17]] + up)) / .2
+        up = .18 * (uv[4] - uv[12])
+        points[[356, 127]] = (uv[[16, 18]] - .75 * (uv[[15, 17]] + up)) / .25
         points[[397, 172]] = project([[43., 76., 625.], [-43., 76., 625.]])
         lo, hi = points.min(axis=0), points.max(axis=0)
         landmarks.append(ViewLandmarks2D(points, np.ones(468), (*lo, *hi), True, "fixture"))
