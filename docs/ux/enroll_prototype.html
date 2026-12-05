@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>录入你的头部模型 · 交互原型</title>
+<style>
+  :root {
+    --mist: #E6EAE8;      /* 页面底色：哑光矿物灰 */
+    --panel: #F4F6F5;     /* 次级底色 */
+    --ink: #1E2B33;       /* 正文：石板墨 */
+    --muted: #6F7E87;     /* 辅助文字 */
+    --line: #C9D1CF;      /* 未覆盖刻度 */
+    --covered: #2E7D64;   /* 已覆盖：沉稳的绿 */
+    --nir: #A8323A;       /* 设备近红外光的颜色，只用于“正在采集”和当前方向 */
+    --warn: #9A6A12;
+    --font: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+    --num: "Avenir Next", "Avenir", "Segoe UI", var(--font);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--mist);
+    color: var(--ink);
+    font-family: var(--font);
+    font-size: 16px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; }
+  [hidden] { display: none !important; }
+  :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; border-radius: 6px; }
+
+  .shell { min-height: 100%; display: grid; grid-template-rows: auto 1fr auto; }
+
+  /* 顶部：只有步骤和工程师入口 */
+  .top { display: flex; align-items: center; justify-content: space-between; padding: 18px 28px; }
+  .steps { display: flex; gap: 22px; list-style: none; margin: 0; padding: 0; font-size: 14px; color: var(--muted); }
+  .steps li { display: flex; align-items: center; gap: 8px; }
+  .steps li .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+  .steps li.done .dot { background: var(--covered); }
+  .steps li.now { color: var(--ink); font-weight: 600; }
+  .steps li.now .dot { background: var(--ink); }
+  .eng { color: var(--muted); font-size: 13px; text-decoration: none; border-bottom: 1px solid var(--line); }
+
+  /* 舞台 */
+  .stage { display: grid; place-items: center; padding: 8px 20px 24px; }
+  .center-col { width: min(560px, 100%); display: flex; flex-direction: column; align-items: center; text-align: center; }
+
+  .ring-wrap { position: relative; width: min(420px, 86vw); aspect-ratio: 1; touch-action: none; cursor: crosshair; }
+  .ring-wrap svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .viewport {
+    position: absolute; inset: 15%; border-radius: 50%; overflow: hidden;
+    background: radial-gradient(circle at 50% 42%, #D9DFDD 0%, #C4CCCA 70%, #B7C0BE 100%);
+  }
+  .viewport.dim { filter: brightness(0.55) contrast(0.8); }
+  .tick { stroke: var(--line); stroke-width: 3.2; stroke-linecap: round; transition: stroke 200ms; }
+  .tick.on { stroke: var(--covered); }
+  .tick.aim { stroke: var(--nir); }
+  .deep { fill: var(--panel); stroke: var(--line); stroke-width: 2; }
+  .deep.on { fill: var(--covered); stroke: var(--covered); }
+  .hint-arrow { fill: none; stroke: var(--ink); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; opacity: 0; transition: opacity 250ms; }
+  .hint-arrow.show { opacity: .7; }
+
+  .prompt { margin: 26px 0 4px; font-size: clamp(24px, 4.4vw, 34px); font-weight: 500; letter-spacing: .01em; line-height: 1.3; min-height: 1.3em; }
+  .sub { margin: 0; color: var(--muted); font-size: 15px; min-height: 1.6em; max-width: 34em; }
+  .sub.warn { color: var(--warn); }
+
+  .checks { display: flex; gap: 18px; justify-content: center; margin-top: 18px; font-size: 14px; color: var(--muted); flex-wrap: wrap; }
+  .checks span::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 7px; background: var(--line); vertical-align: 1px; }
+  .checks span.ok { color: var(--ink); }
+  .checks span.ok::before { background: var(--covered); }
+  .checks span.bad { color: var(--warn); }
+  .checks span.bad::before { background: var(--warn); }
+
+  .actions { display: flex; gap: 12px; margin-top: 26px; flex-wrap: wrap; justify-content: center; }
+  .btn { border: 0; border-radius: 999px; padding: 12px 26px; font-size: 16px; cursor: pointer; }
+  .btn.primary { background: var(--ink); color: #fff; }
+  .btn.quiet { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--line); }
+  .btn[hidden] { display: none; }
+
+  /* 生成中 */
+  .build { width: min(460px, 100%); text-align: left; margin-top: 8px; }
+  .build ol { list-style: none; padding: 0; margin: 0; }
+  .build li { display: grid; grid-template-columns: 22px 1fr auto; gap: 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); color: var(--muted); }
+  .build li .mk { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); }
+  .build li.now { color: var(--ink); }
+  .build li.now .mk { border-color: var(--nir); border-top-color: transparent; animation: spin 900ms linear infinite; }
+  .build li.done { color: var(--ink); }
+  .build li.done .mk { background: var(--covered); border-color: var(--covered); }
+  .build .t { font-family: var(--num); font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); }
+  .frames { display: flex; gap: 8px; margin-top: 18px; justify-content: center; flex-wrap: wrap; }
+  .frames div { width: 54px; height: 54px; border-radius: 50%; background: #C4CCCA; display: grid; place-items: center; font-size: 11px; color: var(--muted); }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* 完成 */
+  .result { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 18px; width: min(460px, 100%); text-align: left; }
+  .result .row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 15px; }
+  .result .row b { font-family: var(--num); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .legend { display: flex; gap: 18px; font-size: 13px; color: var(--muted); margin-top: 10px; justify-content: center; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+
+  /* 原型模拟控制：刻意做得像“页面外的工具条” */
+  .sim { border-top: 1px dashed var(--line); padding: 12px 28px 16px; font-size: 13px; color: var(--muted); display: flex; gap: 14px; align-items: center; flex-wrap: wrap; background: var(--panel); }
+  .sim strong { color: var(--ink); font-weight: 600; }
+  .sim label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  .sim button { border: 1px solid var(--line); background: #fff; border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 13px; }
+  .sim .readout { margin-left: auto; font-family: var(--num); font-variant-numeric: tabular-nums; }
+
+  @media (max-width: 640px) {
+    .top { padding: 14px 16px; }
+    .steps { gap: 12px; font-size: 13px; }
+    .steps li .lbl-long { display: none; }
+    .sim { padding: 10px 16px; }
+    .sim .readout { margin-left: 0; width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="top">
+    <ol class="steps" id="steps" aria-label="录入步骤">
+      <li data-s="prepare"><span class="dot"></span>坐好</li>
+      <li data-s="scan"><span class="dot"></span>转动头部</li>
+      <li data-s="build"><span class="dot"></span>生成模型</li>
+      <li data-s="done"><span class="dot"></span>完成</li>
+    </ol>
+    <a class="eng" href="#" title="标定、曝光、部署等工程功能都移到这里">工程师模式</a>
+  </header>
+
+  <main class="stage">
+    <div class="center-col">
+      <div class="ring-wrap" id="ring" aria-hidden="true">
+        <div class="viewport" id="viewport">
+          <svg viewBox="-150 -150 300 300" id="face">
+            <g id="head">
+              <ellipse id="skull" cx="0" cy="-6" rx="74" ry="96" fill="#E9D8CB" />
+              <path id="hair" d="" fill="#3A3330" />
+              <ellipse id="earL" cx="-74" cy="0" rx="9" ry="18" fill="#DCC5B5" />
+              <ellipse id="earR" cx="74" cy="0" rx="9" ry="18" fill="#DCC5B5" />
+              <ellipse id="eyeL" cx="-26" cy="-14" rx="8" ry="4.5" fill="#2A2A2A" />
+              <ellipse id="eyeR" cx="26" cy="-14" rx="8" ry="4.5" fill="#2A2A2A" />
+              <path id="nose" d="" stroke="#B89A88" stroke-width="3" fill="none" stroke-linecap="round" />
+              <path id="mouth" d="" stroke="#9C6B62" stroke-width="3.4" fill="none" stroke-linecap="round" />
+            </g>
+          </svg>
+        </div>
+        <svg viewBox="-210 -210 420 420" id="ticks"></svg>
+      </div>
+
+      <p class="prompt" id="prompt" aria-live="polite"></p>
+      <p class="sub" id="sub"></p>
+
+      <div class="checks" id="checks">
+        <span id="ck-dist">距离合适</span>
+        <span id="ck-light">光线充足</span>
+        <span id="ck-cams">两个摄像头都看到你</span>
+      </div>
+
+      <div class="build" id="build" hidden>
+        <ol id="build-list"></ol>
+        <div class="frames" id="frames"></div>
+      </div>
+
+      <div class="result" id="result" hidden>
+        <div class="row"><span>两眼外眼角距离</span><b id="r-eye">—</b></div>
+        <div class="row"><span>使用的角度</span><b id="r-views">—</b></div>
+        <div class="row"><span>建模误差（越小越好）</span><b id="r-err">—</b></div>
+        <div class="legend"><span><i style="background:var(--covered)"></i>实际测量：脸、两颊、下巴</span><span><i style="background:var(--line)"></i>按常见头型推算：头顶、后脑</span></div>
+      </div>
+
+      <div class="actions">
+        <button class="btn primary" id="btn-main">开始</button>
+        <button class="btn quiet" id="btn-alt" hidden>重新录入</button>
+      </div>
+    </div>
+  </main>
+
+  <footer class="sim" aria-label="原型模拟控制">
+    <strong>原型模拟</strong>
+    <span>在圆圈里移动鼠标 = 转头</span>
+    <button id="sim-auto">自动演示</button>
+    <label><input type="checkbox" id="sim-far" /> 坐得太远</label>
+    <label><input type="checkbox" id="sim-dark" /> 光线太暗</label>
+    <label><input type="checkbox" id="sim-cam" /> 右侧摄像头看不到脸</label>
+    <label><input type="checkbox" id="sim-fail" /> 建模失败</label>
+    <span class="readout" id="readout"></span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ---------- 参数（与 docs/UX_ENROLL_REDESIGN.md 保持一致） ----------
+  var YAW_MAX = 55, PITCH_MAX = 28;     // 模拟可达角度
+  var FILL_MAG = 0.5;                   // 刻度点亮所需的归一化幅度（≈ 25° 左右 / 14° 上下）
+  var DEEP_YAW = 42;                    // 左/右“深侧脸”标记点亮的偏航角
+  var SPEED_LIMIT = 60;                 // °/s，超过则提示“慢一点”且不计入（关键帧另需 ≤ 30°/s，见规格 §4.3）
+  var N_TICKS = 60;
+  var COVER_RATIO = 0.85;
+
+  // ---------- 状态 ----------
+  var state = "prepare";
+  var head = { yaw: 0, pitch: 0 }, target = { yaw: 0, pitch: 0 };
+  var lastT = performance.now(), speed = 0, prevYaw = 0, prevPitch = 0;
+  var ticks = [], tickOn = new Array(N_TICKS).fill(false);
+  var deepL = false, deepR = false, centerOk = false;
+  var readySince = null, auto = null, keyframes = 0;
+
+  // ---------- 刻度环 ----------
+  var svgNS = "http://www.w3.org/2000/svg";
+  var tickSvg = $("ticks");
+  for (var i = 0; i < N_TICKS; i++) {
+    var a = (i / N_TICKS) * Math.PI * 2;
+    var l = document.createElementNS(svgNS, "line");
+    l.setAttribute("class", "tick");
+    tickSvg.appendChild(l);
+    ticks.push({ el: l, a: a });
+    setTickLen(i, 0);
+  }
+  function setTickLen(i, ext) {
+    var t = ticks[i], r0 = 172, r1 = 186 + ext;
+    t.el.setAttribute("x1", (Math.cos(t.a) * r0).toFixed(1));
+    t.el.setAttribute("y1", (-Math.sin(t.a) * r0).toFixed(1));
+    t.el.setAttribute("x2", (Math.cos(t.a) * r1).toFixed(1));
+    t.el.setAttribute("y2", (-Math.sin(t.a) * r1).toFixed(1));
+  }
+  // 左/右深侧脸标记（屏幕镜像：用户向自己左边转 = 屏幕左侧）
+  function mkDeep(x) {
+    var c = document.createElementNS(svgNS, "circle");
+    c.setAttribute("cx", x); c.setAttribute("cy", 0); c.setAttribute("r", 7);
+    c.setAttribute("class", "deep"); tickSvg.appendChild(c); return c;
+  }
+  var deepLEl = mkDeep(-203), deepREl = mkDeep(203);
+  // 方向提示箭头
+  var arrow = document.createElementNS(svgNS, "path");
+  arrow.setAttribute("class", "hint-arrow");
+  tickSvg.appendChild(arrow);
+
+  // ---------- 假脸渲染（代替真实镜像画面） ----------
+  function drawFace() {
+    var y = head.yaw * Math.PI / 180, p = head.pitch * Math.PI / 180;
+    var sx = Math.sin(y), cx = Math.cos(y), sp = Math.sin(p);
+    var ex = function (bx) { return bx * cx + sx * 52; };
+    var dy = -sp * 46;
+    $("eyeL").setAttribute("cx", ex(-26)); $("eyeR").setAttribute("cx", ex(26));
+    $("eyeL").setAttribute("cy", -14 + dy); $("eyeR").setAttribute("cy", -14 + dy);
+    $("eyeL").setAttribute("rx", Math.max(1.5, 8 * (cx - sx * 0.5)));
+    $("eyeR").setAttribute("rx", Math.max(1.5, 8 * (cx + sx * 0.5)));
+    $("eyeL").style.opacity = sx > 0.75 ? 0 : 1;
+    $("eyeR").style.opacity = sx < -0.75 ? 0 : 1;
+    var nx = sx * 62, ny = 14 + dy;
+    $("nose").setAttribute("d", "M" + (sx * 40) + " " + (-8 + dy) + " L" + nx + " " + ny + " L" + (nx - sx * 10 - 4) + " " + (ny + 4));
+    var mx = sx * 46, my = 40 + dy * 0.9, mw = 18 * cx;
+    $("mouth").setAttribute("d", "M" + (mx - mw) + " " + my + " Q" + mx + " " + (my + 7) + " " + (mx + mw) + " " + my);
+    $("earL").setAttribute("cx", -74 * cx + sx * -10); $("earR").setAttribute("cx", 74 * cx + sx * -10);
+    $("earL").style.opacity = sx < -0.15 ? 0 : 1; $("earR").style.opacity = sx > 0.15 ? 0 : 1;
+    $("earL").setAttribute("cy", dy * 0.4); $("earR").setAttribute("cy", dy * 0.4);
+    var hx = sx * -20, top = -102 + dy * 0.3;
+    $("hair").setAttribute("d", "M" + (-76 + hx) + " " + (-10) + " Q" + (-80 + hx) + " " + top + " " + hx + " " + top +
+      " Q" + (80 + hx) + " " + top + " " + (76 + hx) + " -10 Q" + (60 + hx) + " " + (-62 + dy * 0.4) + " " + hx + " " + (-66 + dy * 0.5) +
+      " Q" + (-60 + hx) + " " + (-62 + dy * 0.4) + " " + (-76 + hx) + " -10Z");
+    var far = $("sim-far").checked;
+    $("head").setAttribute("transform", "scale(" + (far ? 0.62 : 1) + ")");
+    $("viewport").classList.toggle("dim", $("sim-dark").checked);
+  }
+
+  // ---------- 环境检查（真实版本由后端 /api/enroll/status 返回） ----------
+  function checks() {
+    var far = $("sim-far").checked, dark = $("sim-dark").checked, cam = $("sim-cam").checked;
+    setCk("ck-dist", !far, far ? "坐近一点" : "距离合适");
+    setCk("ck-light", !dark, dark ? "光线太暗" : "光线充足");
+    setCk("ck-cams", !cam, cam ? "右侧摄像头看不到你" : "两个摄像头都看到你");
+    if (far) return "请坐近一点，让脸大致填满圆圈";
+    if (dark) return "光线不够，打开桌灯或面向窗户";
+    if (cam) return "往左挪一点，让两个摄像头都能看到你";
+    return null;
+  }
+  function setCk(id, ok, text) { var e = $(id); e.textContent = text; e.className = ok ? "ok" : "bad"; }
+
+  // ---------- 主循环 ----------
+  function frame(now) {
+    var dt = Math.min(0.1, (now - lastT) / 1000); lastT = now;
+    if (auto) auto(now);
+    var k = reduce ? 1 : 1 - Math.pow(0.001, dt);
+    head.yaw += (target.yaw - head.yaw) * k;
+    head.pitch += (target.pitch - head.pitch) * k;
+    var inst = Math.hypot(head.yaw - prevYaw, head.pitch - prevPitch) / Math.max(dt, 1e-3);
+    speed = speed * 0.8 + inst * 0.2;
+    prevYaw = head.yaw; prevPitch = head.pitch;
+    drawFace();
+    var problem = checks();
+    if (state === "prepare") updatePrepare(now, problem);
+    else if (state === "scan") updateScan(problem);
+    $("readout").textContent = "偏航 " + head.yaw.toFixed(0) + "°  俯仰 " + head.pitch.toFixed(0) + "°  角速度 " + speed.toFixed(0) + "°/s  关键帧 " + keyframes;
+    requestAnimationFrame(frame);
+  }
+
+  function updatePrepare(now, problem) {
+    var frontal = Math.abs(head.yaw) < 10 && Math.abs(head.pitch) < 8;
+    if (problem) { readySince = null; say("先把脸放进圆圈", problem, true); return; }
+    if (!frontal) { readySince = null; say("先把脸放进圆圈", "正对屏幕，自然平视", false); return; }
+    if (readySince === null) readySince = now;
+    var left = Math.max(0, 1.5 - (now - readySince) / 1000);
+    say("很好，保持住", left > 0 ? "马上开始" : "", false);
+    if (left === 0) { centerOk = true; keyframes++; go("scan"); }
+  }
+
+  function updateScan(problem) {
+    if (problem) { say("先暂停一下", problem, true); showArrow(null); return; }
+    var nx = head.yaw / 50, ny = head.pitch / 25;
+    var mag = Math.hypot(nx, ny);
+    var dirA = Math.atan2(ny, nx); // 屏幕角度：镜像显示，用户左转（偏航为负）= 屏幕左
+    if (dirA < 0) dirA += Math.PI * 2;
+    var tooFast = speed > SPEED_LIMIT;
+    for (var i = 0; i < N_TICKS; i++) {
+      var d = Math.abs(angDiff(ticks[i].a, dirA));
+      var aimed = mag > 0.2 && d < 0.32;
+      if (aimed && !tooFast && mag >= FILL_MAG && !tickOn[i]) { tickOn[i] = true; if (i % 6 === 0) keyframes++; }
+      ticks[i].el.setAttribute("class", "tick" + (tickOn[i] ? " on" : aimed ? " aim" : ""));
+      setTickLen(i, aimed ? Math.min(14, mag * 14) : (tickOn[i] ? 4 : 0));
+    }
+    if (!tooFast && head.yaw <= -DEEP_YAW && Math.abs(head.pitch) < 15 && !deepL) { deepL = true; keyframes++; }
+    if (!tooFast && head.yaw >= DEEP_YAW && Math.abs(head.pitch) < 15 && !deepR) { deepR = true; keyframes++; }
+    deepLEl.setAttribute("class", "deep" + (deepL ? " on" : ""));
+    deepREl.setAttribute("class", "deep" + (deepR ? " on" : ""));
+
+    var covered = tickOn.filter(Boolean).length / N_TICKS;
+    var missing = nextMissing();
+    if (covered >= COVER_RATIO && deepL && deepR) { go("build"); return; }
+    if (tooFast) { say("慢一点", "转得太快时两个摄像头拍不到同一瞬间", true); showArrow(null); return; }
+    say(missing.text, "像画圆一样慢慢转动头部，眼睛可以跟着转", false);
+    showArrow(missing.a);
+  }
+
+  function nextMissing() {
+    // 优先引导到最大的未覆盖区域；深侧脸放在最后
+    var best = -1, bestLen = 0, run = 0, start = 0;
+    for (var j = 0; j < N_TICKS * 2; j++) {
+      var i = j % N_TICKS;
+      if (!tickOn[i]) { if (run === 0) start = j; run++; if (run > bestLen && run <= N_TICKS) { bestLen = run; best = start; } }
+      else run = 0;
+    }
+    if (bestLen > 2) {
+      var mid = ((best + bestLen / 2) % N_TICKS) / N_TICKS * Math.PI * 2;
+      return { a: mid, text: dirText(mid) };
+    }
+    if (!deepL) return { a: Math.PI, text: "再往左多转一点，露出耳朵" };
+    if (!deepR) return { a: 0, text: "再往右多转一点，露出耳朵" };
+    return { a: null, text: "快好了" };
+  }
+  function dirText(a) {
+    var deg = a * 180 / Math.PI;
+    if (deg < 22.5 || deg >= 337.5) return "慢慢向右转";
+    if (deg < 67.5) return "向右上方转";
+    if (deg < 112.5) return "慢慢抬头";
+    if (deg < 157.5) return "向左上方转";
+    if (deg < 202.5) return "慢慢向左转";
+    if (deg < 247.5) return "向左下方转";
+    if (deg < 292.5) return "慢慢低头";
+    return "向右下方转";
+  }
+  function showArrow(a) {
+    if (a === null || a === undefined) { arrow.setAttribute("class", "hint-arrow"); return; }
+    var r = 150, x = Math.cos(a) * r, y = -Math.sin(a) * r;
+    var ux = Math.cos(a), uy = -Math.sin(a), px = -uy, py = ux;
+    var tip = [x + ux * 12, y + uy * 12], b1 = [x - ux * 4 + px * 9, y - uy * 4 + py * 9], b2 = [x - ux * 4 - px * 9, y - uy * 4 - py * 9];
+    arrow.setAttribute("d", "M" + b1.join(" ") + " L" + tip.join(" ") + " L" + b2.join(" "));
+    arrow.setAttribute("class", "hint-arrow show");
+  }
+  function angDiff(a, b) { var d = a - b; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; }
+  function say(main, sub, warn) {
+    if ($("prompt").textContent !== main) $("prompt").textContent = main;
+    $("sub").textContent = sub || "";
+    $("sub").className = "sub" + (warn ? " warn" : "");
+  }
+
+  // ---------- 流程切换 ----------
+  var order = ["prepare", "scan", "build", "done"];
+  function go(s) {
+    state = s; auto = s === "scan" ? auto : null;
+    var idx = order.indexOf(s);
+    Array.prototype.forEach.call($("steps").children, function (li, i) {
+      li.className = i < idx ? "done" : i === idx ? "now" : "";
+      if (i === idx) li.setAttribute("aria-current", "step"); else li.removeAttribute("aria-current");
+    });
+    $("checks").hidden = !(s === "prepare" || s === "scan");
+    $("build").hidden = s !== "build";
+    $("result").hidden = s !== "done";
+    $("ring").style.display = s === "build" ? "none" : "";
+    $("btn-main").hidden = s === "scan" || s === "build";
+    $("btn-alt").hidden = s !== "done" && s !== "scan";
+    $("btn-alt").textContent = s === "scan" ? "从头再来" : "重新录入";
+    if (s === "prepare") { $("btn-main").textContent = "直接开始"; }
+    if (s === "build") startBuild();
+    if (s === "done") showDone();
+  }
+
+  function startBuild() {
+    showArrow(null);
+    var stepsB = [
+      { t: "挑选最清晰的 " + keyframes + " 组画面", d: 1200 },
+      { t: "计算脸部立体形状", d: 2600 },
+      { t: "把照片贴到模型上", d: 1600 },
+      { t: "保存到设备", d: 800 }
+    ];
+    say("正在生成你的头部模型", "大约需要 " + Math.round(stepsB.reduce(function (s, x) { return s + x.d; }, 0) / 1000) + " 秒，可以放松了", false);
+    $("frames").innerHTML = "";
+    for (var f = 0; f < Math.min(keyframes, 12); f++) { var dv = document.createElement("div"); dv.textContent = f + 1; $("frames").appendChild(dv); }
+    $("build-list").innerHTML = stepsB.map(function (s) { return '<li><span class="mk"></span><span>' + s.t + '</span><span class="t"></span></li>'; }).join("");
+    var lis = $("build-list").children, k = 0;
+    (function next() {
+      if (state !== "build") return;
+      if (k > 0) { lis[k - 1].className = "done"; lis[k - 1].querySelector(".t").textContent = (stepsB[k - 1].d / 1000).toFixed(1) + " 秒"; }
+      if (k === stepsB.length) { go("done"); return; }
+      if (k === 1 && $("sim-fail").checked) { failBuild(lis[1]); return; }
+      lis[k].className = "now";
+      setTimeout(next, stepsB[k++].d);
+    })();
+  }
+  function failBuild(li) {
+    li.className = "";
+    say("这次没有建成", "左侧脸的画面里两个摄像头只有一个看到了你。重新录入时，转到左边稍停一下。", true);
+    $("btn-main").hidden = false; $("btn-main").textContent = "重新录入";
+    $("btn-main").onclick = function () { reset(); $("btn-main").onclick = mainClick; };
+  }
+
+  function showDone() {
+    say("录入完成", "设备已经记住了你的脸型。下次坐下时会自动识别并跟踪。", false);
+    $("r-eye").textContent = "92.4 mm";
+    $("r-views").textContent = keyframes + " 组";
+    $("r-err").textContent = "0.9 mm";
+    $("btn-main").textContent = "查看 3D 模型";
+    $("ring").style.display = "";
+    Array.prototype.forEach.call(document.querySelectorAll(".tick"), function (t) { t.setAttribute("class", "tick on"); });
+    var t0 = performance.now();
+    auto = function (now) { var s = (now - t0) / 1000; target.yaw = reduce ? 20 : Math.sin(s * 0.8) * 40; target.pitch = reduce ? 0 : Math.sin(s * 0.5) * 6; };
+  }
+
+  function reset() {
+    tickOn.fill(false); deepL = deepR = centerOk = false; keyframes = 0; readySince = null; auto = null;
+    target.yaw = target.pitch = 0;
+    go("prepare");
+  }
+
+  // ---------- 输入 ----------
+  var ring = $("ring");
+  ring.addEventListener("pointermove", function (e) {
+    if (state === "done" || state === "build") return;
+    auto = null;
+    var r = ring.getBoundingClientRect();
+    var dx = (e.clientX - r.left) / r.width - 0.5, dy = (e.clientY - r.top) / r.height - 0.5;
+    target.yaw = Math.max(-YAW_MAX, Math.min(YAW_MAX, dx * 2.4 * YAW_MAX));
+    target.pitch = Math.max(-PITCH_MAX, Math.min(PITCH_MAX, -dy * 2.4 * PITCH_MAX));
+  });
+  // 屏幕镜像：鼠标在屏幕左侧 = 用户向自己的左边转（偏航为负）
+  ring.addEventListener("pointerleave", function () { if (!auto && state !== "done") { target.yaw = 0; target.pitch = 0; } });
+
+  function mainClick() {
+    if (state === "prepare") { if (!checks()) { centerOk = true; keyframes++; go("scan"); } }
+    else if (state === "done") { alert("真实版本：打开 /viewer/<用户>，默认显示真人贴图并缓慢自动旋转。"); }
+  }
+  $("btn-main").onclick = mainClick;
+  $("btn-alt").onclick = reset;
+
+  $("sim-auto").onclick = function () {
+    reset();
+    var t0 = performance.now();
+    auto = function (now) {
+      var s = (now - t0) / 1000;
+      if (state === "prepare" || s < 2.2) { target.yaw = 0; target.pitch = 0; return; }
+      var u = s - 2.2;
+      if (u < 9) { var a = u / 9 * Math.PI * 2 + Math.PI; target.yaw = -Math.cos(a) * 34; target.pitch = Math.sin(a) * 18; }
+      else if (u < 11) { target.yaw = -48; target.pitch = 0; }
+      else if (u < 13.5) { target.yaw = 48; target.pitch = 0; }
+      else { target.yaw = 0; target.pitch = 0; }
+    };
+  };
+
+  go("prepare");
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

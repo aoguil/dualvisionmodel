@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dualvision"
+version = "0.1.0"
+description = "Heterogeneous stereo 3D head modeling on RV1126B (sc530ai + gc2093) compatible with NIR_facetracking"
+readme = "README.md"
+requires-python = ">=3.10,<3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "numpy>=2.0,<3.0",
+    "scipy>=1.14",
+    "opencv-python>=4.10",
+    "mediapipe>=1.0.0",
+    "open3d>=0.19",
+    "trimesh>=4.0",
+    "onnxruntime>=1.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dualvision"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
