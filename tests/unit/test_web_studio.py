@@ -237,6 +237,21 @@ def test_web_studio_http_flow_and_node_syntax(tmp_path: Path, monkeypatch: pytes
     save_calibration(ds.calibration, calib_path)
 
     board_cfg_path = Path("artifacts/acceptance/calibration_target/board.json")
+    if not board_cfg_path.is_file():
+        board_cfg_path = tmp_path / "board.json"
+        board_cfg_path.write_text(
+            json.dumps(
+                {
+                    "type": "charuco",
+                    "cols": 7,
+                    "rows": 5,
+                    "square_mm": 35.0,
+                    "marker_mm": 26.0,
+                    "dictionary": "DICT_5X5_100",
+                }
+            ),
+            encoding="utf-8",
+        )
     board_cfg = json.loads(board_cfg_path.read_text(encoding="utf-8"))
     charuco_pair = _draw_charuco_pair(board_cfg, ds.calibration)
 
@@ -291,6 +306,7 @@ def test_web_studio_http_flow_and_node_syntax(tmp_path: Path, monkeypatch: pytes
             assert r.status == 200
             studio_html = r.read().decode("utf-8")
             assert "DualVision 实拍双目 3D 扫描工作台" in studio_html
+            assert 'id="page-track"' in studio_html
             assert not re.search(r'<script[^>]+src=["\']https?://', studio_html, flags=re.I)
 
         node = shutil.which("node")
@@ -360,6 +376,180 @@ def test_web_studio_http_flow_and_node_syntax(tmp_path: Path, monkeypatch: pytes
             assert scene["meta"]["subject_id"] == "test_me"
             assert scene["num_vertices"] == 11248
             assert scene["vertex_colors_b64"] is not None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        session.close()
+
+
+def test_web_studio_prd_v1_html_and_api_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ds = generate_synthetic_multiview_dataset(seed=52)
+    calib_path = tmp_path / "captures" / "stereo.json"
+    calib_path.parent.mkdir(parents=True, exist_ok=True)
+    save_calibration(ds.calibration, calib_path)
+
+    board_cfg_path = tmp_path / "board.json"
+    board_cfg_path.write_text(
+        json.dumps(
+            {
+                "type": "charuco",
+                "cols": 7,
+                "rows": 5,
+                "square_mm": 35.0,
+                "marker_mm": 26.0,
+                "dictionary": "DICT_5X5_100",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured_board_cfgs: list[dict] = []
+
+    def _fake_calibrate(pairs, board_config=None, *, max_sync_delta_ms=17.0):
+        captured_board_cfgs.append(dict(board_config or {}))
+        return ds.calibration
+
+    class _FakeFixtureSource:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def __len__(self):
+            return 0
+
+    monkeypatch.setattr("dualvision.web_studio.calibrate_stereo_from_pairs", _fake_calibrate)
+    monkeypatch.setattr("dualvision.web_studio.FixtureFrameSource", _FakeFixtureSource)
+
+    session = StudioSession(
+        source_factory=lambda: None,
+        transport_label="ssh:test_lane3",
+        board_dir=tmp_path / "board",
+        calib_path=calib_path,
+        scans_dir=tmp_path / "scans",
+        outputs_dir=tmp_path / "outputs",
+        board_config_path=board_cfg_path,
+        demo_dir=tmp_path / "demo_missing",
+    )
+
+    # Seed clean synthetic 3D skull observations for /api/profile/enroll
+    fake_pts = [
+        {"xyz_cam0_mm": [float(i * 4.0), float((i % 5) * 3.0), 500.0 + float(i % 3)], "source": "TRIANGULATED"}
+        for i in range(25)
+    ]
+    fake_obs = [
+        {
+            "seq": idx + 1,
+            "tracking_state": "LOCKED",
+            "points_mm": fake_pts,
+            "safety": {"skull_common_count": 12},
+        }
+        for idx in range(4)
+    ]
+    monkeypatch.setattr(session, "_collect_enrollment_observations", lambda target_frames=8: fake_obs)
+
+    server, url = create_studio_server(session, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Verify HTML/JS contracts (PRD v1.0 occlusion strings, board presets, Wave 3 profile card, node --check)
+        with urllib.request.urlopen(url, timeout=5) as r:
+            assert r.status == 200
+            html = r.read().decode("utf-8")
+
+        assert "DualVision 实拍双目 3D 扫描工作台" in html
+        assert 'id="page-track"' in html
+        assert not re.search(r'<script[^>]+src=["\']https?://', html, flags=re.I)
+
+        # PRD v1.0 occlusion & honest safety strings
+        for token in (
+            "检测到遮挡",
+            "render_mode",
+            "GHOST_HOLD",
+            "filter_reset_epoch",
+            "DETECTOR_SOURCE_SWITCH",
+            "TRACKING_JUMP_REJECTED",
+            "镜头被遮挡 · 已清空",
+            "未验证",
+            "遥测中断 · 状态未知",
+        ):
+            assert token in html, f"Missing PRD v1.0 token: {token}"
+        assert "请回正头部（共视点不足）" not in html
+
+        # Step 2 board size presets & Step 3 personal profile card
+        assert "calib-board-preset" in html
+        assert "11.87" in html
+        assert "标定板实际格宽" in html
+        assert "一键记住我的脸" in html
+        assert "/api/profile/enroll" in html
+        assert "/api/profile/clear" in html
+
+        node = shutil.which("node")
+        if node is not None:
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S)
+            assert len(scripts) == 1
+            js_file = tmp_path / "studio_prd_v1.js"
+            js_file.write_text(scripts[0], encoding="utf-8")
+            subprocess.run([node, "--check", str(js_file)], check=True)
+
+        # 2. GET /api/live/status exposes calib_sig & calibration
+        with urllib.request.urlopen(f"{url}api/live/status", timeout=5) as r:
+            live_st = json.loads(r.read().decode("utf-8"))
+        assert "calib_sig" in live_st and isinstance(live_st["calib_sig"], str)
+        assert live_st["calibrated"] is True
+        assert live_st["calibration"]["baseline_mm"] == round(float(ds.calibration.baseline_mm), 2)
+
+        # 3. POST /api/calib/run accepts custom square_mm & marker_mm
+        req_cal_run = urllib.request.Request(
+            f"{url}api/calib/run",
+            data=json.dumps({"square_mm": 11.87, "marker_mm": 8.82}).encode("utf-8"),
+            method="POST",
+        )
+        with urllib.request.urlopen(req_cal_run, timeout=5) as r:
+            run_res = json.loads(r.read().decode("utf-8"))
+        assert run_res["square_mm"] == pytest.approx(11.87, abs=1e-3)
+        assert run_res["marker_mm"] == pytest.approx(8.82, abs=1e-3)
+        assert captured_board_cfgs[-1]["square_mm"] == pytest.approx(11.87, abs=1e-3)
+        assert captured_board_cfgs[-1]["marker_mm"] == pytest.approx(8.82, abs=1e-3)
+
+        # 4. Personal 3D face profile lifecycle: status -> enroll -> status -> clear -> status
+        with urllib.request.urlopen(f"{url}api/profile/status", timeout=5) as r:
+            p0 = json.loads(r.read().decode("utf-8"))
+        assert p0["enrolled"] is False
+        assert p0["subject_id"] is None
+
+        sig_before = session._calib_signature()
+        req_enroll = urllib.request.Request(
+            f"{url}api/profile/enroll",
+            data=json.dumps({"subject_id": "alice_01", "frames": 4}).encode("utf-8"),
+            method="POST",
+        )
+        with urllib.request.urlopen(req_enroll, timeout=5) as r:
+            enrolled = json.loads(r.read().decode("utf-8"))
+        assert enrolled["ok"] is True
+        assert enrolled["enrolled"] is True
+        assert enrolled["subject_id"] == "alice_01"
+        assert enrolled["frames_used"] == 4
+        assert enrolled["template_active"] is True
+        assert (session.profiles_dir / "alice_01" / "skull_template.json").is_file()
+        assert session._calib_signature() != sig_before
+
+        with urllib.request.urlopen(f"{url}api/profile/status", timeout=5) as r:
+            p1 = json.loads(r.read().decode("utf-8"))
+        assert p1["enrolled"] is True
+        assert p1["subject_id"] == "alice_01"
+
+        req_clear = urllib.request.Request(f"{url}api/profile/clear", data=b"{}", method="POST")
+        with urllib.request.urlopen(req_clear, timeout=5) as r:
+            cleared = json.loads(r.read().decode("utf-8"))
+        assert cleared["ok"] is True
+        assert cleared["enrolled"] is False
+        assert cleared["subject_id"] is None
     finally:
         server.shutdown()
         server.server_close()
