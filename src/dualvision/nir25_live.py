@@ -1,6 +1,8 @@
 """Latest-pair stereo landmark tracking and diagnostic NI25 projections."""
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 import select
 import struct
@@ -14,10 +16,11 @@ import numpy as np
 
 from .calibration import (
     CameraIntrinsics, StereoCalibration, epipolar_matrices, load_calibration,
-    load_calibration_bin, save_calibration_bin,
+    load_calibration_bin, save_calibration_bin, undistort_pixels,
 )
 from .head_cues import ProfilePoseDetector
 from .landmarks import DualViewLandmarkDetector
+from .personal_skull import DEFAULT_SKULL_TEMPLATE, load_personal_skull
 from .spec_25pt import CutoffReason, PointSource, TargetId
 
 NATIVE_SIZES = ((2880, 1616), (1920, 1080))
@@ -33,6 +36,39 @@ HEADER = struct.Struct("<4s4I")
 RESULT_POINT = struct.Struct("<3dB")
 RESULT_TARGET = struct.Struct("<B6d")
 RESULT_SAFETY = struct.Struct("<BIIBBdB7dBd")
+
+REQUIRED_FRAMES = 5
+TARGET_ANCHORS = ((), (7, 9, 13), (8, 10, 14), (9, 11, 13), (10, 11, 14),
+                  (15, 16, 13), (17, 18, 14), (19, 20, 23, 24), (21, 23, 20), (22, 24, 20))
+
+
+@dataclass
+class _View:
+    points: np.ndarray
+    confidence: np.ndarray
+    glare: np.ndarray
+    face: object
+    pose: object
+    roi: tuple[int, int, int, int] | None
+    size: np.ndarray
+
+
+@dataclass
+class _FaceMetrics:
+    eye_distance: float
+    centroid: np.ndarray
+    ratios: np.ndarray
+
+
+@dataclass
+class _Geometry:
+    xyz: np.ndarray
+    sources: np.ndarray
+    centroid: np.ndarray
+    scale: float
+    normal: np.ndarray
+    target_id: int
+    timestamp: float
 
 
 class OneEuroFilter:
@@ -119,9 +155,19 @@ def _glare(image, points, confidence):
 
 
 class _Ni25Pipe:
-    def __init__(self, executable, calibration_path):
+    def __init__(self, executable, calibration_path, template_path: str | Path | None = None):
+        command = [str(executable), "--calib", str(calibration_path), "--binary"]
+        self.template_enabled = False
+        if template_path is not None and Path(template_path).is_file():
+            help_result = subprocess.run([str(executable), "--help"], capture_output=True, timeout=2)
+            usage = help_result.stdout + help_result.stderr
+            if b"--template" in usage:
+                if b"--stream-bin" in usage:
+                    command[-1] = "--stream-bin"
+                command.extend(("--template", str(template_path)))
+                self.template_enabled = True
         self.proc = subprocess.Popen(
-            [str(executable), "--calib", str(calibration_path), "--binary"],
+            command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
         )
 
@@ -160,22 +206,30 @@ def _reason_names(bits):
 
 
 def unavailable_state(reason=CutoffReason.INVALID_TIMESTAMP, **fields):
-    empty = {"points": [None] * 25, "eye_spheres": [], "target": None}
-    return dict(
+    empty = dict(points=[], eye_spheres=[], target=None, render_mode="BLANK")
+    state = dict(
         seq=0, fps=0, track_fps=0, latency_ms=0, calibration_mode="unavailable",
-        cam0_overlay=empty, cam1_overlay=empty, points_mm=[None] * 25,
+        tracking_state="WAITING", occlusion_reason=None, cam0_occluded=False, cam1_occluded=False,
+        cam0_face_ok=False, cam1_face_ok=False,
+        reacquire_progress=dict(clean_frames=0, required_frames=REQUIRED_FRAMES), filter_reset_epoch=0,
+        baseline_mm=None, calib_sig=None, personal_profile=None,
+        cam0_overlay=empty.copy(), cam1_overlay=empty.copy(), points_mm=[None] * 25,
+        target=dict(valid=False, center_cam0_mm=[0., 0., 0.], normal_cam0=[0., 0., 1.]),
         safety=dict(cutoff_laser=True, cutoff_reasons=int(reason),
                     cutoff_reasons_list=_reason_names(reason), guidance_flags=0,
                     skull_common_count=0, reproj_rmse_px=None, eye_safe_radius_mm=None,
-                    incidence_deg=None, head_speed_mm_s=0),
-        **fields,
+                    incidence_deg=None, head_speed_mm_s=0, calibration_valid=False,
+                    interlock_verified=False),
     )
+    state.update(fields)
+    return state
 
 
 class Nir25LiveTracker:
     """Own one serial stream, its models, filters, and persistent evaluator."""
 
-    def __init__(self, calibration_path, *, executable=None, face=None, pose=None):
+    def __init__(self, calibration_path, *, executable=None, face=None, pose=None,
+                 template_path: str | Path | None = None):
         path = Path(calibration_path)
         binary = path.with_suffix(".dvsc")
         self.calibration_mode = "measured"
@@ -186,6 +240,10 @@ class Nir25LiveTracker:
         else:
             self.calibration = nominal_calibration()
             self.calibration_mode = "nominal_preview"
+        self.baseline_mm = self.calibration.baseline_mm
+        self.personal_profile = None
+        self.skull_template = DEFAULT_SKULL_TEMPLATE
+        self.filter_reset_epoch = 0
         self.face = face
         self.pose = pose
         self._own_face = face is None
@@ -200,7 +258,22 @@ class Nir25LiveTracker:
                 # Snapshot the same verified calibration for Python and the evaluator.
                 dvsc = save_calibration_bin(self.calibration, Path(directory) / "stereo.dvsc")
                 self.crc = struct.unpack_from("<I", dvsc.read_bytes(), 24)[0]
-                self.pipe = _Ni25Pipe(executable or ROOT / "artifacts/edge_build/host/rv1126b_nir25_cli", dvsc)
+                self.calib_sig = f"{self.crc:08x}"
+                profile = None
+                if template_path is not None and Path(template_path).is_file():
+                    try:
+                        profile = load_personal_skull(Path(template_path))
+                    except (OSError, ValueError, TypeError, KeyError):
+                        pass
+                self.pipe = _Ni25Pipe(
+                    executable or ROOT / "artifacts/edge_build/host/rv1126b_nir25_cli", dvsc,
+                    template_path=template_path if profile else None,
+                )
+                if profile and self.pipe.template_enabled:
+                    self.skull_template = np.asarray(profile["points_mm"])
+                    self.personal_profile = dict(subject_id=profile["subject_id"],
+                                                 frames_used=profile["frames_used"],
+                                                 template_path=str(template_path))
                 # Keep the snapshot alive until the child has opened it and replied.
                 self.pipe.evaluate(self._empty_input())
         except BaseException:
@@ -234,11 +307,34 @@ class Nir25LiveTracker:
         self.overlay_filters = [[OneEuroFilter(cutoff, beta) for _ in range(25)] for _ in range(2)]
         self.spatial_filters = [OneEuroFilter(2., .035) for _ in range(27)]
         self.speed = 0.
-        self.previous_head = {}
-        self.previous_time = None
+        self.tracking_state = "WAITING"
+        self.clean_frames = 0
         self.previous_publish = None
+        self.previous_geometry = None
+        self.previous_metrics = [None, None]
+        self.ratio_baselines = [None, None]
+        self.yaws = deque(maxlen=3)
+        self.profile_geometry = None
+        self.profile_metrics = None
+        self.profile_time = None
+        self.last_clean_skull_3d = None
+        self.last_clean_overlays = None
+        self.hold_time = None
+        self.hold_frames = 0
+        self.absent_since = None
 
-    def _observations(self, view, image, ts):
+    def _reset_filters(self):
+        for filter_ in (*self.observation_filters[0], *self.observation_filters[1],
+                        *self.overlay_filters[0], *self.overlay_filters[1], *self.spatial_filters):
+            filter_.reset()
+        self.filter_reset_epoch += 1
+
+    def snapshot_3d_skull_observation(self):
+        """Return a copy of the latest enrollable skull and its triangulation mask."""
+        snapshot = self.last_clean_skull_3d
+        return tuple(array.copy() for array in snapshot) if snapshot is not None else None
+
+    def _observations(self, view, image):
         h, w = image.shape[:2]
         old_roi = self.rois[view]
         face = self.face.detect_view(image, old_roi)
@@ -246,95 +342,198 @@ class Nir25LiveTracker:
             face = self.face.detect_view(image)
         pose = self.pose.detect_view(image)
         points, confidence = np.zeros((25, 2)), np.zeros(25)
-        self.rois[view] = None
+        roi = None
         if face.detected:
             x0, y0, x1, y1 = face.bbox_xyxy
             margin = 0.45 * max(x1 - x0, y1 - y0)
-            self.rois[view] = (max(0, int(x0-margin)), max(0, int(y0-margin)),
-                               min(w, int(np.ceil(x1+margin))), min(h, int(np.ceil(y1+margin))))
+            roi = (max(0, int(x0-margin)), max(0, int(y0-margin)),
+                   min(w, int(np.ceil(x1+margin))), min(h, int(np.ceil(y1+margin))))
             points[:15] = face.points_px[list(FACE_INDICES)]
             confidence[:15] = face.confidence[list(FACE_INDICES)]
-        else:
-            for i, name in PROFILE_POINTS.items():
-                if name in pose.points_px:
-                    points[i], confidence[i] = pose.points_px[name], pose.confidence[name] * .8
+            self._ear_observations(view, points, confidence, face, pose, x1 - x0, (w, h))
 
-        up = np.array([0., -1.])
-        face_height = 0.
-        if face.detected:
-            axis = points[4] - points[12]
-            face_height = np.linalg.norm(axis)
-            if face_height > 1:
-                up = axis / face_height
-        elif confidence[6] and min(confidence[9:11]) > 0:
-            axis = points[6] - points[9:11].mean(axis=0)
-            length = np.linalg.norm(axis)
-            if length > 1:
-                up, face_height = axis / length, 2.5 * length
+        size = np.array([w, h])
+        valid = np.isfinite(points).all(axis=1) & (points >= 0).all(axis=1) & (points < size).all(axis=1)
+        confidence = np.where(valid & np.isfinite(confidence), confidence, 0.)
+        points = np.where(confidence[:, None] > 0, points, 0.)
+        glare = np.clip(_glare(image, points, confidence), 0, 1)
+        return _View(points / size, confidence, glare, face, pose, roi, size)
 
-        for side, i, brow, rim, jaw in (("left", 15, 454, 356, 397), ("right", 17, 234, 127, 172)):
-            name = side + "_ear_tragus"
-            other_name = ("right" if side == "left" else "left") + "_ear_tragus"
-            occluded = False
-            if face.detected:
-                cheek_width = np.linalg.norm(face.points_px[brow] - points[6])
-                opposite_width = np.linalg.norm(face.points_px[234 if i == 15 else 454] - points[6])
-                if opposite_width > 1.0 and cheek_width < 0.55 * opposite_width:
-                    occluded = True
-            elif name in pose.points_px and other_name in pose.points_px and confidence[6] > 0:
-                # At steep profile turns (>60 deg), hide the occluded far-side ear that collapses near nose/eye.
-                d_self = np.linalg.norm(np.asarray(pose.points_px[name]) - points[6])
-                d_other = np.linalg.norm(np.asarray(pose.points_px[other_name]) - points[6])
-                if d_other > 1.0 and d_self < 0.62 * d_other:
-                    occluded = True
+    def _ear_observations(self, view, points, confidence, face, pose, width, size):
+        axis = points[4] - points[12]
+        height = np.linalg.norm(axis)
+        if height < 1:
+            return
+        cheeks = face.points_px[[454, 234]]
+        lateral = cheeks[0] - cheeks[1]
+        cheek_width = np.linalg.norm(lateral)
+        if cheek_width < 1:
+            return
+        lateral /= cheek_width
+        left, right = "left_ear_tragus", "right_ear_tragus"
+        ears = [np.asarray(pose.points_px.get(side, (np.nan, np.nan))) for side in (left, right)]
+        weights = [pose.confidence.get(side, 0.) for side in (left, right)]
+        # A compressed far cheek is an image-space cue that only one ear is visible.
+        distances = np.linalg.norm(cheeks - points[6], axis=1)
+        if np.isfinite(ears).all() and np.linalg.norm(ears[0] - ears[1]) < .15 * height:
+            return
+        weights = [
+            weight if (np.isfinite(ear).all() and sign * ((ear - cheek) @ lateral) > 0
+                       and np.linalg.norm(ear - cheek) >= .04 * width) else 0.
+            for weight, ear, cheek, sign in zip(weights, ears, cheeks, (1, -1))
+        ]
+        if max(weights) < .60:
+            return
+        far = int(np.argmin(distances))
+        profile = min(distances) < .55 * max(distances)
+        camera = (self.calibration.cam0, self.calibration.cam1)[view]
+        mask = (confidence[:15] >= .48) & np.isfinite(points[:15]).all(axis=1)
+        if mask.sum() >= 8:
+            uv = points[:15][mask] * (np.asarray(camera.resolution) / size)
+            ok, rvec, _ = cv2.solvePnP(self.skull_template[:15][mask], uv, camera.K,
+                                       camera.dist_coeffs, flags=cv2.SOLVEPNP_EPNP)
+            if ok:
+                forward = cv2.Rodrigues(rvec)[0][:, 2]
+                yaw = np.degrees(np.arctan2(forward[0], -forward[2]))
+                if abs(yaw) >= 55.:
+                    profile = True
+                    far = 1 if yaw < 0 else 0
+        if profile:
+            if weights[1-far] < weights[far] + .15:
+                return
+            weights[far] = 0.
+        for i, (ear, weight) in enumerate(zip(ears, weights)):
+            if weight >= .60:
+                idx = 15 + 2*i
+                points[idx], confidence[idx] = ear, weight
+                # Pose contains a tragus cue. The helix is filled by the rigid template.
 
-            if not occluded:
-                if name in pose.points_px:
-                    points[i], confidence[i] = pose.points_px[name], pose.confidence[name]
-                    if face.detected:
-                        # Blend toward preauricular contour so P15/P17 sit on the anatomical tragus (耳屏).
-                        points[i] = 0.45 * points[i] + 0.55 * face.points_px[brow]
-                elif face.detected:
-                    points[i], confidence[i] = face.points_px[brow], 0.35
-                if confidence[i] and face_height > 1:
-                    points[i + 1] = points[i] + 0.18 * face_height * up
-                    if face.detected:
-                        points[i + 1] = 0.75 * points[i + 1] + 0.25 * face.points_px[rim]
-                    confidence[i + 1] = 0.85 * confidence[i]
+    def _measure_view(self, view, obs):
+        """Return raw roll-normalized geometry and whether a failure is severe."""
+        p = obs.points * obs.size
+        required = [0, 1, 2, 3, 4, 9, 10, 12]
+        if not np.all(obs.confidence[required] >= .48):
+            return None, False, False
+        eye_axis = p[:2].mean(axis=0) - p[2:4].mean(axis=0)
+        distance = np.linalg.norm(eye_axis)
+        if distance < 1.:
+            return None, False, True
+        up = np.array([eye_axis[1], -eye_axis[0]]) / distance
+        eyes = p[:4].mean(axis=0)
+        mouth = p[9:11].mean(axis=0)
+        if (eyes - mouth) @ up <= 0:
+            return None, False, True
+        ratios = np.array([np.linalg.norm(p[0] - p[1]), np.linalg.norm(p[2] - p[3]),
+                           np.linalg.norm(eyes - mouth),
+                           *[np.linalg.norm(p[i] - eyes) if obs.confidence[i] else np.nan
+                             for i in (15, 17)]]) / distance
+        if not (ratios[:3] > .05).all():
+            return None, False, True
+        current = _FaceMetrics(distance, p[[0, 1, 2, 3, 4, 12]].mean(axis=0), ratios)
+        previous = self.previous_metrics[view]
+        if previous is None or self.tracking_state == "OCCLUDED_SAFE_STOP":
+            return current, True, False
+        scale = distance / previous.eye_distance
+        if not .80 <= scale <= 1.20:
+            return current, False, True
+        cam = (self.calibration.cam0, self.calibration.cam1)[view]
+        limit = .25 * distance
+        if self.previous_geometry is not None:
+            xyz = self.previous_geometry.centroid
+            z = ((self.calibration.R @ xyz + self.calibration.T_mm)[2] if view else xyz[2])
+            focal = np.min(cam.K.diagonal()[:2] * obs.size / cam.resolution)
+            if z > 0:
+                limit = min(limit, 15. * focal / z)
+        ratio = ratios / self.ratio_baselines[view]
+        known = np.isfinite(ratio)
+        ok = (abs(scale - 1.) <= .12 and np.linalg.norm(current.centroid - previous.centroid) <= limit
+              and np.all((.75 <= ratio[known]) & (ratio[known] <= 1.25)))
+        return current, bool(ok), False
 
-            if face.detected:
-                neck = 21 if i == 15 else 22
-                # Pull upper lateral neck inward from wide jaw corner toward anatomical neck silhouette.
-                jaw_inward = 0.78 * face.points_px[jaw] + 0.22 * points[12]
-                points[neck] = jaw_inward - 0.22 * face_height * up
-                confidence[neck] = 0.78 * face.confidence[jaw]
+    def _triangulate(self, uv0, uv1, *, max_error=4.):
+        cameras = self.calibration.cam0, self.calibration.cam1
+        normalized = [undistort_pixels(np.asarray(uv) * cam.resolution, cam, normalized=True)
+                      for uv, cam in zip((uv0, uv1), cameras)]
+        matrix0 = np.column_stack((np.eye(3), np.zeros(3)))
+        matrix1 = np.column_stack((self.calibration.R, self.calibration.T_mm))
+        homogeneous = cv2.triangulatePoints(matrix0, matrix1, *[uv.T for uv in normalized])[:, 0]
+        if abs(homogeneous[3]) < 1e-8:
+            return None
+        xyz = homogeneous[:3] / homogeneous[3]
+        if not np.isfinite(xyz).all() or not 250 <= xyz[2] <= 1100:
+            return None
+        for i, (uv, cam) in enumerate(zip((uv0, uv1), cameras)):
+            predicted = self._project(i, xyz)
+            if predicted is None or np.linalg.norm((np.asarray(predicted[0]) - uv) * cam.resolution) > max_error:
+                return None
+        return xyz
 
-        shoulders = ("shoulder_left", "shoulder_right")
-        if all(name in pose.points_px for name in shoulders):
-            left, right = (np.asarray(pose.points_px[name]) for name in shoulders)
-            weight = min(pose.confidence[name] for name in shoulders)
-            points[19] = .5 * (left + right) + min(.06 * np.linalg.norm(left - right), .25 * face_height) * up
-            confidence[19] = .85 * weight
-            if confidence[12] or (min(confidence[9:11]) and face_height > 1):
-                chin = points[12] if confidence[12] else points[9:11].mean(axis=0) - .33 * face_height * up
-                points[20] = .5 * (chin + points[19])
-                confidence[20] = min(confidence[19], confidence[12] or min(confidence[9:11]))
-            for i, shoulder in enumerate((left, right)):
-                points[23+i] = .62 * points[19] + .38 * shoulder
-                confidence[23+i] = .85 * weight
-                if not confidence[21+i] and confidence[20] and confidence[15+2*i]:
-                    points[21+i] = .65 * points[15+2*i] + .35 * points[23+i]
-                    confidence[21+i] = .75 * min(confidence[15+2*i], weight)
+    def _chest_plane_shoulder(self, view, uv, depth):
+        cam = (self.calibration.cam0, self.calibration.cam1)[view]
+        ray = np.r_[undistort_pixels(uv * cam.resolution, cam, normalized=True)[0], 1.]
+        origin = np.zeros(3)
+        if view:
+            ray = self.calibration.R.T @ ray
+            origin = -self.calibration.R.T @ self.calibration.T_mm
+        if ray[2] <= 1e-8:
+            return None
+        return origin + (depth - origin[2]) / ray[2] * ray
 
-        valid = np.isfinite(points).all(axis=1) & (points >= 0).all(axis=1) & (points < (w, h)).all(axis=1)
-        confidence = np.where(valid, confidence, 0.)
-        glare = np.clip(_glare(image, np.where(valid[:, None], points, 0), confidence), 0, 1)
-        for i, filter_ in enumerate(self.observation_filters[view]):
-            filtered = filter_.update(points[i] / w if confidence[i] and glare[i] else None, ts)
-            if filtered is not None:
-                points[i] = filtered * w
-        points[confidence == 0] = 0
-        return points / (w, h), confidence, glare
+    def _neck_observations(self, views):
+        if any(view.confidence[4] < .48 or view.confidence[12] < .48 for view in views):
+            return
+        chin = self._triangulate(*(view.points[12] for view in views))
+        nasion = self._triangulate(*(view.points[4] for view in views))
+        if chin is None or nasion is None:
+            return
+        up = nasion - chin
+        if np.linalg.norm(up) < 1.:
+            return
+        neck = {}
+        for i, idx in enumerate((397, 172), 21):
+            if all(view.face.confidence[idx] >= .48 for view in views):
+                jaw = self._triangulate(*(view.face.points_px[idx] / view.size for view in views))
+                if jaw is not None:
+                    point = .78 * jaw + .22 * chin - .22 * up
+                    point[2] = np.clip(point[2], chin[2] - 60, chin[2] + 60)
+                    neck[i] = point
+        shoulders = []
+        for name in ("shoulder_left", "shoulder_right"):
+            pixels = [view.pose.points_px.get(name) for view in views]
+            uv = [np.asarray(point) / view.size if point is not None else None
+                  for view, point in zip(views, pixels)]
+            visible = [point is not None and np.isfinite(point).all()
+                       and 0 <= point[0] <= 1 and .02 <= point[1] <= .96
+                       and view.pose.confidence.get(name, 0.) >= .45 for point, view in zip(uv, views)]
+            xyz = None
+            if all(visible):
+                xyz = self._triangulate(*uv)
+            elif any(visible):
+                i = visible.index(True)
+                if uv[1-i] is None or uv[1-i][1] > .95:
+                    xyz = self._chest_plane_shoulder(i, uv[i], chin[2] + 25.)
+            if xyz is None or not 250 <= xyz[2] <= 1100 or abs(xyz[2] - chin[2]) > 180:
+                break
+            shoulders.append(xyz)
+
+        if len(shoulders) == 2:
+            left, right = shoulders
+            width = np.linalg.norm(left - right)
+            if 220 <= width <= 560:
+                notch = (left + right) / 2 + min(.06 * width / np.linalg.norm(up), .25) * up
+                # Preserve an anatomical depth change along the neck surface.
+                midpoint = (chin + notch) / 2
+                derived = {19: notch, 20: midpoint}
+                for idx, shoulder in enumerate(shoulders, 23):
+                    upper = neck.get(idx - 2)
+                    if upper is not None:
+                        derived[idx] = .62 * notch + .38 * shoulder + .12 * (upper - midpoint)
+                neck.update({idx: point for idx, point in derived.items() if abs(point[2] - chin[2]) <= 160})
+        for idx, point in neck.items():
+            projections = [self._project(i, point) for i in range(2)]
+            if all(uv is not None for uv in projections):
+                for view, uv in zip(views, projections):
+                    view.points[idx], view.confidence[idx], view.glare[idx] = uv[0], .75, 1.
 
     def _project(self, view, xyz):
         cam = (self.calibration.cam0, self.calibration.cam1)[view]
@@ -365,99 +564,333 @@ class Nir25LiveTracker:
         ring = ring_center + tangent_radius * (np.cos(angle)[:, None]*a + np.sin(angle)[:, None]*b)
         return self._project(view, ring)
 
+    def _evaluate(self, views, seq, timestamps_us, received_at, wire_sizes, target_id, spot_reff_mm):
+        payload = bytearray(struct.pack("<IIB", seq, self.crc, target_id))
+        for t, (w, h), view in zip(timestamps_us, wire_sizes, views):
+            payload.extend(struct.pack("<Q2I", t, w, h))
+            payload.extend(np.column_stack((view.points * (w, h), view.confidence, view.glare))
+                           .astype("<f8").tobytes())
+        elapsed_us = max(1, round((time.monotonic() - received_at) * 1e6))
+        payload.extend(struct.pack("<3Q11d", max(timestamps_us) + elapsed_us, 20000, 500000,
+                                   .48, spot_reff_mm, self.speed, .02, 2., 0, 0, 0, 0, 0, 1))
+        result = self.pipe.evaluate(payload)
+        if struct.unpack_from("<IB", result) != (seq, target_id):
+            raise RuntimeError("NI25 response does not match frame")
+        rows = np.array([RESULT_POINT.unpack_from(result, 5 + i * RESULT_POINT.size) for i in range(25)])
+        offset = 5 + len(rows) * RESULT_POINT.size
+        valid, *target = RESULT_TARGET.unpack_from(result, offset)
+        safety = RESULT_SAFETY.unpack_from(result, offset + RESULT_TARGET.size)
+        return rows[:, :3], rows[:, 3].astype(int), bool(valid), np.asarray(target).reshape(2, 3), safety
+
+    def _fit(self, xyz, mask):
+        source = self.skull_template[mask]
+        observed = xyz[:19][mask]
+        source_mean, observed_mean = source.mean(axis=0), observed.mean(axis=0)
+        a, b = source - source_mean, observed - observed_mean
+        u, singular, vt = np.linalg.svd(a.T @ b)
+        sign = np.linalg.det(u @ vt)
+        u[:, -1] *= sign
+        rotation = u @ vt
+        scale = (singular[0] + singular[1] + sign * singular[2]) / np.sum(a**2)
+        fit = (self.skull_template - source_mean) @ rotation * scale + observed_mean
+        return fit, rotation, scale
+
+    def _geometry_gate(self, xyz, sources, normal, target_id, views, ts, safety):
+        (_, reasons, _, count, reproj_valid, rmse, eye_valid, lx, ly, lz, rx, ry, rz,
+         _, _, _) = safety
+        hard_errors = (CutoffReason.INVALID_TIMESTAMP | CutoffReason.INVALID_INPUT
+                       | CutoffReason.NONFINITE_INPUT | CutoffReason.INVALID_CALIBRATION)
+        if reasons & hard_errors or count < 4 or not reproj_valid or rmse > 4.:
+            return None, None, False
+        mask = sources[:19] == PointSource.TRIANGULATED
+        fit, rotation, scale = self._fit(xyz, mask)
+        if not .80 <= scale <= 1.20:
+            return None, None, False
+        yaw = np.degrees(np.arctan2(rotation[2, 0], -rotation[2, 2]))
+        current = _Geometry(xyz, sources, fit[:15].mean(axis=0), scale, normal, target_id, ts)
+        anchors = TARGET_ANCHORS[target_id]
+        for i, view in enumerate(views):
+            camera = (self.calibration.cam0, self.calibration.cam1)[i]
+            facial = [idx for idx in anchors if idx < 19 and view.confidence[idx] >= .48
+                      and view.glare[idx] > 0]
+            if facial:
+                predicted = self._project(i, fit[facial])
+                if predicted is None or np.any(
+                    np.linalg.norm((predicted - view.points[facial]) * camera.resolution, axis=1) > 6.
+                ):
+                    return None, None, False
+        old = self.previous_geometry
+        if old is not None and self.tracking_state != "OCCLUDED_SAFE_STOP":
+            dt = ts - old.timestamp
+            if (dt <= 0 or np.linalg.norm(current.centroid - old.centroid) > min(230. * dt, 15.)
+                    or abs(scale / old.scale - 1.) > .05):
+                return None, None, False
+            common = [i for i in anchors if sources[i] and old.sources[i]]
+            if common and np.any(np.linalg.norm(xyz[common] - old.xyz[common], axis=1) > 12.):
+                return None, None, False
+            if old.target_id == target_id and np.any(old.normal) and np.any(normal):
+                if old.normal @ normal < np.cos(np.deg2rad(15.)):
+                    return None, None, False
+        ipd = np.linalg.norm([lx-rx, ly-ry, lz-rz])
+        eyes_observed = mask[:4].all()
+        eyes_ok = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and abs(lz-rz) <= 15.)
+        # A rigid side turn can fail only the eye-depth gate. Preserve its yaw
+        # evidence for the diagnostic, while withholding target and eye geometry.
+        profile_evidence = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and count >= 8)
+        return current, float(yaw) if profile_evidence else None, eyes_ok
+
+    def _clear_profile_evidence(self):
+        self.yaws.clear()
+        self.profile_geometry = self.profile_metrics = self.profile_time = None
+
+    def _record_profile_evidence(self, geometry, yaw, metrics, ts):
+        if yaw is None:
+            self._clear_profile_evidence()
+            return
+        old = self.profile_geometry
+        if old is not None:
+            dt = ts - old.timestamp
+            stable = (0 < dt <= .2 and abs(yaw - self.yaws[-1]) <= 12.
+                      and np.linalg.norm(geometry.centroid - old.centroid) <= min(230. * dt, 15.)
+                      and abs(geometry.scale / old.scale - 1.) <= .05)
+            for prior, metric in zip(self.profile_metrics, metrics):
+                stable &= (.88 <= metric.eye_distance / prior.eye_distance <= 1.12
+                           and np.linalg.norm(metric.centroid - prior.centroid) <= .25 * metric.eye_distance)
+            if not stable:
+                self._clear_profile_evidence()
+                return
+        self.yaws.append(yaw)
+        self.profile_geometry, self.profile_metrics, self.profile_time = geometry, metrics, ts
+
+    def _steep_profile(self, ts):
+        if len(self.yaws) < 3 or not 0 <= ts - self.profile_time <= .130:
+            return False
+        recent = np.asarray(tuple(self.yaws)[-3:])
+        changes = np.diff(recent)
+        return bool(np.all(np.abs(recent) >= 55.) and np.all(recent * recent[0] > 0.)
+                    and np.all(np.abs(changes) <= 12.)
+                    and (np.all(changes >= -.25) or np.all(changes <= .25)))
+
+    def _pose_occlusion_evidence(self, i, view):
+        """Look for a collapsed eye span without using Pose nose or mouth geometry."""
+        if self.profile_metrics is None:
+            return False
+        eyes = []
+        for side in ("left", "right"):
+            names = [side + "_eye_" + edge for edge in ("inner", "outer")]
+            if not all(view.pose.confidence.get(name, 0.) >= .60
+                       and name in view.pose.points_px for name in names):
+                return False
+            eyes.append(np.mean([view.pose.points_px[name] for name in names], axis=0))
+        reference = self.profile_metrics[i]
+        distance = np.linalg.norm(eyes[0] - eyes[1])
+        return not np.isfinite(distance) or distance < .8 * reference.eye_distance
+
+    def _accept(self, views, metrics, geometry):
+        if self.tracking_state in ("WAITING", "OCCLUDED_SAFE_STOP"):
+            self._reset_filters()
+            self.previous_geometry = None
+            self.ratio_baselines = [None, None]
+            self.tracking_state = "REACQUIRING"
+        self.clean_frames = min(self.clean_frames + 1, REQUIRED_FRAMES)
+        if self.tracking_state == "TRANSIENT_HOLD" or self.clean_frames == REQUIRED_FRAMES:
+            self.tracking_state = "LOCKED"
+            self.clean_frames = REQUIRED_FRAMES
+        self.hold_time = None
+        self.hold_frames = 0
+        self.rois = [view.roi for view in views]
+        self.previous_metrics = metrics
+        for i, metric in enumerate(metrics):
+            if self.ratio_baselines[i] is None:
+                self.ratio_baselines[i] = metric.ratios.copy()
+            else:
+                known = ~np.isfinite(self.ratio_baselines[i]) & np.isfinite(metric.ratios)
+                self.ratio_baselines[i][known] = metric.ratios[known]
+        old = self.previous_geometry
+        dt = geometry.timestamp - old.timestamp if old is not None else 0.
+        if 0 < dt < .4:
+            velocity = np.linalg.norm(geometry.centroid - old.centroid) / dt
+            self.speed = max(velocity, self.speed * np.exp(-dt / .18))
+            if self.speed < .5:
+                self.speed = 0.
+        else:
+            self.speed = 0.
+        self.previous_geometry = geometry
+        if self.tracking_state == "LOCKED":
+            self.last_clean_skull_3d = (
+                geometry.xyz[:19].copy(), geometry.sources[:19] == PointSource.TRIANGULATED)
+
+    def _reject(self, ts, blocked, strong, both_absent, pose_evidence):
+        self.last_clean_skull_3d = None
+        self.clean_frames = 0
+        if both_absent and not pose_evidence:
+            if self.absent_since is None:
+                self.absent_since = ts
+            if ts - self.absent_since > 3.:
+                self.tracking_state = "WAITING"
+                self.previous_geometry = None
+                self.previous_metrics = [None, None]
+                self.ratio_baselines = [None, None]
+                self._clear_profile_evidence()
+        else:
+            self.absent_since = None
+        if self.tracking_state == "WAITING":
+            return
+        if self.tracking_state == "LOCKED" and not strong and blocked[0] == blocked[1]:
+            self.tracking_state = "TRANSIENT_HOLD"
+            self.hold_time = ts
+            self.hold_frames = 1
+        elif (self.tracking_state == "TRANSIENT_HOLD" and not strong and blocked[0] == blocked[1]
+              and self.hold_frames < 2 and 0 <= ts - self.hold_time <= .130):
+            self.hold_frames += 1
+        else:
+            self.tracking_state = "OCCLUDED_SAFE_STOP"
+
+    def _overlays(self, views, solutions, eyes, radius, valid, center, normal, clean, blocked, ts):
+        locked = self.tracking_state == "LOCKED"
+        overlays = []
+        for i, view in enumerate(views):
+            reference = dict(target=None, eye_spheres=[])
+            if self.tracking_state == "TRANSIENT_HOLD":
+                last_points = self.last_clean_overlays[i]["points"]
+                overlays.append(dict(reference, points=last_points, render_mode="GHOST_HOLD"))
+                continue
+            if blocked[i]:
+                overlays.append(dict(reference, points=[], render_mode="BLANK"))
+                continue
+            points = []
+            for j, (uv, conf, glare, solved) in enumerate(
+                    zip(view.points, view.confidence, view.glare, solutions)):
+                source = solved["source"] if solved else "OBSERVED"
+                observed = uv if conf and glare else None
+                if not clean and j >= 19:
+                    observed = None
+                if clean:
+                    observed = self.observation_filters[i][j].update(observed, ts)
+                if source == "TEMPLATE_FILLED":
+                    projection = self._project(i, solved["xyz_cam0_mm"])
+                    observed = projection[0] if projection else None
+                if not locked and 15 <= j < 19:
+                    observed = None
+                if clean:
+                    observed = self.overlay_filters[i][j].update(observed, ts)
+                points.append(dict(u=float(observed[0]), v=float(observed[1]), conf=float(conf),
+                                   glare_weight=float(glare), source=source)
+                              if observed is not None and np.all((observed >= 0) & (observed <= 1)) else None)
+            overlays.append(dict(reference, points=points, render_mode="LIVE"))
+            if locked:
+                overlays[-1]["target"] = self._project(i, [center, center + 25 * normal]) if valid else None
+                overlays[-1]["eye_spheres"] = [self._sphere(i, eye, radius) for eye in eyes]
+        if clean and locked:
+            self.last_clean_overlays = overlays
+        return overlays
+
     def track(self, image0, image1, *, seq, timestamps_us, received_at, fps,
               target_id=TargetId.NASOLABIAL_LEFT, spot_reff_mm=25., native_sizes=None):
         t0, t1 = timestamps_us
         ts = max(t0, t1) / 1e6
         start = time.monotonic()
-        views = [self._observations(i, image, t / 1e6)
-                 for i, (image, t) in enumerate(zip((image0, image1), timestamps_us))]
-        dimensions = (self.calibration.cam0.resolution, self.calibration.cam1.resolution)
-        wire_sizes = native_sizes or dimensions
-        payload = bytearray(struct.pack("<IIB", seq, self.crc, target_id))
-        for t, (w, h), (points, conf, glare) in zip(timestamps_us, wire_sizes, views):
-            payload.extend(struct.pack("<Q2I", t, w, h))
-            payload.extend(np.column_stack((points * (w, h), conf, glare)).astype("<f8").tobytes())
-        elapsed_us = max(1, round((time.monotonic() - received_at) * 1e6))
-        payload.extend(struct.pack("<3Q11d", max(t0, t1) + elapsed_us, 20000, 500000,
-                                   .48, spot_reff_mm, self.speed, .02, 2., 0, 0, 0, 0, 0, 1))
-        result = self.pipe.evaluate(payload)
-        if struct.unpack_from("<IB", result) != (seq, target_id):
-            raise RuntimeError("NI25 response does not match frame")
-        offset = 5
-        solutions = []
-        raw_head = {}
-        for i in range(25):
-            x, y, z, source = RESULT_POINT.unpack_from(result, offset)
-            offset += RESULT_POINT.size
-            if source == PointSource.TRIANGULATED and i in (0, 1, 2, 3, 4):
-                raw_head[i] = np.array([x, y, z])
-            xyz = self.spatial_filters[i].update((x, y, z) if source else None, ts)
-            solutions.append(dict(xyz_cam0_mm=xyz.tolist(), source=PointSource(source).name) if xyz is not None else None)
-        valid, *target_geometry = RESULT_TARGET.unpack_from(result, offset)
-        offset += RESULT_TARGET.size
-        (_, reasons, flags, count, reproj_valid, rmse, eye_valid, lx, ly, lz, rx, ry, rz,
-         radius, incidence_valid, incidence) = RESULT_SAFETY.unpack_from(result, offset)
+        views = [self._observations(i, image) for i, image in enumerate((image0, image1))]
+        view_checks = [self._measure_view(i, view) for i, view in enumerate(views)]
+        metrics, accepted, severe = zip(*view_checks)
+        blocked = [not ok for ok in accepted]
+        lost = [not view.face.detected for view in views]
+        source_switch = any(missing and view.pose.detected for missing, view in zip(lost, views))
+        reason = None
+        strong = any(severe) or any(lost)
+        clean = False
+        count = flags = reasons = 0
+        rmse = radius = incidence = None
         eyes = []
-        for i, center in enumerate(((lx, ly, lz), (rx, ry, rz))):
-            pos = self.spatial_filters[25+i].update(center if eye_valid else None, ts)
-            if pos is not None:
-                eyes.append(pos)
-                if all(index in raw_head for index in (2*i, 2*i + 1)):
-                    raw_head[25+i] = np.asarray(center)
-        if self.previous_time is not None and 0 < ts - self.previous_time < .4:
-            dt = ts - self.previous_time
-            common = raw_head.keys() & self.previous_head.keys()
-            velocity = [np.linalg.norm(raw_head[i] - self.previous_head[i]) for i in common]
-            sample = min(float(np.median(velocity)) / dt, 2000.0) if velocity else 0.0
-            self.speed = max(sample, self.speed * np.exp(-dt / .18))
-            if self.speed < 0.5:
-                self.speed = 0.0
-        else:
-            self.speed = 0.0
-        self.previous_head, self.previous_time = raw_head, ts
-
-        overlays = []
-        for i, (points, conf, glare) in enumerate(views):
-            overlay = []
-            for j, solved in enumerate(solutions):
-                source = solved["source"] if solved else "OBSERVED"
-                if source == "TEMPLATE_FILLED":
-                    projection = self._project(i, solved["xyz_cam0_mm"])
-                    uv = projection[0] if projection else None
-                elif conf[j]:
-                    uv = points[j]
+        center, normal = np.array([0., 0., 0.]), np.array([0., 0., 1.])
+        solutions = [None] * 25
+        valid = False
+        if any(blocked):
+            if any(lost):
+                suspect = any(self._pose_occlusion_evidence(i, view)
+                              for i, (view, missing) in enumerate(zip(views, lost)) if missing)
+                if (self._steep_profile(ts) and not suspect
+                        and not any(bad for bad, missing in zip(blocked, lost) if not missing)):
+                    reason = "STEEP_PROFILE_TURN"
+                elif source_switch and self.tracking_state == "LOCKED":
+                    reason = "DETECTOR_SOURCE_SWITCH"
                 else:
-                    uv = None
-                uv = self.overlay_filters[i][j].update(uv, ts)
-                overlay.append(dict(u=float(uv[0]), v=float(uv[1]), conf=float(conf[j]),
-                                    glare_weight=float(glare[j]), source=source)
-                               if uv is not None and np.all((uv >= 0) & (uv <= 1)) else None)
-            center, normal = np.asarray(target_geometry).reshape(2, 3)
-            target = self._project(i, [center, center + 25 * normal]) if valid else None
-            overlays.append(dict(points=overlay, target=target,
-                                 eye_spheres=[self._sphere(i, eye, radius) for eye in eyes]))
-
-        # The CLI is a diagnostic evaluator. Studio has no live beam pose or hardware interlock.
-        reasons |= int(CutoffReason.INVALID_CALIBRATION)
-        if self.calibration_mode == "nominal_preview":
-            message = "未加载实测双目标定（预览模式）"
+                    reason = "OCCLUSION_DETECTED"
+            else:
+                reason = "TRACKING_JUMP_REJECTED"
+            if reason != "STEEP_PROFILE_TURN":
+                self._clear_profile_evidence()
         else:
-            message = "实时光轴与硬件互锁未验证"
+            self._neck_observations(views)
+            dimensions = self.calibration.cam0.resolution, self.calibration.cam1.resolution
+            xyz, sources, valid, target, safety = self._evaluate(
+                views, seq, timestamps_us, received_at, native_sizes or dimensions, target_id, spot_reff_mm)
+            (_, reasons, flags, count, reproj_valid, reproj, eye_valid, lx, ly, lz, rx, ry, rz,
+             radius, incidence_valid, incidence_angle) = safety
+            geometry, yaw, eyes_ok = self._geometry_gate(
+                xyz, sources, target[1] if valid else np.zeros(3), target_id, views, ts, safety)
+            rmse = reproj if reproj_valid else None
+            incidence = incidence_angle if incidence_valid else None
+            self._record_profile_evidence(geometry, yaw, metrics, ts)
+            clean = geometry is not None and eyes_ok
+            if clean:
+                self.absent_since = None
+                self._accept(views, metrics, geometry)
+                if self.tracking_state == "LOCKED":
+                    center, normal = target if valid else (center, normal)
+                    for i, source in enumerate(sources):
+                        filtered = self.spatial_filters[i].update(xyz[i] if source else None, ts)
+                        if source:
+                            solutions[i] = dict(xyz_cam0_mm=filtered.tolist(), source=PointSource(source).name)
+                    eyes = [self.spatial_filters[25+i].update(eye, ts)
+                            for i, eye in enumerate(((lx, ly, lz), (rx, ry, rz)))]
+            else:
+                reason = ("STEEP_PROFILE_TURN" if geometry is not None and self._steep_profile(ts)
+                          else "TRACKING_JUMP_REJECTED")
+                blocked = [True, True]
+
+        if (self.tracking_state == "TRANSIENT_HOLD" and ts - self.hold_time > .130):
+            self.tracking_state = "OCCLUDED_SAFE_STOP"
+        if not clean:
+            head_evidence = any(any(name in view.pose.points_px for name in PROFILE_POINTS.values())
+                                for view in views)
+            self._reject(ts, blocked, strong, all(lost), head_evidence)
+        if self.tracking_state == "WAITING" and reason != "STEEP_PROFILE_TURN":
+            reason = None
+        valid = bool(valid and clean and self.tracking_state == "LOCKED")
+        overlays = self._overlays(views, solutions, eyes, radius, valid, center, normal, clean, blocked, ts)
+        measured = self.calibration_mode == "measured"
+        dimensions = self.calibration.cam0.resolution, self.calibration.cam1.resolution
+        calibration_valid = measured and tuple(map(tuple, native_sizes or dimensions)) == dimensions
+        # Studio always withholds emission because interlock and beam pose are unavailable.
+        reasons |= int(CutoffReason.INVALID_CALIBRATION)
+        reason_names = _reason_names(reasons)
+        if reason is not None and reason != "STEEP_PROFILE_TURN":
+            reason_names.append(reason)
+        if 4 <= count < 8:
+            reason_names.append("INSUFFICIENT_ARMED_ANCHORS")
         now = time.monotonic()
         interval = now - (self.previous_publish if self.previous_publish is not None else start)
         self.previous_publish = now
         return dict(
             seq=seq, fps=fps, track_fps=round(1 / max(interval, .001), 1),
             latency_ms=round((now-received_at)*1000, 1), sync_delta_ms=abs(t0-t1)/1000,
-            calibration_mode=self.calibration_mode, target_id=int(target_id),
+            calibration_mode=self.calibration_mode, target_id=int(target_id), baseline_mm=self.baseline_mm,
+            calib_sig=self.calib_sig, personal_profile=self.personal_profile,
+            tracking_state=self.tracking_state, occlusion_reason=reason,
+            cam0_occluded=blocked[0], cam1_occluded=blocked[1],
+            cam0_face_ok=not blocked[0], cam1_face_ok=not blocked[1],
+            reacquire_progress=dict(clean_frames=self.clean_frames, required_frames=REQUIRED_FRAMES),
+            filter_reset_epoch=self.filter_reset_epoch,
             points_mm=solutions, cam0_overlay=overlays[0], cam1_overlay=overlays[1],
-            target=dict(valid=bool(valid), center_cam0_mm=center.tolist(), normal_cam0=normal.tolist()),
-            safety=dict(cutoff_laser=True, cutoff_reasons=reasons, cutoff_reasons_list=_reason_names(reasons),
-                        message=message, guidance_flags=flags, skull_common_count=count,
-                        reproj_rmse_px=rmse if reproj_valid else None,
-                        eye_safe_radius_mm=radius if eye_valid else None,
+            target=dict(valid=valid, center_cam0_mm=center.tolist(), normal_cam0=normal.tolist()),
+            safety=dict(cutoff_laser=True, cutoff_reasons=reasons, cutoff_reasons_list=reason_names,
+                        calibration_valid=calibration_valid,
+                        interlock_verified=False,
+                        message=("实时光轴与硬件互锁未验证" if measured else "未加载实测双目标定（预览模式）"),
+                        guidance_flags=flags, skull_common_count=count, reproj_rmse_px=rmse,
+                        eye_safe_radius_mm=radius if eyes else None,
                         left_eye_center_cam0_mm=eyes[0].tolist() if eyes else None,
                         right_eye_center_cam0_mm=eyes[1].tolist() if eyes else None,
-                        incidence_deg=incidence if incidence_valid else None, head_speed_mm_s=self.speed),
+                        incidence_deg=incidence, head_speed_mm_s=self.speed),
         )
