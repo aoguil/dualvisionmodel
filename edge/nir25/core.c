@@ -18,9 +18,42 @@ void nir25_fault(nir25_session_t *s, uint32_t reasons, uint32_t frame_id)
 void nir25_init(nir25_session_t *s, nir25_cutoff_fn cutoff, void *user_ctx)
 {
     memset(s, 0, sizeof(*s));
+    memcpy(s->skull_template_mm, nir25_skull_template, sizeof(s->skull_template_mm));
     s->cutoff = cutoff;
     s->user_ctx = user_ctx;
     nir25_fault(s, NIR25_CUTOFF_INVALID_CALIBRATION, 0);
+}
+
+bool nir25_session_set_template(nir25_session_t *s,
+                                 const double points_mm[NIR25_SKULL_COUNT][3])
+{
+    if (!s || !points_mm)
+        return false;
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i)
+        if (!finite_vec(vec(points_mm[i])))
+            return false;
+
+    /* The outer eye corners define a baseline. Require a second dimension
+     * relative to the overall span so the fit can recover orientation. */
+    vec3 origin = vec(points_mm[3]);
+    vec3 baseline = sub(vec(points_mm[1]), origin);
+    double eye_distance = length(baseline);
+    if (!(eye_distance >= 50 && eye_distance <= 130))
+        return false;
+    vec3 eye_axis = mul(baseline, 1/eye_distance);
+    double span = eye_distance, off_axis = 0;
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+        vec3 delta = sub(vec(points_mm[i]), origin);
+        double distance = length(delta);
+        if (!isfinite(distance))
+            return false;
+        span = fmax(span, distance);
+        off_axis = fmax(off_axis, length(cross(eye_axis, delta)));
+    }
+    if (!(isfinite(off_axis) && off_axis > NIR25_GEOMETRY_EPS*span))
+        return false;
+    memmove(s->skull_template_mm, points_mm, sizeof(s->skull_template_mm));
+    return true;
 }
 
 void nir25_reset(nir25_session_t *s)
@@ -124,13 +157,14 @@ static vec3 rotate(const skull_fit *fit, vec3 p)
     return add(add(mul(fit->axes[0], p.x), mul(fit->axes[1], p.y)), mul(fit->axes[2], p.z));
 }
 
-static bool fit_skull(const nir25_frame_result_t *r, skull_fit *fit)
+static bool fit_skull(const nir25_session_t *session, const nir25_frame_result_t *r,
+                      skull_fit *fit)
 {
     vec3 mean_s = zero_vec, mean_p = zero_vec;
     const double inv_count = 1.0/r->safety.skull_common_count;
     for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
         if (r->points[i].source == NIR25_SOURCE_TRIANGULATED) {
-            mean_s = add(mean_s, mul(vec(nir25_skull_template[i]), inv_count));
+            mean_s = add(mean_s, mul(vec(session->skull_template_mm[i]), inv_count));
             mean_p = add(mean_p, mul(vec(r->points[i].xyz_cam0_mm), inv_count));
         }
     }
@@ -140,7 +174,7 @@ static bool fit_skull(const nir25_frame_result_t *r, skull_fit *fit)
     for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
         if (r->points[i].source != NIR25_SOURCE_TRIANGULATED)
             continue;
-        vec3 s = sub(vec(nir25_skull_template[i]), mean_s);
+        vec3 s = sub(vec(session->skull_template_mm[i]), mean_s);
         vec3 p = mul(sub(vec(r->points[i].xyz_cam0_mm), mean_p), inv_count);
         const double a[] = {s.x, s.y, s.z}, b[] = {p.x, p.y, p.z};
         variance += dot(s, s)*inv_count;
@@ -192,7 +226,7 @@ static bool fit_skull(const nir25_frame_result_t *r, skull_fit *fit)
         fit->axes[j] = add(add(mul(u0, v[j][a]), mul(u1, v[j][b])), mul(u2, last[j]));
     vec3 translation = sub(mean_p, mul(rotate(fit, mean_s), scale));
     for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
-        fit->points[i] = add(translation, mul(rotate(fit, vec(nir25_skull_template[i])), scale));
+        fit->points[i] = add(translation, mul(rotate(fit, vec(session->skull_template_mm[i])), scale));
         if (!finite_vec(fit->points[i]))
             return false;
     }
@@ -410,7 +444,7 @@ void nir25_evaluate(nir25_session_t *s, const nir25_frame_input_t *in, nir25_fra
 
         if (safe->skull_common_count < NIR25_MIN_SKULL_COMMON_POINTS)
             reasons |= NIR25_CUTOFF_TOO_FEW_SKULL_POINTS;
-        else if (!fit_skull(r, &fit) ||
+        else if (!fit_skull(s, r, &fit) ||
                  !skull_rmse(&s->calibration, in, r, &fit, &safe->reproj_rmse_px))
             reasons |= NIR25_CUTOFF_INVALID_SKULL_FIT;
         else {

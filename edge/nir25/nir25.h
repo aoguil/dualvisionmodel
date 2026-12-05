@@ -29,6 +29,7 @@ typedef struct nir25_session {
     uint64_t times[3];
     nir25_cutoff_fn cutoff;
     void *user_ctx;
+    double skull_template_mm[NIR25_SKULL_COUNT][3];
 } nir25_session_t;
 
 uint32_t nir25_crc32(const uint8_t *data, size_t size);
@@ -37,6 +38,10 @@ bool nir25_calibration_decode(const uint8_t *data, size_t size, nir25_calibratio
 bool nir25_calibration_load(const char *path, nir25_calibration_t *out);
 
 void nir25_init(nir25_session_t *session, nir25_cutoff_fn cutoff, void *user_ctx);
+/* Copy a personal skull in local millimeters between evaluations. The outer
+ * eye-corner span must be 50–130 mm. Rejection leaves the session intact. */
+bool nir25_session_set_template(nir25_session_t *session,
+                                 const double points_mm[NIR25_SKULL_COUNT][3]);
 void nir25_reset(nir25_session_t *session);
 /* Reconfiguration resets timestamps and requests cutoff. For in-memory
  * calibrations the caller supplies the verified DVSC payload CRC and attests
