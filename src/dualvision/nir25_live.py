@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import select
@@ -229,7 +230,8 @@ class Nir25LiveTracker:
     """Own one serial stream, its models, filters, and persistent evaluator."""
 
     def __init__(self, calibration_path, *, executable=None, face=None, pose=None,
-                 template_path: str | Path | None = None):
+                 template_path: str | Path | None = None,
+                 parallel_views: bool = True, pose_decimation: int = 1):
         path = Path(calibration_path)
         binary = path.with_suffix(".dvsc")
         self.calibration_mode = "measured"
@@ -248,12 +250,30 @@ class Nir25LiveTracker:
         self.pose = pose
         self._own_face = face is None
         self._own_pose = pose is None
+        self._faces = [face, face]
+        self._poses = [pose, pose]
+        self._pool: ThreadPoolExecutor | None = None
+        self.pose_decimation = max(1, int(pose_decimation))
         self.pipe = None
         try:
-            if self.face is None:
-                self.face = DualViewLandmarkDetector()
-            if self.pose is None:
-                self.pose = ProfilePoseDetector()
+            if self._own_face:
+                self._faces = [
+                    DualViewLandmarkDetector(),
+                    DualViewLandmarkDetector() if parallel_views else None,
+                ]
+                if self._faces[1] is None:
+                    self._faces[1] = self._faces[0]
+                self.face = self._faces[0]
+            if self._own_pose:
+                self._poses = [
+                    ProfilePoseDetector(),
+                    ProfilePoseDetector() if parallel_views else None,
+                ]
+                if self._poses[1] is None:
+                    self._poses[1] = self._poses[0]
+                self.pose = self._poses[0]
+            if parallel_views and self._own_face and self._own_pose:
+                self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nir25-view")
             with tempfile.TemporaryDirectory(prefix="dualvision-nir25-") as directory:
                 # Snapshot the same verified calibration for Python and the evaluator.
                 dvsc = save_calibration_bin(self.calibration, Path(directory) / "stereo.dvsc")
@@ -290,19 +310,40 @@ class Nir25LiveTracker:
             "<3Q11d", 0, 20000, 500000, .5, 25, 0, .02, 2, 0, 0, 0, 0, 0, 1)
 
     def close(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
         if self.pipe is not None:
             self.pipe.close()
             self.pipe = None
-        if self._own_face and self.face is not None:
-            self.face.close()
+        if self._own_face:
+            seen = set()
+            for det in self._faces:
+                if det is not None and id(det) not in seen:
+                    seen.add(id(det))
+                    det.close()
+            self._faces = [None, None]
             self.face = None
-        if self._own_pose and self.pose is not None:
-            self.pose.close()
+        if self._own_pose:
+            seen = set()
+            for det in self._poses:
+                if det is not None and id(det) not in seen:
+                    seen.add(id(det))
+                    det.close()
+            self._poses = [None, None]
             self.pose = None
 
     def reset(self, smoothing="balanced"):
         self.rois = [None, None]
-        cutoff, beta = {"smooth": (.45, 10.), "balanced": (.8, 15.), "fast": (1.5, 20.)}[smoothing]
+        self._roi_centers = [None, None]
+        self._roi_times = [None, None]
+        self._last_poses = [None, None]
+        cutoff, beta = {
+            "smooth": (.45, 10.),
+            "balanced": (.8, 15.),
+            "fast": (1.5, 20.),
+            "fast_follow": (2.8, 35.),
+        }[smoothing]
         self.observation_filters = [[OneEuroFilter(cutoff, beta) for _ in range(25)] for _ in range(2)]
         self.overlay_filters = [[OneEuroFilter(cutoff, beta) for _ in range(25)] for _ in range(2)]
         self.spatial_filters = [OneEuroFilter(2., .035) for _ in range(27)]
@@ -334,20 +375,46 @@ class Nir25LiveTracker:
         snapshot = self.last_clean_skull_3d
         return tuple(array.copy() for array in snapshot) if snapshot is not None else None
 
-    def _observations(self, view, image):
+    def _observations(self, view, image, *, ts=None, target_id=TargetId.NASOLABIAL_LEFT, seq=0):
         h, w = image.shape[:2]
+        face_det = self._faces[view]
+        pose_det = self._poses[view]
         old_roi = self.rois[view]
-        face = self.face.detect_view(image, old_roi)
+        face = face_det.detect_view(image, old_roi)
         if not face.detected and old_roi is not None:
-            face = self.face.detect_view(image)
-        pose = self.pose.detect_view(image)
+            face = face_det.detect_view(image)
+        need_pose = (
+            not face.detected
+            or int(target_id) >= int(TargetId.NECK_FRONT)
+            or self.pose_decimation <= 1
+            or (seq % self.pose_decimation == 0)
+            or self._last_poses[view] is None
+        )
+        if need_pose:
+            pose = pose_det.detect_view(image)
+            self._last_poses[view] = pose
+        else:
+            pose = self._last_poses[view]
         points, confidence = np.zeros((25, 2)), np.zeros(25)
         roi = None
         if face.detected:
             x0, y0, x1, y1 = face.bbox_xyxy
-            margin = 0.45 * max(x1 - x0, y1 - y0)
-            roi = (max(0, int(x0-margin)), max(0, int(y0-margin)),
-                   min(w, int(np.ceil(x1+margin))), min(h, int(np.ceil(y1+margin))))
+            box_span = max(1.0, float(max(x1 - x0, y1 - y0)))
+            center = np.array([(x0 + x1) * 0.5, (y0 + y1) * 0.5], dtype=np.float64)
+            shift = np.zeros(2, dtype=np.float64)
+            margin_ratio = 0.45
+            prev_c = self._roi_centers[view]
+            prev_t = self._roi_times[view]
+            if ts is not None and prev_c is not None and prev_t is not None:
+                dt = ts - prev_t
+                if 0.0 < dt < 0.2:
+                    delta = center - prev_c
+                    speed_ratio = float(np.linalg.norm(delta)) / box_span
+                    margin_ratio = min(0.72, 0.45 + 0.60 * speed_ratio)
+                    shift = np.clip(delta, -0.35 * box_span, 0.35 * box_span)
+            margin = margin_ratio * box_span
+            roi = (max(0, int(x0 + shift[0] - margin)), max(0, int(y0 + shift[1] - margin)),
+                   min(w, int(np.ceil(x1 + shift[0] + margin))), min(h, int(np.ceil(y1 + shift[1] + margin))))
             points[:15] = face.points_px[list(FACE_INDICES)]
             confidence[:15] = face.confidence[list(FACE_INDICES)]
             self._ear_observations(view, points, confidence, face, pose, x1 - x0, (w, h))
@@ -699,6 +766,11 @@ class Nir25LiveTracker:
         self.hold_time = None
         self.hold_frames = 0
         self.rois = [view.roi for view in views]
+        for i, view in enumerate(views):
+            if view.face.detected:
+                x0, y0, x1, y1 = view.face.bbox_xyxy
+                self._roi_centers[i] = np.array([(x0 + x1) * 0.5, (y0 + y1) * 0.5], dtype=np.float64)
+                self._roi_times[i] = geometry.timestamp
         self.previous_metrics = metrics
         for i, metric in enumerate(metrics):
             if self.ratio_baselines[i] is None:
@@ -790,7 +862,15 @@ class Nir25LiveTracker:
         t0, t1 = timestamps_us
         ts = max(t0, t1) / 1e6
         start = time.monotonic()
-        views = [self._observations(i, image) for i, image in enumerate((image0, image1))]
+        if self._pool is not None:
+            fut0 = self._pool.submit(self._observations, 0, image0, ts=ts, target_id=target_id, seq=seq)
+            fut1 = self._pool.submit(self._observations, 1, image1, ts=ts, target_id=target_id, seq=seq)
+            views = [fut0.result(), fut1.result()]
+        else:
+            views = [
+                self._observations(i, image, ts=ts, target_id=target_id, seq=seq)
+                for i, image in enumerate((image0, image1))
+            ]
         view_checks = [self._measure_view(i, view) for i, view in enumerate(views)]
         metrics, accepted, severe = zip(*view_checks)
         blocked = [not ok for ok in accepted]
