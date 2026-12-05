@@ -119,6 +119,15 @@ bool gb01_swept_eye_safe(const gb01_hand_eye_t *calibration,
         return false;
     if (samples < 2)
         samples = 2;
+    double step_rad = hypot(pan1 - pan0, tilt1 - tilt0);
+    if (!isfinite(step_rad))
+        return false;
+    const double max_step = 0.20 * (3.14159265358979323846 / 180.0);
+    unsigned dense = (unsigned)ceil(step_rad / max_step) + 1u;
+    if (dense > samples)
+        samples = dense;
+    double half_dtheta = 0.5 * (step_rad / (double)(samples - 1));
+    double sin_half = sin(fmin(1.57079632679489661923, half_dtheta));
 
     double minimum = INFINITY;
     for (unsigned i = 0; i < samples; ++i) {
@@ -141,6 +150,11 @@ bool gb01_swept_eye_safe(const gb01_hand_eye_t *calibration,
         for (size_t j = 0; j < eye_count; ++j) {
             double clearance = gb01_ray_sphere_clearance_mm(origin, direction,
                                                            eyes[j].center_cam0_mm, radius_mm);
+            double dx = eyes[j].center_cam0_mm[0] - origin[0];
+            double dy = eyes[j].center_cam0_mm[1] - origin[1];
+            double dz = eyes[j].center_cam0_mm[2] - origin[2];
+            double eye_range = sqrt(dx * dx + dy * dy + dz * dz);
+            clearance -= eye_range * sin_half;
             if (!isfinite(clearance))
                 return false;
             minimum = fmin(minimum, clearance);

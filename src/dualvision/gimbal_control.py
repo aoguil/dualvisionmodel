@@ -184,6 +184,9 @@ class FastFollowKalman3D:
         z = np.asarray(pos_mm, dtype=np.float64).reshape(3)
         if not np.isfinite(z).all():
             raise ValueError("Non-finite 3D position")
+        if not isinstance(ts_s, (int, float)) or not math.isfinite(float(ts_s)):
+            raise ValueError("Non-finite timestamp")
+        ts_val = float(ts_s)
         if epoch is not None and self.last_epoch is not None and epoch != self.last_epoch:
             self.reset()
         if epoch is not None:
@@ -192,15 +195,15 @@ class FastFollowKalman3D:
         if self.x is None or self.P is None or self.last_ts is None:
             self.x = np.array([z[0], z[1], z[2], 0.0, 0.0, 0.0], dtype=np.float64)
             self.P = np.diag([4.0, 4.0, 4.0, 2500.0, 2500.0, 2500.0])
-            self.last_ts = float(ts_s)
+            self.last_ts = ts_val
             return self.x[:3].copy()
 
-        dt = float(ts_s) - self.last_ts
-        if dt <= 1e-6 or dt > 0.25:
+        dt = ts_val - self.last_ts
+        if not math.isfinite(dt) or dt <= 1e-6 or dt > 0.25:
             # Stale or non-monotonic timestamp -> cold re-init without velocity spike
             self.x = np.array([z[0], z[1], z[2], 0.0, 0.0, 0.0], dtype=np.float64)
             self.P = np.diag([4.0, 4.0, 4.0, 2500.0, 2500.0, 2500.0])
-            self.last_ts = float(ts_s)
+            self.last_ts = ts_val
             return self.x[:3].copy()
 
         F = np.eye(6, dtype=np.float64)
@@ -355,41 +358,58 @@ class GimbalSafetySupervisor:
     ) -> tuple[bool, float | None]:
         if not eyes_mm or not math.isfinite(radius_mm) or radius_mm <= 0.0:
             return False, None
+        step_rad = math.hypot(pan1 - pan0, tilt1 - tilt0)
+        n = max(self.slew_samples, int(math.ceil(step_rad / math.radians(0.20))) + 1)
+        half_dtheta = 0.5 * (step_rad / max(1, n - 1))
+        sin_half = math.sin(min(math.pi * 0.5, half_dtheta))
         min_clearance = float("inf")
-        for k in range(self.slew_samples):
-            alpha = k / (self.slew_samples - 1)
+        for k in range(n):
+            alpha = k / (n - 1)
             p = pan0 + alpha * (pan1 - pan0)
             t = tilt0 + alpha * (tilt1 - tilt0)
             origin, direction = self.hand_eye.solve_beam_ray(p, t)
             for eye in eyes_mm:
                 dist = ray_sphere_distance_mm(origin, direction, eye)
-                clearance = dist - radius_mm
+                eye_range = float(np.linalg.norm(eye - origin))
+                # Conservative continuous inter-sample chord deviation bound
+                chord_margin = eye_range * sin_half
+                clearance = dist - chord_margin - radius_mm
                 if clearance < min_clearance:
                     min_clearance = clearance
         return (min_clearance > 0.0), min_clearance
 
     def _slew_step(self, target_pan: float, target_tilt: float, dt_s: float) -> tuple[float, float]:
         dt = max(1e-4, min(0.1, float(dt_s)))
-        max_dv = self.max_acc_rad_s2 * dt
+        a = self.max_acc_rad_s2
+        max_dv = a * dt
         out = []
-        for cur, vel, tgt in (
-            (self.pan_rad, self.pan_vel, target_pan),
-            (self.tilt_rad, self.tilt_vel, target_tilt),
+        for cur, vel, tgt, limits in (
+            (self.pan_rad, self.pan_vel, target_pan, self.hand_eye.pan_limits_rad),
+            (self.tilt_rad, self.tilt_vel, target_tilt, self.hand_eye.tilt_limits_rad),
         ):
-            err = tgt - cur
-            # Braking-aware desired velocity
-            v_des = math.copysign(
-                min(self.max_vel_rad_s, math.sqrt(max(0.0, 2.0 * self.max_acc_rad_s2 * abs(err)))),
-                err,
-            )
-            # Snap cleanly for tiny sub-millidegree steps
-            if abs(err) <= self.max_vel_rad_s * dt and abs(v_des - vel) <= max_dv:
-                new_pos = tgt
-                new_vel = err / dt
+            lo, hi = limits
+            tgt_clamped = max(lo, min(hi, tgt))
+            err = tgt_clamped - cur
+            # Exact discrete-time braking velocity (zero overshoot under x += v*dt, |dv| <= a*dt)
+            v_brake = (-max_dv + math.sqrt(max_dv * max_dv + 8.0 * a * abs(err))) * 0.5
+            v_des = math.copysign(min(self.max_vel_rad_s, v_brake), err)
+            v_snap = err / dt
+            if abs(v_snap) <= self.max_vel_rad_s + 1e-12 and abs(v_snap - vel) <= max_dv + 1e-12:
+                new_vel = max(-self.max_vel_rad_s, min(self.max_vel_rad_s, v_snap))
+                new_pos = tgt_clamped
             else:
                 dv = max(-max_dv, min(max_dv, v_des - vel))
                 new_vel = max(-self.max_vel_rad_s, min(self.max_vel_rad_s, vel + dv))
                 new_pos = cur + new_vel * dt
+            # Enforce mechanical travel bounds strictly while respecting accel bound
+            if new_pos < lo or new_pos > hi:
+                clamped_pos = max(lo, min(hi, new_pos))
+                v_req = (clamped_pos - cur) / dt
+                new_vel = max(
+                    vel - max_dv,
+                    min(vel + max_dv, max(-self.max_vel_rad_s, min(self.max_vel_rad_s, v_req))),
+                )
+                new_pos = max(lo, min(hi, cur + new_vel * dt))
             out.append((new_pos, new_vel))
         (self.pan_rad, self.pan_vel), (self.tilt_rad, self.tilt_vel) = out
         return self.pan_rad, self.tilt_rad

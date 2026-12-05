@@ -304,7 +304,6 @@ def test_kalman_cold_resets_on_duplicate_reordered_or_stale_timestamp(timestamp)
     np.testing.assert_array_equal(filt.velocity_mm_s, np.zeros(3))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="NaN timestamp propagates into Kalman state")
 def test_kalman_rejects_nan_timestamp_without_corrupting_state():
     filt = FastFollowKalman3D()
     filt.update([0, 0, 500], 1)
@@ -332,12 +331,7 @@ def test_rapid_reversal_respects_velocity_bound(hz):
         assert max(abs(command.pan_vel_rad_s), abs(command.tilt_vel_rad_s)) <= math.radians(180) + 1e-12
 
 
-@pytest.mark.parametrize("hz", [
-    60,
-    pytest.param(200, marks=pytest.mark.xfail(
-        strict=True, raises=AssertionError, reason="Integrated slew overshoots mechanical limits"
-    )),
-])
+@pytest.mark.parametrize("hz", [60, 200])
 def test_rapid_reversal_stays_within_mechanical_limits(hz):
     positions = np.array([(c.pan_rad, c.tilt_rad) for c in _rapid_reversal(hz)])
     assert max(positions[:, 0]) > math.radians(44)
@@ -346,14 +340,12 @@ def test_rapid_reversal_stays_within_mechanical_limits(hz):
 
 
 @pytest.mark.parametrize("hz", [60, 200])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Slew snap bypasses the acceleration bound")
 def test_rapid_reversal_respects_acceleration_bound(hz):
     velocities = [(0, 0)] + [(c.pan_vel_rad_s, c.tilt_vel_rad_s) for c in _rapid_reversal(hz)]
     acceleration = hz * np.diff(velocities, axis=0)
     assert np.max(np.abs(acceleration)) <= math.radians(1800) + 1e-9
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Discrete eye sweep misses between-sample grazing")
 def test_swept_eye_grazing_between_default_samples_blanks():
     calibration = GimbalHandEyeCalibration()
     ctrl = GimbalSafetySupervisor(calibration, hardware_interlock_ok=True)

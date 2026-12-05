@@ -155,7 +155,7 @@ static bool selftest(void) {
     CHECK(gb01_swept_eye_safe(&identity, -0.3, 0, -0.3, 0, eyes, 2, 15, 9, NULL));
     CHECK(gb01_swept_eye_safe(&identity, 0.3, 0, 0.3, 0, eyes, 2, 15, 9, NULL));
     CHECK(!gb01_swept_eye_safe(&identity, -0.3, 0, 0.3, 0, eyes, 2, 15, 9, &clearance));
-    CHECK(clearance == -15);
+    CHECK(clearance <= -15.0 + 1e-6);
     CHECK(!gb01_swept_eye_safe(&identity, 0, 0, 0, 0, eyes, 1, 15, 9, &clearance));
     CHECK(isnan(clearance));
 
