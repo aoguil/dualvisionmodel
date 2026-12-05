@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import base64
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 from pathlib import Path
 import re
@@ -151,6 +152,7 @@ class StudioSession:
         board_config_path: str | Path = "artifacts/acceptance/calibration_target/board.json",
         charuco_pdf_path: str | Path = "artifacts/acceptance/calibration_target/charuco_7x5_A4.pdf",
         demo_dir: str | Path = "artifacts/acceptance/head_neck_demo",
+        profiles_dir: str | Path | None = None,
         max_sync_ms: float = 16.7,
     ) -> None:
         self.source_factory = source_factory
@@ -163,6 +165,7 @@ class StudioSession:
         self.board_config_path = Path(board_config_path)
         self.charuco_pdf_path = Path(charuco_pdf_path)
         self.demo_dir = Path(demo_dir)
+        self.profiles_dir = Path(profiles_dir) if profiles_dir is not None else (self.calib_path.parent / "profiles")
         self.max_sync_ms = float(max_sync_ms)
 
         self.capture_lock = threading.Lock()
@@ -181,12 +184,14 @@ class StudioSession:
         self._calib_live_corners: dict[str, Any] = {
             "cam0_corners": 0, "cam1_corners": 0, "shared_corners": 0, "pts0_norm": [], "pts1_norm": [],
         }
+        self._calib_cache_sig: tuple[float, float] = (-2.0, -2.0)
+        self._calib_cache_summary: dict[str, Any] | None = None
         self._nir25_state = unavailable_state()
         self._nir25_config = {"target_id": 1, "spot_reff_mm": 25., "smoothing": "balanced"}
         self._nir25_generation = 0
         self._nir25_updated = 0.
         self._nir25_tracker: Nir25LiveTracker | None = None
-        self._nir25_tracker_calib_sig: tuple[float, float] = (-1.0, -1.0)
+        self._nir25_tracker_calib_sig: tuple[Any, ...] = (-1.0, -1.0, "", -1.0)
         self.active_model_id: str | None = "demo" if self.demo_dir.is_dir() else None
 
     def close(self) -> None:
@@ -202,10 +207,85 @@ class StudioSession:
                 self._detector.close()
                 self._detector = None
 
-    def _calib_signature(self) -> tuple[float, float]:
+    def _calib_file_signature(self) -> tuple[float, float]:
         t_json = self.calib_path.stat().st_mtime if self.calib_path.is_file() else -1.0
         t_bin = self.calib_bin_path.stat().st_mtime if self.calib_bin_path.is_file() else -1.0
         return (t_json, t_bin)
+
+    def _get_cached_calib_summary(self) -> tuple[str, dict[str, Any] | None]:
+        file_sig = self._calib_file_signature()
+        sig_str = f"{file_sig[0]:.6f}:{file_sig[1]:.6f}"
+        if file_sig != self._calib_cache_sig:
+            summary: dict[str, Any] | None = None
+            if self.calib_path.is_file():
+                try:
+                    cal = load_calibration(self.calib_path)
+                    summary = {
+                        "calib_path": str(self.calib_path),
+                        "baseline_mm": round(float(cal.baseline_mm), 2),
+                        "stereo_rms_px": round(float(cal.stereo_rms_px), 3),
+                        "epipolar_median_px": round(float(cal.epipolar_median_px), 3),
+                        "pairs_used": int(cal.pairs_used),
+                        "source_mode": cal.source_mode,
+                    }
+                except Exception as exc:
+                    summary = {"error": str(exc)}
+            self._calib_cache_sig = file_sig
+            self._calib_cache_summary = summary
+        return sig_str, (dict(self._calib_cache_summary) if self._calib_cache_summary is not None else None)
+
+    @staticmethod
+    def _import_personal_skull() -> Any | None:
+        try:
+            from . import personal_skull  # type: ignore[attr-defined]
+            return personal_skull
+        except Exception:
+            return None
+
+    def _active_profile_template_path(self) -> Path | None:
+        ps = self._import_personal_skull()
+        if ps is not None and hasattr(ps, "load_active_personal_skull"):
+            try:
+                fn = ps.load_active_personal_skull
+                params = inspect.signature(fn).parameters
+                active = fn(self.profiles_dir) if len(params) >= 1 else fn()
+                if isinstance(active, dict):
+                    p = active.get("template_path") or active.get("path")
+                    if p and Path(p).is_file():
+                        return Path(p)
+                    sid = active.get("subject_id")
+                    if sid:
+                        cand = self.profiles_dir / _sanitize_subject_id(str(sid)) / "skull_template.json"
+                        if cand.is_file():
+                            return cand
+                elif active is not None:
+                    p = getattr(active, "template_path", None) or getattr(active, "path", None)
+                    if p and Path(p).is_file():
+                        return Path(p)
+            except Exception:
+                pass
+        ptr = self.profiles_dir / "active_profile.json"
+        if ptr.is_file():
+            try:
+                data = json.loads(ptr.read_text(encoding="utf-8"))
+                sid = data.get("subject_id")
+                if sid:
+                    cand = self.profiles_dir / _sanitize_subject_id(str(sid)) / "skull_template.json"
+                    if cand.is_file():
+                        return cand
+                p = data.get("template_path")
+                if p and Path(p).is_file():
+                    return Path(p)
+            except Exception:
+                pass
+        return None
+
+    def _calib_signature(self) -> tuple[Any, ...]:
+        t_json, t_bin = self._calib_file_signature()
+        tpl = self._active_profile_template_path()
+        tpl_str = str(tpl) if tpl is not None else ""
+        tpl_mtime = tpl.stat().st_mtime if tpl is not None and tpl.is_file() else -1.0
+        return (t_json, t_bin, tpl_str, tpl_mtime)
 
     def _get_or_reload_nir25_tracker(self) -> Nir25LiveTracker:
         sig = self._calib_signature()
@@ -216,9 +296,24 @@ class StudioSession:
                 except Exception:
                     pass
                 self._nir25_tracker = None
-            self._nir25_tracker = Nir25LiveTracker(self.calib_path)
+            tpl = self._active_profile_template_path()
+            init_params = inspect.signature(Nir25LiveTracker.__init__).parameters
+            if "template_path" in init_params:
+                self._nir25_tracker = Nir25LiveTracker(self.calib_path, template_path=tpl)
+            else:
+                self._nir25_tracker = Nir25LiveTracker(self.calib_path)
             self._nir25_tracker_calib_sig = sig
         return self._nir25_tracker
+
+    def _set_image_cache(self, key: str, data: bytes) -> None:
+        self._image_cache[key] = data
+        if len(self._image_cache) > 48:
+            pinned = {"live_cam0", "live_cam1", "preview_cam0", "preview_cam1", "track_cam0", "track_cam1"}
+            for old_key in list(self._image_cache.keys()):
+                if len(self._image_cache) <= 36:
+                    break
+                if old_key not in pinned and old_key != key:
+                    self._image_cache.pop(old_key, None)
 
     def set_live_mode(self, mode: str) -> dict[str, Any]:
         mode_clean = str(mode or "track").strip().lower()
@@ -474,11 +569,15 @@ class StudioSession:
 
 
     def get_live_status(self) -> dict[str, Any]:
+        calib_sig, calib_summary = self._get_cached_calib_summary()
         with self._live_cond:
             return {
                 **self._live_telemetry,
                 "mode": self._live_mode,
                 "calib_corners": dict(self._calib_live_corners),
+                "calib_sig": calib_sig,
+                "calibrated": calib_summary is not None and "error" not in calib_summary,
+                "calibration": calib_summary,
             }
 
     def get_nir25_state(self) -> dict[str, Any]:
@@ -827,8 +926,34 @@ class StudioSession:
             "message": msg,
         }
 
-    def run_calibration(self) -> dict[str, Any]:
-        cfg = self._board_cfg()
+    def run_calibration(
+        self,
+        *,
+        square_mm: float | None = None,
+        marker_mm: float | None = None,
+    ) -> dict[str, Any]:
+        base_cfg = self._board_cfg()
+        cfg: dict[str, Any] = dict(base_cfg) if base_cfg is not None else {
+            "type": "charuco",
+            "cols": 7,
+            "rows": 5,
+            "square_mm": 35.0,
+            "marker_mm": 26.0,
+            "dictionary": "DICT_5X5_100",
+        }
+        if square_mm is not None:
+            sq = float(square_mm)
+            if not np.isfinite(sq) or sq <= 0.0:
+                raise ValueError("square_mm must be a positive finite number")
+            cfg["square_mm"] = sq
+            if marker_mm is None:
+                cfg["marker_mm"] = round(sq * 26.0 / 35.0, 4)
+        if marker_mm is not None:
+            mk = float(marker_mm)
+            if not np.isfinite(mk) or mk <= 0.0 or mk >= float(cfg["square_mm"]):
+                raise ValueError("marker_mm must be positive and smaller than square_mm")
+            cfg["marker_mm"] = mk
+
         with FixtureFrameSource(self.board_dir, loop=False) as source:
             calib = calibrate_stereo_from_pairs(
                 (source.capture_pair(self.max_sync_ms) for _ in range(len(source))),
@@ -838,8 +963,9 @@ class StudioSession:
         self.calib_path.parent.mkdir(parents=True, exist_ok=True)
         save_calibration(calib, self.calib_path)
         save_calibration_bin(calib, self.calib_bin_path)
+        self._calib_cache_sig = (-2.0, -2.0)
         with self._live_cond:
-            self._nir25_tracker_calib_sig = (-1.0, -1.0)
+            self._nir25_tracker_calib_sig = (-1.0, -1.0, "", -1.0)
             self._nir25_generation += 1
             self._live_cond.notify_all()
         return {
@@ -849,13 +975,36 @@ class StudioSession:
             "stereo_rms_px": round(float(calib.stereo_rms_px), 3),
             "epipolar_median_px": round(float(calib.epipolar_median_px), 3),
             "pairs_used": int(calib.pairs_used),
+            "square_mm": round(float(cfg["square_mm"]), 3),
+            "marker_mm": round(float(cfg["marker_mm"]), 3),
         }
+
+    def _snapshot_live_pair(self, source_mode: str = "live_scan") -> StereoFramePair | None:
+        live_snap = None
+        with self._live_cond:
+            if self._live_telemetry.get("running") and self._live_latest_frames is not None:
+                live_snap = self._live_latest_frames
+        if live_snap is None:
+            return None
+        seq, bgr0_s, bgr1_s, sync_ms, native0, native1 = live_snap
+        img0 = bgr0_s.copy() if (bgr0_s.shape[1], bgr0_s.shape[0]) == native0 else cv2.resize(bgr0_s, native0, interpolation=cv2.INTER_CUBIC)
+        img1 = bgr1_s.copy() if (bgr1_s.shape[1], bgr1_s.shape[0]) == native1 else cv2.resize(bgr1_s, native1, interpolation=cv2.INTER_CUBIC)
+        ts_ms = float(seq) * 66.67
+        return StereoFramePair(
+            pair_id=seq,
+            cam0=CameraFrame(CAM0_DEFAULTS["sensor_id"], img0, ts_ms, seq, {"from_live": True}),
+            cam1=CameraFrame(CAM1_DEFAULTS["sensor_id"], img1, ts_ms + float(sync_ms), seq, {"from_live": True}),
+            sync_delta_ms=float(sync_ms),
+            source_mode=source_mode,
+        )
 
     def capture_scan_slot(self, subject_id: str, slot_idx: int) -> dict[str, Any]:
         sid = _sanitize_subject_id(subject_id)
         if not (0 <= int(slot_idx) < len(STUDIO_POSE_PROMPTS)):
             raise ValueError(f"slot_idx must be in 0..{len(STUDIO_POSE_PROMPTS) - 1}")
-        pair, _ = self._capture_one_pair()
+        pair = self._snapshot_live_pair("live_scan")
+        if pair is None:
+            pair, _ = self._capture_one_pair()
         lm0, lm1 = self._get_detector().detect_pair(pair)
 
         sdir = self._scan_dir(sid)
@@ -871,8 +1020,8 @@ class StudioSession:
         vis1 = _draw_overlays(pair.cam1.image_bgr, face_points_px=lm1.points_px, face_detected=lm1.detected)
         key0 = f"scan_{sid}_slot{slot_idx}_cam0"
         key1 = f"scan_{sid}_slot{slot_idx}_cam1"
-        self._image_cache[key0] = _encode_preview_jpeg(vis0, max_width=720, quality=82)
-        self._image_cache[key1] = _encode_preview_jpeg(vis1, max_width=720, quality=82)
+        self._set_image_cache(key0, _encode_preview_jpeg(vis0, max_width=720, quality=82))
+        self._set_image_cache(key1, _encode_preview_jpeg(vis1, max_width=720, quality=82))
 
         meta = self._load_slot_meta(sid)
         meta.setdefault("slots", {})[str(slot_idx)] = {
@@ -1562,6 +1711,238 @@ class StudioSession:
         threading.Thread(target=_worker, daemon=True).start()
         return {"started": True, "subject_id": sid, "sectors_used": ordered_ids}
 
+    # ------------------------------------------------------------------
+    # Wave 3: Personal 3D Face Profile ("一键记住我的脸")
+    # ------------------------------------------------------------------
+    def _profile_viewer_url(self, subject_id: str | None) -> str | None:
+        if not subject_id or not _SAFE_ID_RE.match(subject_id):
+            return None
+        out_dir = self.outputs_dir / subject_id
+        if out_dir.is_dir() and any(
+            (out_dir / f).is_file()
+            for f in (VIEWER_HTML_NAME, "head_neck_profile.npz", "head_mesh.ply")
+        ):
+            return f"/viewer/{subject_id}"
+        return None
+
+    def get_profile_status(self) -> dict[str, Any]:
+        profiles: list[dict[str, Any]] = []
+        if self.profiles_dir.is_dir():
+            for child in sorted(self.profiles_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if not child.is_dir() or not _SAFE_ID_RE.match(child.name):
+                    continue
+                tpl_path = child / "skull_template.json"
+                if not tpl_path.is_file():
+                    continue
+                try:
+                    meta = json.loads(tpl_path.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
+                profiles.append(
+                    {
+                        "subject_id": child.name,
+                        "frames_used": int(meta.get("frames_used", 0)),
+                        "intra_spread_mm": meta.get("intra_spread_mm"),
+                        "created_utc": meta.get("created_utc"),
+                        "viewer_url": self._profile_viewer_url(child.name),
+                    }
+                )
+
+        active_tpl = self._active_profile_template_path()
+        active_sid: str | None = None
+        active_meta: dict[str, Any] = {}
+        if active_tpl is not None and active_tpl.is_file():
+            try:
+                active_meta = json.loads(active_tpl.read_text(encoding="utf-8"))
+            except Exception:
+                active_meta = {}
+            active_sid = str(active_meta.get("subject_id") or active_tpl.parent.name)
+
+        enrolled = active_sid is not None
+        return {
+            "enrolled": enrolled,
+            "template_active": enrolled,
+            "subject_id": active_sid,
+            "frames_used": int(active_meta.get("frames_used", 0)) if enrolled else 0,
+            "intra_spread_mm": active_meta.get("intra_spread_mm") if enrolled else None,
+            "viewer_url": self._profile_viewer_url(active_sid) if enrolled else None,
+            "profiles": profiles,
+        }
+
+    def _collect_enrollment_observations(self, target_frames: int = 8) -> list[dict[str, Any]]:
+        collected: list[dict[str, Any]] = []
+        seen_seqs: set[int] = set()
+        deadline = time.monotonic() + 1.25
+        while len(collected) < target_frames and time.monotonic() < deadline:
+            with self._live_cond:
+                st = self._nir25_state
+                seq = int(st.get("seq", 0)) if isinstance(st, dict) else 0
+                if seq > 0 and seq not in seen_seqs:
+                    tstate = st.get("tracking_state")
+                    pts = st.get("points_mm") or []
+                    safety = st.get("safety") or {}
+                    common = int(safety.get("skull_common_count", 0) or 0)
+                    valid_pts = 0
+                    for p in pts[:19]:
+                        if isinstance(p, dict):
+                            xyz = p.get("xyz_cam0_mm")
+                            if isinstance(xyz, (list, tuple)) and len(xyz) == 3 and all(
+                                isinstance(v, (int, float)) and np.isfinite(v) for v in xyz
+                            ):
+                                valid_pts += 1
+                    if (
+                        tstate not in ("OCCLUDED_SAFE_STOP", "TRANSIENT_HOLD")
+                        and (common >= 4 or valid_pts >= 4)
+                        and valid_pts >= 4
+                    ):
+                        seen_seqs.add(seq)
+                        collected.append(dict(st))
+            if len(collected) >= target_frames:
+                break
+            time.sleep(0.04)
+        return collected
+
+    def enroll_personal_profile(
+        self,
+        subject_id: str = "me_01",
+        *,
+        frames: int = 8,
+    ) -> dict[str, Any]:
+        sid = _sanitize_subject_id(subject_id)
+        target_frames = max(1, min(30, int(frames)))
+        observations = self._collect_enrollment_observations(target_frames)
+        if not observations:
+            raise ValueError("未采集到有效的双目 3D 头骨观测，请保持双摄开启、完成标定并正对镜头后重试")
+
+        # Best-effort instant slot 0 snapshot from live stream without stopping MJPEG
+        live_pair = self._snapshot_live_pair("live_enroll")
+        if live_pair is not None:
+            try:
+                sdir = self._scan_dir(sid)
+                sdir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(sdir / "slot_0_cam0.png"), live_pair.cam0.image_bgr)
+                cv2.imwrite(str(sdir / "slot_0_cam1.png"), live_pair.cam1.image_bgr)
+            except Exception:
+                pass
+
+        # Extract (N, 19, 3) finite 3D skull point array
+        n_obs = len(observations)
+        pts_stack = np.full((n_obs, 19, 3), np.nan, dtype=np.float64)
+        for fi, st in enumerate(observations):
+            pts = st.get("points_mm") or []
+            for pi in range(min(19, len(pts))):
+                p = pts[pi]
+                if isinstance(p, dict):
+                    xyz = p.get("xyz_cam0_mm")
+                    if isinstance(xyz, (list, tuple)) and len(xyz) == 3 and all(
+                        isinstance(v, (int, float)) and np.isfinite(v) for v in xyz
+                    ):
+                        pts_stack[fi, pi] = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
+
+        # Compute centered per-frame skull clouds and intra-subject spread
+        centered = np.full_like(pts_stack, np.nan)
+        for fi in range(n_obs):
+            valid = np.isfinite(pts_stack[fi]).all(axis=1)
+            if np.any(valid):
+                centered[fi, valid] = pts_stack[fi, valid] - np.mean(pts_stack[fi, valid], axis=0)
+        with np.errstate(all="ignore"):
+            median_pts = np.nanmedian(centered, axis=0)
+            diffs = np.linalg.norm(centered - median_pts[None, :, :], axis=2)
+            finite_diffs = diffs[np.isfinite(diffs)]
+            intra_spread_mm = round(float(np.median(finite_diffs)), 3) if finite_diffs.size else 0.0
+
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        prof_dir = self.profiles_dir / sid
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        tpl_path = prof_dir / "skull_template.json"
+
+        enrolled_via_module = False
+        ps = self._import_personal_skull()
+        if ps is not None and hasattr(ps, "enroll_personal_skull"):
+            try:
+                fn = ps.enroll_personal_skull
+                params = inspect.signature(fn).parameters
+                kwargs: dict[str, Any] = {}
+                if "profiles_dir" in params:
+                    kwargs["profiles_dir"] = self.profiles_dir
+                elif "output_dir" in params:
+                    kwargs["output_dir"] = prof_dir
+                if "subject_id" in params:
+                    kwargs["subject_id"] = sid
+                res = fn(pts_stack, **kwargs)
+                if isinstance(res, dict):
+                    intra_spread_mm = round(float(res.get("intra_spread_mm", intra_spread_mm)), 3)
+                    n_obs = int(res.get("frames_used", n_obs))
+                enrolled_via_module = tpl_path.is_file()
+            except Exception:
+                enrolled_via_module = False
+
+        if not enrolled_via_module:
+            tpl_payload = {
+                "schema": "dualvision_personal_skull_v1",
+                "subject_id": sid,
+                "frames_used": int(n_obs),
+                "intra_spread_mm": float(intra_spread_mm),
+                "created_utc": datetime.now(timezone.utc).isoformat(),
+                "points_mm": [
+                    [round(float(v), 3) for v in median_pts[i]]
+                    if np.isfinite(median_pts[i]).all()
+                    else None
+                    for i in range(19)
+                ],
+            }
+            tpl_path.write_text(json.dumps(tpl_payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+        active_ptr = self.profiles_dir / "active_profile.json"
+        active_ptr.write_text(
+            json.dumps(
+                {
+                    "subject_id": sid,
+                    "template_path": str(tpl_path),
+                    "updated_utc": datetime.now(timezone.utc).isoformat(),
+                },
+                indent=2,
+                allow_nan=False,
+            ) + "\n",
+            encoding="utf-8",
+        )
+
+        with self._live_cond:
+            self._nir25_tracker_calib_sig = (-1.0, -1.0, "", -1.0)
+            self._nir25_generation += 1
+            self._live_cond.notify_all()
+
+        st_out = self.get_profile_status()
+        return {
+            "ok": True,
+            **st_out,
+            "subject_id": sid,
+            "frames_used": int(n_obs),
+            "intra_spread_mm": float(intra_spread_mm),
+            "template_active": True,
+        }
+
+    def clear_personal_profile(self) -> dict[str, Any]:
+        ps = self._import_personal_skull()
+        if ps is not None and hasattr(ps, "clear_active_personal_skull"):
+            try:
+                fn = ps.clear_active_personal_skull
+                params = inspect.signature(fn).parameters
+                if len(params) >= 1:
+                    fn(self.profiles_dir)
+                else:
+                    fn()
+            except Exception:
+                pass
+        active_ptr = self.profiles_dir / "active_profile.json"
+        if active_ptr.is_file():
+            active_ptr.unlink()
+        with self._live_cond:
+            self._nir25_tracker_calib_sig = (-1.0, -1.0, "", -1.0)
+            self._nir25_generation += 1
+            self._live_cond.notify_all()
+        return {"ok": True, **self.get_profile_status()}
+
     def resolve_viewer_html(self, model_id: str) -> bytes | None:
         if not _SAFE_ID_RE.match(model_id):
             return None
@@ -1631,11 +2012,18 @@ def create_studio_server(
             if path_part == "/api/live/nir25":
                 self._send_json(session.get_nir25_state())
                 return
+            if path_part == "/api/profile/status":
+                self._send_json(session.get_profile_status())
+                return
             if path_part == "/api/live/status":
                 self._send_json(session.get_live_status())
                 return
             if path_part in ("/api/live/cam0.mjpg", "/api/live/cam1.mjpg"):
                 key = "live_cam0" if "cam0" in path_part else "live_cam1"
+                try:
+                    self.connection.settimeout(5.0)
+                except Exception:
+                    pass
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Cache-Control", "no-store")
@@ -1737,7 +2125,25 @@ def create_studio_server(
                     self._send_json(session.reset_calib_pairs(last_only=bool(body.get("last_only", False))))
                     return
                 if route == "/api/calib/run":
-                    self._send_json(session.run_calibration())
+                    sq_val = body.get("square_mm")
+                    mk_val = body.get("marker_mm")
+                    self._send_json(
+                        session.run_calibration(
+                            square_mm=float(sq_val) if sq_val is not None else None,
+                            marker_mm=float(mk_val) if mk_val is not None else None,
+                        )
+                    )
+                    return
+                if route == "/api/profile/enroll":
+                    self._send_json(
+                        session.enroll_personal_profile(
+                            str(body.get("subject_id", "me_01")),
+                            frames=int(body.get("frames", 8)),
+                        )
+                    )
+                    return
+                if route == "/api/profile/clear":
+                    self._send_json(session.clear_personal_profile())
                     return
                 if route == "/api/scan/capture":
                     self._send_json(
@@ -2051,7 +2457,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .cam-box.mirrored img { transform: scaleX(-1); }
   .cam-box canvas {
-    position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+    position: absolute; inset: 0; width: 100%; height: 100%;
   }
   .cam-tag {
     position: absolute; top: 8px; left: 8px; z-index: 2;
@@ -2131,9 +2537,45 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-size: 13px; color: var(--muted);
   }
   .notice.ok { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.08); color: #d1fae5; }
+  .notice.info { border-color: rgba(34, 211, 238, 0.45); background: rgba(34, 211, 238, 0.09); color: #cffafe; }
   .notice.warn { border-color: rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.08); color: #fef3c7; }
   .notice.danger { border-color: rgba(251, 113, 133, 0.5); background: rgba(251, 113, 133, 0.1); color: #ffe4e6; }
   .notice strong { display: block; color: var(--ink); margin-bottom: 3px; font-size: 13px; }
+
+  .calib-preset-box {
+    padding: 10px 12px; border-radius: var(--radius-md);
+    border: 1px solid var(--border); background: var(--panel);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .calib-preset-box label { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .calib-preset-box select, .calib-preset-box input[type="number"] {
+    width: 100%; background: var(--canvas); color: var(--ink);
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    padding: 6px 9px; font-size: 12.5px;
+  }
+  .calib-custom-row { display: none; align-items: center; gap: 8px; }
+  .calib-custom-row.show { display: flex; }
+
+  .profile-card {
+    padding: 12px 13px; border-radius: var(--radius-md);
+    border: 1px solid var(--border); background: var(--panel);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .profile-card.enrolled { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.06); }
+  .profile-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .profile-head strong { font-size: 13px; color: var(--ink); }
+  .profile-row { display: flex; gap: 8px; align-items: center; }
+  .profile-row input[type="text"] {
+    width: 96px; background: var(--canvas); color: var(--ink);
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    padding: 6px 8px; font-size: 12.5px;
+  }
+  .profile-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 999px;
+    background: rgba(52, 211, 153, 0.14); border: 1px solid rgba(52, 211, 153, 0.45);
+    color: #d1fae5; font-size: 12px; font-weight: 600;
+  }
 
   .checklist { display: flex; flex-direction: column; gap: 8px; }
   .chk-row {
@@ -2229,12 +2671,16 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   summary::-webkit-details-marker { display: none; }
   summary:hover { color: var(--ink); }
+  summary .details-toggle-open { display: none; }
+  details[open] > summary .details-toggle-closed { display: none; }
+  details[open] > summary .details-toggle-open { display: inline; }
   .details-body { padding: 0 11px 11px; border-top: 1px solid var(--border); }
   .coord-list { max-height: 220px; overflow-y: auto; margin-top: 8px; }
   .coord-row {
-    display: grid; grid-template-columns: 36px 1fr 56px 110px;
-    gap: 6px; padding: 4px 5px; border-radius: 4px;
+    display: grid; grid-template-columns: 32px 64px 48px 1fr;
+    gap: 5px; padding: 4px 5px; border-radius: 4px;
     font-size: 11px; align-items: center; cursor: default;
+    white-space: nowrap;
   }
   .coord-row:hover { background: var(--elevated); }
 
@@ -2323,7 +2769,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button class="seg-btn" data-layout="solo-1">右目</button>
           </div>
           <label class="toggle-pill"><input type="checkbox" id="nir-mirror" /> 镜像</label>
-          <label class="toggle-pill"><input type="checkbox" id="nir-labels" checked /> 点号</label>
+          <label class="toggle-pill"><input type="checkbox" id="nir-labels" /> 点号</label>
           <button class="btn btn-sub" id="btn-top-live" style="padding:5px 12px; font-size:12px;">开启双摄</button>
         </div>
       </div>
@@ -2405,6 +2851,20 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <a class="btn btn-sub" href="/api/charuco.pdf" target="_blank" style="width:100%;">① 打开 A4 棋盘格标定板（PDF）</a>
 
+        <div class="calib-preset-box">
+          <label for="calib-board-preset">标定板实际格宽（必须与实测一致）</label>
+          <select id="calib-board-preset">
+            <option value="35.0">A4 纸 100% 打印（35.0 mm）</option>
+            <option value="11.87">iPhone 14/15/16 Pro Max 横屏全屏（11.87 mm）</option>
+            <option value="22.0">iPad 11" 横屏全屏（22.0 mm，建议尺量）</option>
+            <option value="custom">自定义实测格宽（mm）</option>
+          </select>
+          <div id="calib-custom-wrap" class="calib-custom-row">
+            <input type="number" id="calib-square-mm" step="0.01" min="5" max="200" value="35.0" placeholder="格宽 mm" />
+            <span id="calib-marker-hint" class="mono" style="font-size:11px; color:var(--dim); white-space:nowrap;">码 26.00 mm</span>
+          </div>
+        </div>
+
         <div>
           <div class="prog-head">
             <span>采集进度（满 3 组可算，建议 8~10 组）</span>
@@ -2442,6 +2902,29 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div>
           <h2 class="rail-title">第 3 步：实时 25 点与眼部安全</h2>
           <p class="rail-desc">直接点击下方解剖图切换目标部位，画面中会实时显示 25 个特征点、眼部安全球保护罩与瞄准方向。</p>
+        </div>
+
+        <div id="profile-card" class="profile-card">
+          <div class="profile-head">
+            <strong>个人 3D 人脸档案</strong>
+            <span id="profile-meta" class="mono" style="font-size:11px; color:var(--dim);">通用模板</span>
+          </div>
+          <div id="profile-empty-view">
+            <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">当前使用通用模板 · 一键记住你的 3D 头骨降低误差</div>
+            <div class="profile-row">
+              <input type="text" id="profile-subject-input" value="me_01" aria-label="档案名称" />
+              <button class="btn btn-cyan" id="btn-profile-enroll" style="flex:1; padding:7px 12px; font-size:12.5px;">一键记住我的脸</button>
+            </div>
+          </div>
+          <div id="profile-enrolled-view" style="display:none; flex-direction:column; gap:8px;">
+            <span id="profile-chip" class="profile-chip">已记住：me_01 ✓（个人模板生效中）</span>
+            <div class="btn-row" style="gap:6px;">
+              <button class="btn-ghost" id="btn-profile-reenroll" style="flex:1;">重新录入</button>
+              <button class="btn-ghost" id="btn-profile-clear" style="flex:1;">切回通用模板</button>
+              <a class="btn-ghost" id="btn-profile-viewer" href="/viewer/demo" target="_blank" style="display:none; text-decoration:none; text-align:center;">查看 3D 模型</a>
+            </div>
+          </div>
+          <div id="profile-msg" style="font-size:11.5px; color:var(--muted); display:none;"></div>
         </div>
 
         <div id="nir-status-card" class="notice danger">
@@ -2507,12 +2990,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <details id="details-coords">
-          <summary><span>查看 25 点 3D 坐标（mm）</span><span class="mono" style="font-size:11px;">展开</span></summary>
+          <summary><span>查看 25 点 3D 坐标（mm）</span><span class="mono" style="font-size:11px;"><span class="details-toggle-closed">展开</span><span class="details-toggle-open">收起</span></span></summary>
           <div class="details-body"><div id="nir-points" class="coord-list"></div></div>
         </details>
 
         <details>
-          <summary><span>工程熔断与诊断详情</span><span class="mono" style="font-size:11px;">展开</span></summary>
+          <summary><span>工程熔断与诊断详情</span><span class="mono" style="font-size:11px;"><span class="details-toggle-closed">展开</span><span class="details-toggle-open">收起</span></span></summary>
           <div class="details-body" style="padding-top:8px;">
             <div id="nir-reasons" class="mono" style="font-size:11px; color:var(--muted);">—</div>
             <div id="nir-telemetry" class="mono" style="font-size:11px; color:var(--dim); margin-top:4px;">—</div>
@@ -2622,11 +3105,19 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     return typeof v === "number" && Number.isFinite(v) ? v.toFixed(d === undefined ? 1 : d) : "—";
   };
 
-  async function apiGet(url) {
-    var r = await fetch(url, { cache: "no-store" });
-    var data = await r.json();
-    if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
-    return data;
+  async function apiGet(url, timeoutMs) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 2500) : null;
+    try {
+      var opts = { cache: "no-store" };
+      if (ctrl) opts.signal = ctrl.signal;
+      var r = await fetch(url, opts);
+      var data = await r.json();
+      if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+      return data;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
   async function apiPost(url, payload) {
     var r = await fetch(url, {
@@ -2684,7 +3175,14 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   var nirState = null;
   var nirDisplay = [[], []];
   var nirLastUpdate = 0;
+  var lastFilterResetEpoch = null;
+  var lastScreenPts = [new Array(25), new Array(25)];
+  var canvasIdleCleared = false;
   var hoveredIdx = -1;
+  var coordRowRefs = [];
+  var lastCalibSig = null;
+  var mjpegLastSeq = 0;
+  var mjpegStallTicks = 0;
   var calibCorners = { cam0_corners: 0, cam1_corners: 0, shared_corners: 0, pts0_norm: [], pts1_norm: [] };
   var autoHoldStart = 0;
   var autoCooldownUntil = 0;
@@ -2694,10 +3192,22 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   var currentTargetId = 1;
   var appState = { subjectId: "me_01", pollTimer: null };
 
+  function applyCalibrationBadge(calibrated, calibObj, count) {
+    isCalibrated = !!calibrated;
+    $("hdr-calib-led").className = "led " + (isCalibrated ? "green" : "amber");
+    if (isCalibrated && calibObj && calibObj.baseline_mm !== undefined) {
+      $("hdr-calib").textContent = "已标定 · 基线 " + num(calibObj.baseline_mm, 2) + " mm";
+    } else {
+      $("hdr-calib").textContent = "未标定 (" + (count !== undefined ? count : boardPairs) + " 组)";
+    }
+    $("step-tab-2").classList.toggle("done", isCalibrated);
+  }
+
   /* Step & Engineer Navigation */
   function setStep(step) {
     currentStep = step;
     engOpen = false;
+    hoveredIdx = -1;
     $("wizard-shell").classList.remove("hidden");
     $("eng-page").classList.remove("active");
     $("btn-eng-toggle").classList.remove("active");
@@ -2709,6 +3219,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     $("corner-tag-0").style.display = step === 2 && liveRunning ? "block" : "none";
     $("corner-tag-1").style.display = step === 2 && liveRunning ? "block" : "none";
     apiPost("/api/live/mode", { mode: mode }).catch(function () {});
+    if (step === 3) refreshProfileStatus();
   }
 
   [1, 2, 3].forEach(function (n) {
@@ -2811,7 +3322,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     [0, 1].forEach(function (i) {
       var img = $("preview-img-" + i);
       img.onerror = null;
-      img.removeAttribute("src");
+      img.src = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
       img.style.display = "none";
       $("preview-empty-" + i).style.display = "";
       $("corner-tag-" + i).style.display = "none";
@@ -2820,6 +3331,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function updateLiveButtons(on) {
     liveRunning = on;
+    canvasIdleCleared = false;
     var label = on ? "停止实时双摄" : "开启实时双摄";
     $("btn-live-toggle").textContent = label;
     $("btn-live-toggle").className = "btn btn-lg " + (on ? "btn-rose" : "btn-cyan");
@@ -2831,6 +3343,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       detachMjpeg();
       nirState = null;
       nirDisplay = [[], []];
+      lastScreenPts = [new Array(25), new Array(25)];
+      hoveredIdx = -1;
       $("live-stage-text").textContent = "双摄待机";
       $("feed-stats").textContent = "— fps · 同步 — ms";
       $("chk-stream").classList.remove("ok");
@@ -2867,9 +3381,29 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           $("live-message").innerHTML = "<strong>双摄已停止</strong>" + esc(st.error || "可随时再次点击开启。");
           return;
         }
+        if (st.calib_sig && st.calib_sig !== lastCalibSig) {
+          lastCalibSig = st.calib_sig;
+          applyCalibrationBadge(st.calibrated, st.calibration, boardPairs);
+        }
         if (st.stage) $("live-stage-text").textContent = st.stage;
         if (st.seq > 0) {
-          if (!liveAttached) attachMjpeg();
+          if (!liveAttached) {
+            attachMjpeg();
+            mjpegLastSeq = st.seq;
+            mjpegStallTicks = 0;
+          } else if (st.seq > mjpegLastSeq) {
+            mjpegLastSeq = st.seq;
+            var img0 = $("preview-img-0");
+            if (!img0.naturalWidth) {
+              mjpegStallTicks++;
+              if (mjpegStallTicks >= 8) {
+                mjpegStallTicks = 0;
+                attachMjpeg();
+              }
+            } else {
+              mjpegStallTicks = 0;
+            }
+          }
           $("feed-stats").textContent = num(st.fps) + " fps · 同步 " + num(st.sync_delta_ms) + " ms";
           $("chk-stream").classList.add("ok");
           $("chk-face0").classList.toggle("ok", !!st.cam0_face_ok);
@@ -3002,6 +3536,32 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     updateCalibrationProgress(r.board_pairs_count);
     $("calib-msg").textContent = "已清空标定图，可重新开始采集。";
   };
+  /* Step 2 Board Size Preset */
+  function getSelectedBoardScale() {
+    var preset = $("calib-board-preset").value;
+    var sq = preset === "custom" ? Number($("calib-square-mm").value) : Number(preset);
+    if (!Number.isFinite(sq) || sq <= 0) sq = 35.0;
+    var mk = Number((sq * 26.0 / 35.0).toFixed(4));
+    return { square_mm: sq, marker_mm: mk };
+  }
+  function updateCustomMarkerHint() {
+    var sq = Number($("calib-square-mm").value);
+    if (Number.isFinite(sq) && sq > 0) {
+      $("calib-marker-hint").textContent = "码 " + (sq * 26.0 / 35.0).toFixed(2) + " mm";
+    } else {
+      $("calib-marker-hint").textContent = "请输入有效格宽";
+    }
+  }
+  $("calib-board-preset").onchange = function () {
+    var isCustom = $("calib-board-preset").value === "custom";
+    $("calib-custom-wrap").classList.toggle("show", isCustom);
+    if (!isCustom) {
+      $("calib-square-mm").value = $("calib-board-preset").value;
+    }
+    updateCustomMarkerHint();
+  };
+  $("calib-square-mm").oninput = updateCustomMarkerHint;
+
   $("btn-calib-run").onclick = async function () {
     calibBusy = true;
     $("btn-calib-run").disabled = true;
@@ -3009,14 +3569,20 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     $("calib-corners").textContent = "正在计算双目几何标定...";
     $("calib-msg").textContent = "请稍候 2~3 秒（无需关闭实时画面）";
     try {
-      var res = await apiPost("/api/calib/run", {});
-      isCalibrated = true;
-      $("hdr-calib-led").className = "led green";
-      $("hdr-calib").textContent = "已标定 · 基线 " + res.baseline_mm + " mm";
-      $("step-tab-2").classList.add("done");
-      $("calib-live-banner").className = "notice ok";
-      $("calib-corners").textContent = "双目标定成功 ✓";
-      $("calib-msg").textContent = "实测基线 " + res.baseline_mm + " mm · 立体误差 " + res.stereo_rms_px + " px（已热加载到 3D 追踪引擎）";
+      var scale = getSelectedBoardScale();
+      var res = await apiPost("/api/calib/run", scale);
+      applyCalibrationBadge(true, res, boardPairs);
+      var bl = Number(res.baseline_mm);
+      var rms = Number(res.stereo_rms_px);
+      if (Number.isFinite(bl) && bl >= 25 && bl <= 75 && Number.isFinite(rms) && rms <= 1.5) {
+        $("calib-live-banner").className = "notice ok";
+        $("calib-corners").textContent = "标定通过 ✓ · 基线 " + num(bl, 2) + " mm · 误差 " + num(rms, 2) + " px";
+        $("calib-msg").textContent = "已热加载到 3D 追踪引擎（格宽 " + num(res.square_mm || scale.square_mm, 2) + " mm）。";
+      } else {
+        $("calib-live-banner").className = "notice warn";
+        $("calib-corners").textContent = "标定已保存 · 基线数值异常警告";
+        $("calib-msg").textContent = "测得基线 " + num(bl, 2) + " mm 偏离正常双目间距（35–60 mm），请核对上方标定板格宽后重新点「一键计算」（无需重拍）";
+      }
       $("btn-calib-done-next").style.display = "inline-flex";
     } catch (e) {
       $("calib-live-banner").className = "notice danger";
@@ -3028,9 +3594,138 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   };
 
-  /* Step 3: Live NIR25 Telemetry & Human-Friendly Status */
+  /* Wave 3: Step 3 Personal 3D Face Profile ("一键记住我的脸") */
+  function renderProfileCard(st) {
+    var card = $("profile-card");
+    var emptyView = $("profile-empty-view");
+    var enrolledView = $("profile-enrolled-view");
+    var meta = $("profile-meta");
+    var viewerLink = $("btn-profile-viewer");
+    if (st && st.enrolled && st.subject_id) {
+      card.classList.add("enrolled");
+      emptyView.style.display = "none";
+      enrolledView.style.display = "flex";
+      $("profile-chip").textContent = "已记住：" + st.subject_id + " ✓（个人模板生效中）";
+      $("profile-subject-input").value = st.subject_id;
+      var spreadTxt = typeof st.intra_spread_mm === "number" ? (" · 离散 " + num(st.intra_spread_mm, 2) + " mm") : "";
+      meta.textContent = "个人模板" + spreadTxt;
+      if (st.viewer_url) {
+        viewerLink.href = st.viewer_url;
+        viewerLink.style.display = "inline-block";
+      } else {
+        viewerLink.style.display = "none";
+      }
+    } else {
+      card.classList.remove("enrolled");
+      emptyView.style.display = "block";
+      enrolledView.style.display = "none";
+      meta.textContent = "通用模板";
+      viewerLink.style.display = "none";
+    }
+  }
+  async function refreshProfileStatus() {
+    try {
+      var st = await apiGet("/api/profile/status");
+      renderProfileCard(st);
+    } catch (e) {}
+  }
+  async function doEnrollProfile() {
+    var sid = ($("profile-subject-input").value || "").trim() || "me_01";
+    var msg = $("profile-msg");
+    msg.style.display = "block";
+    msg.style.color = "var(--cyan)";
+    msg.textContent = "正在采集你的 3D 头骨特征…";
+    $("btn-profile-enroll").disabled = true;
+    $("btn-profile-reenroll").disabled = true;
+    try {
+      var res = await apiPost("/api/profile/enroll", { subject_id: sid, frames: 8 });
+      renderProfileCard(res);
+      msg.style.color = "var(--green)";
+      msg.textContent = "已记住：" + res.subject_id + " ✓（采集 " + (res.frames_used || 0) + " 帧，已热加载生效）";
+    } catch (e) {
+      msg.style.color = "var(--rose)";
+      msg.textContent = "录入失败：" + e.message;
+    } finally {
+      $("btn-profile-enroll").disabled = false;
+      $("btn-profile-reenroll").disabled = false;
+    }
+  }
+  $("btn-profile-enroll").onclick = doEnrollProfile;
+  $("btn-profile-reenroll").onclick = doEnrollProfile;
+  $("btn-profile-clear").onclick = async function () {
+    var msg = $("profile-msg");
+    try {
+      var res = await apiPost("/api/profile/clear", {});
+      renderProfileCard(res);
+      msg.style.display = "block";
+      msg.style.color = "var(--muted)";
+      msg.textContent = "已切回通用模板。";
+    } catch (e) {
+      msg.style.display = "block";
+      msg.style.color = "var(--rose)";
+      msg.textContent = "切换失败：" + e.message;
+    }
+  };
+
+  /* Build 25-point coordinate drawer DOM ONCE (zero 10Hz DOM thrash, no stuck hover) */
+  function initCoordRows() {
+    var container = $("nir-points");
+    container.innerHTML = "";
+    coordRowRefs = [];
+    for (var i = 0; i < 25; i++) {
+      var row = document.createElement("div");
+      row.className = "coord-row";
+      row.setAttribute("data-pidx", String(i));
+      var idSpan = document.createElement("span");
+      idSpan.className = "mono";
+      idSpan.style.color = groupColor(i);
+      idSpan.style.fontWeight = "700";
+      idSpan.textContent = "P" + i;
+      var nameSpan = document.createElement("span");
+      nameSpan.textContent = POINT_NAMES[i];
+      var srcSpan = document.createElement("span");
+      srcSpan.style.color = "var(--dim)";
+      srcSpan.textContent = "仅2D";
+      var xyzSpan = document.createElement("span");
+      xyzSpan.className = "mono";
+      xyzSpan.style.textAlign = "right";
+      xyzSpan.textContent = "—";
+      row.appendChild(idSpan);
+      row.appendChild(nameSpan);
+      row.appendChild(srcSpan);
+      row.appendChild(xyzSpan);
+      container.appendChild(row);
+      coordRowRefs.push({ srcEl: srcSpan, xyzEl: xyzSpan });
+    }
+    container.addEventListener("mouseover", function (e) {
+      var row = e.target && e.target.closest ? e.target.closest(".coord-row") : null;
+      if (row) hoveredIdx = Number(row.getAttribute("data-pidx"));
+    });
+    container.addEventListener("mouseleave", function () {
+      hoveredIdx = -1;
+    });
+    $("details-coords").addEventListener("toggle", function () {
+      if (!$("details-coords").open) hoveredIdx = -1;
+    });
+  }
+  initCoordRows();
+
+  /* Step 3: Live NIR25 Telemetry & PRD v1.0 10-Priority Honest Status Card */
   function updateNirUi(state) {
     var card = $("nir-status-card");
+    if (state && state._telemetry_lost) {
+      card.className = "notice danger";
+      $("nir-gate").textContent = "遥测中断 · 状态未知";
+      $("nir-human-reason").textContent = "超过 1.5 秒未收到追踪遥测数据，已按安全断光处理，正在尝试恢复连接…";
+      return;
+    }
+    if (state && state.error) {
+      card.className = "notice danger";
+      $("nir-gate").textContent = "追踪引擎异常 · 已锁定出光";
+      $("nir-human-reason").textContent = String(state.error);
+      $("btn-quick-calib").style.display = "none";
+      return;
+    }
     if (!state || !state.seq) {
       card.className = "notice";
       $("nir-gate").textContent = liveRunning ? "等待人脸进入双目画面" : "双摄未开启";
@@ -3046,87 +3741,176 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     var s = state.safety || {};
     var reasons = s.cutoff_reasons_list || [];
+    var hasReason = function (r) { return reasons.indexOf(r) >= 0; };
     var isPreview = state.calibration_mode === "nominal_preview";
+    var tState = state.tracking_state || "LOCKED";
+    var occReason = state.occlusion_reason || null;
+    var reacq = state.reacquire_progress || { clean_frames: 0, required_frames: 5 };
+    var commonCount = Number(s.skull_common_count || 0);
+    var targetInvalid = currentTargetId > 0 && state.target && state.target.valid === false;
     $("btn-quick-calib").style.display = isPreview ? "inline-flex" : "none";
 
-    if (reasons.indexOf("EYE_SPHERE_INTRUSION") >= 0) {
+    if (hasReason("EYE_SPHERE_INTRUSION")) {
       card.className = "notice danger";
       $("nir-gate").textContent = "眼部安全保护已触发 · 断光锁定";
       $("nir-human-reason").textContent = "光轴接近眼部保护球，系统已立即切断出光许可。";
+    } else if (tState === "OCCLUDED_SAFE_STOP" && occReason === "DETECTOR_SOURCE_SWITCH") {
+      card.className = "notice danger";
+      $("nir-gate").textContent = "检测到识别源异常切换 · 已停光锁定";
+      $("nir-human-reason").textContent = "面部特征突然中断，为防止骨架乱跳已立即停光保护。请移开遮挡物并正对镜头。";
+    } else if (tState === "OCCLUDED_SAFE_STOP" && occReason === "TRACKING_JUMP_REJECTED") {
+      card.className = "notice danger";
+      $("nir-gate").textContent = "检测到位置突变 · 已停光防跳保护";
+      $("nir-human-reason").textContent = "关键点出现异常跳变或形变，已拒绝追踪并锁定光斑。请移开异物并保持头部稳定。";
+    } else if (tState === "OCCLUDED_SAFE_STOP") {
+      card.className = "notice danger";
+      $("nir-gate").textContent = "检测到遮挡，已暂停追踪与出光";
+      if (state.cam0_occluded && state.cam1_occluded) {
+        $("nir-human-reason").textContent = "检测到手部或物体遮挡面部/双侧镜头，已立即停光。请移开遮挡物并正对镜头。";
+      } else if (state.cam0_occluded) {
+        $("nir-human-reason").textContent = "检测到左侧镜头（CAM0）视野被遮挡，已立即停光保护。请移开镜头前遮挡物。";
+      } else if (state.cam1_occluded) {
+        $("nir-human-reason").textContent = "检测到右侧镜头（CAM1）视野被遮挡，已立即停光保护。请移开镜头前遮挡物。";
+      } else {
+        $("nir-human-reason").textContent = "检测到面部或镜头遮挡，已立即停光保护。请移开遮挡物并正对镜头。";
+      }
+    } else if (tState === "TRANSIENT_HOLD") {
+      card.className = "notice warn";
+      $("nir-gate").textContent = "信号波动 · 已暂停出光保护";
+      $("nir-human-reason").textContent = "检测到画面瞬时异常，已暂停出光并冻结位姿，正在确认画面稳定性…";
+    } else if (tState === "REACQUIRING") {
+      card.className = "notice info";
+      $("nir-gate").textContent = "遮挡已解除，正在稳定重锁（" + (reacq.clean_frames || 0) + "/" + (reacq.required_frames || 5) + "）";
+      $("nir-human-reason").textContent = "请保持头部微稳，连续确认稳定后将自动恢复追踪。";
+    } else if (occReason === "STEEP_PROFILE_TURN" || (tState === "LOCKED" && (s.guidance_flags & 1))) {
+      card.className = "notice warn";
+      $("nir-gate").textContent = "请回正头部（侧脸角度过大）";
+      $("nir-human-reason").textContent = "当前侧脸/入射角过大" + (s.incidence_deg !== null && s.incidence_deg !== undefined ? ("（" + num(s.incidence_deg, 1) + "°）") : "") + "，请微微回正头部使照射区正对镜头。";
     } else if (isPreview) {
       card.className = "notice warn";
       $("nir-gate").textContent = "2D 追踪预览中（安全锁已开启）";
-      $("nir-human-reason").textContent = "当前未加载双目标定，仅展示 2D 跟随。完成第 2 步扫标定板即可解锁真实 3D 坐标与眼部安全球。";
-    } else if (s.skull_common_count < 4) {
+      $("nir-human-reason").textContent = "当前未加载双目标定，仅展示 2D 跟随。完成第 2 步扫标定板即可解锁 3D 与眼部安全球。";
+    } else if (hasReason("REPROJ_RMSE_TOO_HIGH")) {
       card.className = "notice warn";
-      $("nir-gate").textContent = "请回正头部（共视点不足）";
-      $("nir-human-reason").textContent = "当前仅 " + s.skull_common_count + " 个头骨点同时被两路看到（需 ≥ 4 个），请正对镜头。";
-    } else if (s.guidance_flags & 1) {
+      $("nir-gate").textContent = "3D 拟合误差 " + num(s.reproj_rmse_px, 2) + " px（门限 4.0 px）· 出光锁定";
+      $("nir-human-reason").textContent = "当前重投影误差超过安全门限，已禁止出光。建议保持正对镜头或在上方录入个人 3D 人脸档案。";
+    } else if (
+      hasReason("INVALID_SKULL_FIT") || hasReason("INVALID_INPUT") ||
+      hasReason("NONFINITE_INPUT") || hasReason("INVALID_TIMESTAMP") ||
+      hasReason("INVALID_CALIBRATION") || tState === "WAITING"
+    ) {
       card.className = "notice warn";
-      $("nir-gate").textContent = "请微调转头（入射角 > 35°）";
-      $("nir-human-reason").textContent = "当前靶区入射角 " + num(s.incidence_deg) + "°，请微微转头使照射区正对镜头。";
+      $("nir-gate").textContent = "3D 位姿解算未就绪 · 出光锁定";
+      $("nir-human-reason").textContent = "当前头骨 3D 拟合尚未通过校验，请保持面部完整位于双目画面中央。";
+    } else if (hasReason("TARGET_UNAVAILABLE") || targetInvalid) {
+      card.className = "notice warn";
+      $("nir-gate").textContent = "当前靶区 3D 点未凑齐 · 暂不可瞄准";
+      $("nir-human-reason").textContent = "所选部位（如颈部/耳部）当前缺少足够的双目 3D 支撑点，已自动隐藏靶区准星并锁定出光。";
+    } else if (s.eye_safe_radius_mm === null || s.eye_safe_radius_mm === undefined) {
+      card.className = "notice warn";
+      $("nir-gate").textContent = "眼部安全球未锁定 · 出光锁定";
+      $("nir-human-reason").textContent = "尚未计算出有效眼部保护球半径，系统已保持出光锁定。";
+    } else if (commonCount < 8) {
+      card.className = "notice warn";
+      $("nir-gate").textContent = "3D 追踪中 · 共视点不足武装门槛（" + commonCount + "/19）";
+      $("nir-human-reason").textContent = "当前头骨共视点少于 8 个，满足诊断观测但不满足出光许可条件，请正对镜头。";
     } else {
       card.className = "notice ok";
-      $("nir-gate").textContent = "3D 精准追踪中 · 安全互锁待机";
-      $("nir-human-reason").textContent = "已实时锁定 " + s.skull_common_count + "/19 头骨共视点与眼部安全球（无硬件急停板阶段按规范保持软件断光）。";
+      $("nir-gate").textContent = "3D 追踪达标 · 安全互锁待机";
+      $("nir-human-reason").textContent = "已实时锁定 " + commonCount + "/19 头骨共视点与眼部安全球（Studio 诊断模式保持软件互锁待机）。";
     }
 
     $("m-fps").textContent = num(state.fps, 0) + " / " + num(state.track_fps, 0) + " fps";
-    $("m-common").textContent = (s.skull_common_count || 0) + " / 19";
+    $("m-common").textContent = commonCount + " / 19";
     $("m-rmse").textContent = s.reproj_rmse_px !== null && s.reproj_rmse_px !== undefined ? (num(s.reproj_rmse_px, 2) + " px") : "— px";
     $("m-safe").textContent = (s.eye_safe_radius_mm ? (num(s.eye_safe_radius_mm, 0) + " mm") : "—") + " / " + (s.incidence_deg !== null && s.incidence_deg !== undefined ? (num(s.incidence_deg, 1) + "°") : "—");
     $("nir-reasons").textContent = reasons.length ? reasons.join(" · ") : "NONE";
-    $("nir-telemetry").textContent = "延迟 " + num(state.latency_ms) + " ms · 同步 " + num(state.sync_delta_ms) + " ms · 头速 " + num(s.head_speed_mm_s) + " mm/s";
+    $("nir-telemetry").textContent = "状态 " + tState + " · 延迟 " + num(state.latency_ms) + " ms · 同步 " + num(state.sync_delta_ms) + " ms · 头速 " + num(s.head_speed_mm_s) + " mm/s";
 
-    // Only rebuild 25-row DOM table when user actually opened <details>
-    if ($("details-coords").open) {
+    // Update 25-row DOM table in place (zero DOM destruction) when opened
+    if ($("details-coords").open && coordRowRefs.length === 25) {
       var pts = state.points_mm || [];
-      $("nir-points").innerHTML = POINT_NAMES.map(function (name, i) {
+      for (var i = 0; i < 25; i++) {
         var p = pts[i];
-        var src = p ? (p.source === "TRIANGULATED" ? "实测3D" : "模板回填") : "仅2D";
-        var xyz = p ? p.xyz_cam0_mm.map(function (v) { return num(v, 1); }).join(", ") : "—";
-        return '<div class="coord-row" data-pidx="' + i + '">' +
-          '<span class="mono" style="color:' + groupColor(i) + ';font-weight:700;">P' + i + '</span>' +
-          '<span>' + name + '</span>' +
-          '<span style="color:var(--dim);">' + src + '</span>' +
-          '<span class="mono" style="text-align:right;">' + xyz + '</span></div>';
-      }).join("");
-      $("nir-points").querySelectorAll(".coord-row").forEach(function (row) {
-        row.onmouseenter = function () { hoveredIdx = Number(row.getAttribute("data-pidx")); };
-        row.onmouseleave = function () { hoveredIdx = -1; };
-      });
+        var ref = coordRowRefs[i];
+        ref.srcEl.textContent = p ? (p.source === "TRIANGULATED" ? "实测3D" : "模板回填") : "仅2D";
+        ref.xyzEl.textContent = p && p.xyz_cam0_mm ? p.xyz_cam0_mm.map(function (v) { return num(v, 1); }).join(", ") : "—";
+      }
     }
   }
 
-  /* Throttled 10 Hz NIR25 polling (only active when liveRunning & not in calib mode) */
+  /* Throttled 10 Hz NIR25 polling + Telemetry-Loss Watchdog */
   nirTimer = setInterval(async function () {
-    if (!liveRunning || currentStep === 2 || engOpen || nirFetching) return;
+    if (!liveRunning || currentStep === 2 || engOpen) return;
+    if (nirFetching) {
+      if (nirLastUpdate > 0 && performance.now() - nirLastUpdate > 1500) {
+        updateNirUi({ _telemetry_lost: true });
+      }
+      return;
+    }
     nirFetching = true;
     try {
-      var st = await apiGet("/api/live/nir25");
+      var st = await apiGet("/api/live/nir25", 2500);
       if (liveRunning) {
         nirState = st;
         nirLastUpdate = performance.now();
         updateNirUi(st);
       }
     } catch (e) {
-      // Ignore single transient poll failure
+      if (liveRunning && nirLastUpdate > 0 && performance.now() - nirLastUpdate > 1500) {
+        updateNirUi({ _telemetry_lost: true });
+      }
     } finally {
       nirFetching = false;
     }
   }, 100);
 
-  /* 60fps HiDPI Canvas Renderer (Draws either live ChArUco corners on Step 2 OR 25-pt + Eye Spheres on Step 1/3) */
+  /* Direct Canvas Hover Hit-Testing (within 14 px) */
+  [0, 1].forEach(function (v) {
+    var cv = $("nir-canvas-" + v);
+    cv.addEventListener("pointermove", function (ev) {
+      if (!liveRunning || currentStep === 2 || engOpen) return;
+      var rect = cv.getBoundingClientRect();
+      var mx = ev.clientX - rect.left;
+      var my = ev.clientY - rect.top;
+      var pts = lastScreenPts[v];
+      var bestIdx = -1;
+      var bestD2 = 14 * 14;
+      for (var i = 0; i < 25; i++) {
+        var p = pts[i];
+        if (!p) continue;
+        var dx = p[0] - mx, dy = p[1] - my;
+        var d2 = dx * dx + dy * dy;
+        if (d2 <= bestD2) {
+          bestD2 = d2;
+          bestIdx = i;
+        }
+      }
+      hoveredIdx = bestIdx;
+    });
+    cv.addEventListener("pointerleave", function () {
+      hoveredIdx = -1;
+    });
+  });
+
+  /* 60fps HiDPI Canvas Renderer (PRD v1.0 Anti-Jump + Adaptive Labels + Idle Short-Circuit) */
   var lastDraw = 0;
   function renderLoop(now) {
     requestAnimationFrame(renderLoop);
+    if (document.hidden || engOpen) return;
+    if (!liveRunning && canvasIdleCleared) return;
     var dt = Math.max(1, now - lastDraw);
     lastDraw = now;
-    if (engOpen) return;
     var alpha = 1 - Math.exp(-dt / 26);
     var mirror = $("nir-mirror").checked;
     var showLabels = $("nir-labels").checked;
 
+    if (nirState && nirState.filter_reset_epoch !== undefined && nirState.filter_reset_epoch !== lastFilterResetEpoch) {
+      nirDisplay = [[], []];
+      lastFilterResetEpoch = nirState.filter_reset_epoch;
+    }
+
+    var clearedAll = !liveRunning;
     for (var view = 0; view < 2; view++) {
       var canvas = $("nir-canvas-" + view);
       var img = $("preview-img-" + view);
@@ -3138,6 +3922,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       var ctx = canvas.getContext("2d");
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
+      lastScreenPts[view] = new Array(25);
       if (!liveRunning || !img.naturalWidth) { nirDisplay[view] = []; continue; }
 
       // Compute exact letterboxed image rect inside canvas
@@ -3167,48 +3952,135 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       // Step 1 & Step 3: Draw 25-pt landmarks, eye safety spheres, target normal
       if (!nirState || now - nirLastUpdate > 1500) continue;
       var ov = view === 0 ? nirState.cam0_overlay : nirState.cam1_overlay;
-      if (!ov || !ov.points) continue;
+      if (!ov) continue;
+      var renderMode = ov.render_mode || "LIVE";
+      var tState = nirState.tracking_state || "LOCKED";
+      var safety = nirState.safety || {};
+
+      // BLANK mode: 0 dots, 0 lines, 0 target, 0 eye spheres + subtle occluded badge
+      if (renderMode === "BLANK") {
+        nirDisplay[view] = [];
+        ctx.save();
+        ctx.font = '600 11px "PingFang SC", sans-serif';
+        var bTxt = "镜头被遮挡 · 已清空";
+        var bw = ctx.measureText(bTxt).width + 14;
+        var bx = Math.max(8, w - bw - 8), by = h - 30;
+        ctx.fillStyle = "rgba(251, 113, 133, 0.22)";
+        ctx.strokeStyle = "rgba(251, 113, 133, 0.65)";
+        ctx.lineWidth = 1;
+        ctx.fillRect(bx, by, bw, 22);
+        ctx.strokeRect(bx, by, bw, 22);
+        ctx.fillStyle = "#ffe4e6";
+        ctx.fillText(bTxt, bx + 7, by + 15);
+        ctx.restore();
+        continue;
+      }
 
       var disp = nirDisplay[view];
       var screenPts = new Array(25);
+      if (renderMode === "GHOST_HOLD") {
+        // Freeze nirDisplay[view] at last clean coordinates (ignore new ov.points)
+        for (var g = 0; g < 25; g++) {
+          if (disp[g]) screenPts[g] = toPx(disp[g][0], disp[g][1]);
+        }
+        ctx.save();
+        ctx.globalAlpha = 0.45;
+        ctx.strokeStyle = "#94a3b8";
+        ctx.fillStyle = "#94a3b8";
+        ctx.lineWidth = 1.2;
+        EDGES.forEach(function (e) {
+          var a = screenPts[e[0]], b = screenPts[e[1]];
+          if (!a || !b) return;
+          ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+        });
+        for (var gp = 0; gp < 25; gp++) {
+          var gsp = screenPts[gp];
+          if (!gsp) continue;
+          ctx.beginPath(); ctx.arc(gsp[0], gsp[1], 2.8, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.restore();
+        continue;
+      }
+
+      // LIVE mode
+      if (!ov.points) continue;
+      var minFaceX = Infinity, maxFaceX = -Infinity;
       for (var i = 0; i < 25; i++) {
         var pt = ov.points[i];
         if (!pt) { disp[i] = null; continue; }
         var prev = disp[i];
         var next = prev ? [prev[0] + alpha * (pt.u - prev[0]), prev[1] + alpha * (pt.v - prev[1])] : [pt.u, pt.v];
         disp[i] = next;
-        screenPts[i] = toPx(next[0], next[1]);
+        var px = toPx(next[0], next[1]);
+        screenPts[i] = px;
+        lastScreenPts[view][i] = px;
+        if (i < 19) {
+          if (px[0] < minFaceX) minFaceX = px[0];
+          if (px[0] > maxFaceX) maxFaceX = px[0];
+        }
+      }
+      var faceW = maxFaceX > minFaceX ? (maxFaceX - minFaceX) : 200;
+      var compactFace = faceW < 140;
+      var anyOccluded = !!(nirState.cam0_occluded || nirState.cam1_occluded);
+      var isLockedLive = (tState === "LOCKED") && !anyOccluded;
+      var viewAlpha = isLockedLive ? 1.0 : 0.55;
+
+      // Eye safety spheres (Honest rendering: solid cyan ONLY when cutoff_laser === false && LOCKED; dashed amber "未验证" when cutoff_laser === true)
+      var intruded = ((safety.cutoff_reasons) || 0) & 1;
+      var spheres = ov.eye_spheres || [];
+      if (isLockedLive && spheres.length > 0) {
+        var isVerified = safety.cutoff_laser === false && !intruded;
+        spheres.forEach(function (ring, rIdx) {
+          if (!ring || ring.length < 3) return;
+          ctx.save();
+          ctx.beginPath();
+          var cx = 0, cy = 0;
+          ring.forEach(function (uv, idx) {
+            var q = toPx(uv[0], uv[1]);
+            cx += q[0]; cy += q[1];
+            if (idx === 0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]);
+          });
+          ctx.closePath();
+          if (intruded) {
+            ctx.fillStyle = "rgba(251, 113, 133, 0.24)";
+            ctx.strokeStyle = "#fb7185";
+            ctx.lineWidth = 1.8;
+          } else if (isVerified) {
+            ctx.fillStyle = "rgba(34, 211, 238, 0.14)";
+            ctx.strokeStyle = "#22d3ee";
+            ctx.lineWidth = 1.6;
+          } else {
+            ctx.fillStyle = "rgba(251, 191, 36, 0.10)";
+            ctx.strokeStyle = "#fbbf24";
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([4, 3]);
+          }
+          ctx.fill();
+          ctx.stroke();
+          ctx.setLineDash([]);
+          if (!isVerified && !intruded && rIdx === 0) {
+            ctx.font = '600 10px "PingFang SC", sans-serif';
+            ctx.fillStyle = "#fbbf24";
+            ctx.fillText("未验证", cx / ring.length - 15, cy / ring.length - 10);
+          }
+          ctx.restore();
+        });
       }
 
-      // Eye safety spheres
-      var intruded = ((nirState.safety && nirState.safety.cutoff_reasons) || 0) & 1;
-      (ov.eye_spheres || []).forEach(function (ring) {
-        if (!ring || ring.length < 3) return;
-        ctx.beginPath();
-        ring.forEach(function (uv, idx) {
-          var q = toPx(uv[0], uv[1]);
-          if (idx === 0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]);
-        });
-        ctx.closePath();
-        ctx.fillStyle = intruded ? "rgba(251, 113, 133, 0.24)" : "rgba(34, 211, 238, 0.14)";
-        ctx.strokeStyle = intruded ? "#fb7185" : "#22d3ee";
-        ctx.lineWidth = 1.6;
-        ctx.fill(); ctx.stroke();
-      });
-
       // Skeleton edges
-      ctx.lineWidth = 1.25;
+      ctx.lineWidth = compactFace ? 1.0 : 1.25;
       EDGES.forEach(function (e) {
         var a = screenPts[e[0]], b = screenPts[e[1]];
         if (!a || !b) return;
         ctx.strokeStyle = groupColor(e[0]);
-        ctx.globalAlpha = 0.45;
+        ctx.globalAlpha = 0.45 * viewAlpha;
         ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
       });
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha = viewAlpha;
 
-      // Target aim reticle & outward normal
-      if (ov.target && ov.target.length === 2) {
+      // Target aim reticle & outward normal (ONLY in LOCKED + valid target)
+      var targetAllowed = isLockedLive && (!nirState.target || nirState.target.valid !== false);
+      if (targetAllowed && ov.target && ov.target.length === 2) {
         var tc = toPx(ov.target[0][0], ov.target[0][1]);
         var tn = toPx(ov.target[1][0], ov.target[1][1]);
         ctx.strokeStyle = "#fbbf24"; ctx.lineWidth = 2;
@@ -3220,17 +4092,27 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ctx.stroke();
       }
 
-      // 25 Points
-      ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
+      // 25 Points + Adaptive Label Collision Avoidance
+      ctx.font = compactFace ? '600 10px "JetBrains Mono", ui-monospace, monospace' : '600 11px "JetBrains Mono", ui-monospace, monospace';
+      var placedBoxes = [];
+      var overlaps = function (b) {
+        for (var q = 0; q < placedBoxes.length; q++) {
+          var o = placedBoxes[q];
+          if (b[0] < o[2] && b[2] > o[0] && b[1] < o[3] && b[3] > o[1]) return true;
+        }
+        return false;
+      };
+      var baseR = compactFace ? 2.2 : 3.2;
       for (var j = 0; j < 25; j++) {
         var sp = screenPts[j], raw = ov.points[j];
         if (!sp || !raw) continue;
         var col = groupColor(j);
         var hl = j === hoveredIdx;
+        ctx.globalAlpha = hl ? 1.0 : viewAlpha;
         ctx.fillStyle = col; ctx.strokeStyle = col;
         ctx.lineWidth = hl ? 2.2 : 1.5;
         ctx.beginPath();
-        ctx.arc(sp[0], sp[1], hl ? 6.5 : (raw.source === "TEMPLATE_FILLED" ? 4.5 : 3.2), 0, Math.PI * 2);
+        ctx.arc(sp[0], sp[1], hl ? 6.5 : (raw.source === "TEMPLATE_FILLED" ? baseR + 1.2 : baseR), 0, Math.PI * 2);
         if (raw.source === "TEMPLATE_FILLED") {
           ctx.setLineDash([2.5, 2]); ctx.stroke(); ctx.setLineDash([]);
         } else {
@@ -3246,17 +4128,38 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.moveTo(sp[0] + 9, sp[1] + 4); ctx.lineTo(sp[0] + 4, sp[1] + 9);
           ctx.stroke();
         }
-        if (showLabels || hl) {
+        if (hl || showLabels) {
           var txt = "P" + j + (hl ? " " + POINT_NAMES[j] : "");
-          var lx = Math.max(4, Math.min(sp[0] + 7, w - 58));
-          var ly = Math.max(13, sp[1] - 6);
-          ctx.strokeStyle = "rgba(2, 6, 23, 0.9)"; ctx.lineWidth = 3;
-          ctx.strokeText(txt, lx, ly);
-          ctx.fillStyle = col;
-          ctx.fillText(txt, lx, ly);
+          var tw = ctx.measureText(txt).width + 4;
+          var th = 13;
+          var candidates = [
+            [sp[0] + 7, sp[1] - 6],
+            [sp[0] - tw - 5, sp[1] - 6],
+            [sp[0] + 7, sp[1] + 13],
+            [sp[0] - tw - 5, sp[1] + 13],
+          ];
+          var chosen = null;
+          for (var ci = 0; ci < candidates.length; ci++) {
+            var lx = Math.max(4, Math.min(candidates[ci][0], w - tw - 4));
+            var ly = Math.max(13, Math.min(candidates[ci][1], h - 4));
+            var box = [lx - 1, ly - th + 2, lx + tw + 1, ly + 2];
+            if (hl || !overlaps(box)) {
+              chosen = [lx, ly, box];
+              break;
+            }
+          }
+          if (chosen) {
+            placedBoxes.push(chosen[2]);
+            ctx.strokeStyle = "rgba(2, 6, 23, 0.9)"; ctx.lineWidth = 3;
+            ctx.strokeText(txt, chosen[0], chosen[1]);
+            ctx.fillStyle = col;
+            ctx.fillText(txt, chosen[0], chosen[1]);
+          }
         }
       }
+      ctx.globalAlpha = 1;
     }
+    if (clearedAll) canvasIdleCleared = true;
   }
   requestAnimationFrame(renderLoop);
 
@@ -3336,9 +4239,11 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       var ts = Date.now();
       if (res.cam0_url) { $("track-img-0").src = res.cam0_url + "?t=" + ts; $("track-img-0").style.display = "block"; $("track-empty-0").style.display = "none"; }
       if (res.cam1_url) { $("track-img-1").src = res.cam1_url + "?t=" + ts; $("track-img-1").style.display = "block"; $("track-empty-1").style.display = "none"; }
-      $("track-safety").textContent = res.safety || "--";
-      $("track-aim").textContent = res.aim ? ("Y " + num(res.aim.yaw_deg) + "° / P " + num(res.aim.pitch_deg) + "°") : "--";
-      $("track-pose").textContent = res.pose ? ("Y " + num(res.pose.yaw_deg) + "°") : "--";
+      var aim = res.aim || {};
+      var safetyLabel = aim.safety || (aim.eye_safe === false ? "INTRUSION" : (aim.eye_safe === true ? "SAFE" : "--"));
+      $("track-safety").textContent = safetyLabel;
+      $("track-aim").textContent = res.aim ? ("Y " + num(aim.aim_yaw_deg !== undefined ? aim.aim_yaw_deg : aim.yaw_deg) + "° / P " + num(aim.aim_pitch_deg !== undefined ? aim.aim_pitch_deg : aim.pitch_deg) + "°") : "--";
+      $("track-pose").textContent = "Y " + num(res.yaw_deg) + "° · P " + num(res.pitch_deg) + "° · " + (res.regime || "--");
       $("track-latency").textContent = num(res.latency_ms) + " ms · " + (res.backend || "");
       $("track-msg").textContent = "追踪完成 ✓";
     } catch (e) {
@@ -3373,14 +4278,10 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     var st = await apiGet("/api/status?subject_id=" + encodeURIComponent(sid));
     $("hdr-led").className = "led green";
     $("hdr-transport").textContent = st.transport || "已连接";
-    isCalibrated = !!st.calibrated;
-    $("hdr-calib-led").className = "led " + (isCalibrated ? "green" : "amber");
-    $("hdr-calib").textContent = isCalibrated && st.calibration
-      ? ("已标定 · " + num(st.calibration.baseline_mm, 1) + " mm")
-      : ("未标定 (" + (st.board_pairs_count || 0) + " 组)");
-    $("step-tab-2").classList.toggle("done", isCalibrated);
+    applyCalibrationBadge(!!st.calibrated, st.calibration, st.board_pairs_count || 0);
     updateCalibrationProgress(st.board_pairs_count || 0);
     renderPoseCards(st.slots || []);
+    refreshProfileStatus();
 
     var models = st.models || [];
     ["model-select", "track-model"].forEach(function (selId) {
