@@ -244,6 +244,10 @@ static void downsample_raw10(const cam_dev_t *c, uint8_t *out, int y_only) {
     }
 }
 
+static void downsample_raw10_to_i420(const cam_dev_t *c, uint8_t *out) {
+    downsample_raw10(c, out, 0);
+}
+
 static int write_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0;
@@ -386,8 +390,13 @@ int main(int argc, char **argv) {
             if (dt_sync <= 20000 && t0 > last_sent_us && t0 - last_sent_us >= min_period_us - 4000) {
                 last_sent_us = t0;
                 cam0.has_frame = cam1.has_frame = 0;
-                downsample_raw10(&cam0, yuv0, y_only);
-                downsample_raw10(&cam1, yuv1, y_only);
+                if (y_only) {
+                    downsample_raw10(&cam0, yuv0, 1);
+                    downsample_raw10(&cam1, yuv1, 1);
+                } else {
+                    downsample_raw10_to_i420(&cam0, yuv0);
+                    downsample_raw10_to_i420(&cam1, yuv1);
+                }
 
                 /* DVL3 adds metadata to DVL2. DVL4 uses the DVL3 layout with Y8 payloads. */
                 uint8_t hdr[60] = {MAGIC0, MAGIC1, MAGIC2, y_only ? '4' : (extended ? '3' : '2')};
