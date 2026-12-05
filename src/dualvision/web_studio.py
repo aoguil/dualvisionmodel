@@ -569,7 +569,7 @@ class StudioSession:
 
                                 tcp_port = 18765
                                 proc = subprocess.Popen(
-                                    [*base, f"{shlex.quote(remote_bin)} 15 {tcp_port} 4 0 1 DVL3"],
+                                    [*base, f"{shlex.quote(remote_bin)} 15 {tcp_port} 4 1 1 DVL3"],
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE,
                                 )

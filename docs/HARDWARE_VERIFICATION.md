@@ -24,7 +24,7 @@ Verified via `uv run python scripts/check_rv1126b_dualcam.py` (`artifacts/hw_che
 | V4L2 Pixel Format | `'BG10'` (10-bit Bayer BGBG/GRGR), `compact:enable` | `'RG10'` (10-bit Bayer RGRG/GBGB), `compact:enable` |
 | Resolution & Stride | `2880 x 1616`, `bytesperline = 3840`, `sizeimage = 6205440` | `1920 x 1080`, `bytesperline = 2560`, `sizeimage = 2764800` |
 | Sensor Flip State | `horizontal_flip=1, vertical_flip=1` | `horizontal_flip=0, vertical_flip=0` |
-| Software Flip Norm | `cam0_flip = "none"` (post-demosaic) | `cam1_flip = "hv"` (`cv2.ROTATE_180` post-demosaic) |
+| Software Flip Norm | `cam0_flip = "hv"` (`cv2.ROTATE_180`, empirically verified upright in `fov_verify` vs `hw_check_ssh`) | `cam1_flip = "hv"` (`cv2.ROTATE_180` post-demosaic) |
 | IQ Profile | `sc530ai_default_default.json -> sc450-0625-night-first.json` | `gc2093_default_default.json -> RV1126B_GC2093_Ver1-0_260629.json` |
 | ISP / VPSS Nodes | `rkisp-vir0` (`/dev/video24..31`) -> `rkvpss-vir0` (`model rkvpss1`, `/dev/video47..52`) | `rkisp-vir1` (`/dev/video32..39`) -> `rkvpss-vir1` (`model rkvpss0`, `/dev/video41..46`) |
 

@@ -23,7 +23,9 @@
 #define MAGIC0 'D'
 #define MAGIC1 'V'
 #define MAGIC2 'L'
-#define CAM0_DEFAULT_FLIP 0
+/* Empirically verified upright on RV1126B XIAOYU 50IPC V10 (fov_verify vs hw_check_ssh):
+ * both cam0_sc530ai and cam1_gc2093 require post-demosaic 180-deg flip to match upright orientation. */
+#define CAM0_DEFAULT_FLIP 1
 #define CAM1_DEFAULT_FLIP 1
 
 static volatile sig_atomic_t g_stop = 0;

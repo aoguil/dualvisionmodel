@@ -51,7 +51,7 @@ static void pack(uint8_t *p, const unsigned values[4]) {
     for (int i = 0; i < 5; ++i) p[i] = (uint8_t)(group >> (8*i));
 }
 int main(void) {
-    assert(CAM0_DEFAULT_FLIP == 0 && CAM1_DEFAULT_FLIP == 1);
+    assert(CAM0_DEFAULT_FLIP == 1 && CAM1_DEFAULT_FLIP == 1);
     uint8_t raw[40], normal[6], flipped[6];
     for (int row = 0; row < 4; ++row)
         pack(raw + row*5, row & 1 ? (unsigned[]){310,400,720,960} :
