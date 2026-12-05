@@ -18,6 +18,7 @@ import pytest
 from dualvision.calibration import save_calibration
 from dualvision.capture import CameraFrame, StereoFramePair
 from dualvision.exporter import export_head_model
+from dualvision.gimbal_control import decode_gb01
 from dualvision.head_model import fit_head_model
 from dualvision.head_multiview import (
     export_multiview_head_bundle,
@@ -550,6 +551,154 @@ def test_web_studio_prd_v1_html_and_api_contracts(tmp_path: Path, monkeypatch: p
         assert cleared["ok"] is True
         assert cleared["enrolled"] is False
         assert cleared["subject_id"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        session.close()
+
+
+def test_web_studio_fast_follow_and_virtual_gimbal_telemetry(tmp_path: Path) -> None:
+    ds = generate_synthetic_multiview_dataset(seed=63)
+    calib_path = tmp_path / "captures" / "stereo.json"
+    calib_path.parent.mkdir(parents=True, exist_ok=True)
+    save_calibration(ds.calibration, calib_path)
+
+    class _DummyTracker:
+        def __init__(self) -> None:
+            self.pose_decimation = 1
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    session = StudioSession(
+        source_factory=lambda: None,
+        transport_label="ssh:test_gimbal",
+        board_dir=tmp_path / "board",
+        calib_path=calib_path,
+        scans_dir=tmp_path / "scans",
+        outputs_dir=tmp_path / "outputs",
+        board_config_path=tmp_path / "board.json",
+        demo_dir=tmp_path / "demo_missing",
+    )
+    dummy_tracker = _DummyTracker()
+    session._nir25_tracker = dummy_tracker  # type: ignore[assignment]
+
+    server, url = create_studio_server(session, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. HTML contains 极速追随 and details-gimbal, preserves contracts, and passes node --check
+        with urllib.request.urlopen(url, timeout=5) as r:
+            assert r.status == 200
+            html = r.read().decode("utf-8")
+
+        assert "DualVision 实拍双目 3D 扫描工作台" in html
+        assert 'id="page-track"' in html
+        assert not re.search(r'<script[^>]+src=["\']https?://', html, flags=re.I)
+        assert "极速追随" in html
+        assert 'id="details-gimbal"' in html
+        assert "云台联调仿真（Pan/Tilt &amp; 安全余量）" in html
+
+        node = shutil.which("node")
+        if node is not None:
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S)
+            assert len(scripts) == 1
+            js_file = tmp_path / "studio_gimbal.js"
+            js_file.write_text(scripts[0], encoding="utf-8")
+            subprocess.run([node, "--check", str(js_file)], check=True)
+
+        # 2. POST /api/live/nir25/config accepts fast_follow and sets pose_decimation = 4
+        req_ff = urllib.request.Request(
+            f"{url}api/live/nir25/config",
+            data=json.dumps({"smoothing": "fast_follow"}).encode("utf-8"),
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ff, timeout=5) as r:
+            cfg_ff = json.loads(r.read().decode("utf-8"))
+        assert cfg_ff["config"]["smoothing"] == "fast_follow"
+        assert cfg_ff["pose_decimation"] == 4
+        assert cfg_ff["fast_follow_active"] is True
+        assert dummy_tracker.pose_decimation == 4
+
+        # 3. GET /api/live/gimbal returns valid fail-closed parked telemetry with decodable 48-char gb01_hex
+        with urllib.request.urlopen(f"{url}api/live/gimbal", timeout=5) as r:
+            g0 = json.loads(r.read().decode("utf-8"))
+        assert g0["state"] == "PARKED"
+        assert g0["laser_enable"] is False
+        assert g0["hold"] is True
+        assert g0["fast_follow_active"] is True
+        assert g0["pose_decimation"] == 4
+        assert g0["min_eye_clearance_mm"] is None
+        assert isinstance(g0["gb01_hex"], str) and len(g0["gb01_hex"]) == 48
+        decoded0 = decode_gb01(bytes.fromhex(g0["gb01_hex"]))
+        assert decoded0["laser_enable"] is False
+        assert decoded0["hold"] is True
+        assert decoded0["park"] is True
+
+        # 4. Live tracked LOCKED tick -> TRACKING_BLANKED (fail-closed) + valid eye clearance + embedded in /api/live/nir25
+        now_t = time.monotonic()
+        locked_state = {
+            "seq": 10,
+            "tracking_state": "LOCKED",
+            "filter_reset_epoch": 1,
+            "target": {"valid": True, "center_cam0_mm": [30.0, 45.0, 500.0], "normal_cam0": [0.0, 0.0, -1.0]},
+            "safety": {
+                "cutoff_laser": False,
+                "left_eye_center_cam0_mm": [32.0, -25.0, 500.0],
+                "right_eye_center_cam0_mm": [-32.0, -25.0, 500.0],
+                "eye_safe_radius_mm": 35.0,
+            },
+        }
+        with session._live_cond:
+            session._live_telemetry["running"] = True
+            session._nir25_state = locked_state
+            session._nir25_updated = now_t
+        session._step_gimbal(locked_state, now_s=now_t)
+
+        with urllib.request.urlopen(f"{url}api/live/gimbal", timeout=5) as r:
+            g1 = json.loads(r.read().decode("utf-8"))
+        assert g1["state"] == "TRACKING_BLANKED"
+        assert g1["laser_enable"] is False
+        assert g1["hold"] is False
+        assert isinstance(g1["min_eye_clearance_mm"], float)
+        assert len(g1["gb01_hex"]) == 48
+        decoded1 = decode_gb01(bytes.fromhex(g1["gb01_hex"]))
+        assert decoded1["laser_enable"] is False
+
+        with urllib.request.urlopen(f"{url}api/live/nir25", timeout=5) as r:
+            nir_resp = json.loads(r.read().decode("utf-8"))
+        assert "gimbal" in nir_resp
+        assert nir_resp["gimbal"]["state"] == "TRACKING_BLANKED"
+        assert nir_resp["gimbal"]["gb01_hex"] == g1["gb01_hex"]
+
+        # 5. Occlusion freeze -> HOLD_FROZEN with zero velocity
+        occ_state = {**locked_state, "seq": 11, "tracking_state": "OCCLUDED_SAFE_STOP"}
+        with session._live_cond:
+            session._nir25_state = occ_state
+            session._nir25_updated = now_t + 0.02
+        session._step_gimbal(occ_state, now_s=now_t + 0.02)
+        with urllib.request.urlopen(f"{url}api/live/gimbal", timeout=5) as r:
+            g2 = json.loads(r.read().decode("utf-8"))
+        assert g2["state"] == "HOLD_FROZEN"
+        assert g2["laser_enable"] is False
+        assert g2["hold"] is True
+        assert g2["pan_vel_deg_s"] == 0.0
+        assert g2["tilt_vel_deg_s"] == 0.0
+
+        # 6. Switching smoothing back adjusts pose_decimation (fast -> 2, balanced -> 1)
+        for mode, expected_dec in (("fast", 2), ("balanced", 1), ("smooth", 1)):
+            req_m = urllib.request.Request(
+                f"{url}api/live/nir25/config",
+                data=json.dumps({"smoothing": mode}).encode("utf-8"),
+                method="POST",
+            )
+            with urllib.request.urlopen(req_m, timeout=5) as r:
+                res_m = json.loads(r.read().decode("utf-8"))
+            assert res_m["pose_decimation"] == expected_dec
+            assert res_m["fast_follow_active"] is False
+            assert dummy_tracker.pose_decimation == expected_dec
     finally:
         server.shutdown()
         server.server_close()

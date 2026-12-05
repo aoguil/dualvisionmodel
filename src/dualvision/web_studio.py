@@ -7,6 +7,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
+import math
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -44,6 +45,11 @@ from .edge_bridge import (
 )
 from .exporter import export_head_model
 from .flame_head import EDGE_ANCHOR_NAMES, load_head_basis
+from .gimbal_control import (
+    GimbalCommand,
+    GimbalHandEyeCalibration,
+    GimbalSafetySupervisor,
+)
 from .head_model import fit_head_model
 from .head_tracker import render_tracking_overlay
 from .head_multiview import (
@@ -89,6 +95,14 @@ STUDIO_POSE_PROMPTS: tuple[dict[str, Any], ...] = (
 )
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+
+
+def _pose_decimation_for_smoothing(smoothing: str) -> int:
+    if smoothing == "fast_follow":
+        return 4
+    if smoothing == "fast":
+        return 2
+    return 1
 
 
 def _sanitize_subject_id(raw: str | None, default: str = "me_01") -> str:
@@ -192,6 +206,21 @@ class StudioSession:
         self._nir25_updated = 0.
         self._nir25_tracker: Nir25LiveTracker | None = None
         self._nir25_tracker_calib_sig: tuple[Any, ...] = (-1.0, -1.0, "", -1.0)
+        self._gimbal_lock = threading.Lock()
+        self._gimbal = GimbalSafetySupervisor(
+            GimbalHandEyeCalibration(),
+            hardware_interlock_ok=False,
+        )
+        self._gimbal_last_ts: float | None = None
+        self._gimbal_cmd: GimbalCommand = self._gimbal.step(
+            self._nir25_state,
+            now_s=time.monotonic(),
+            dt_s=1.0 / 60.0,
+            operator_enable=False,
+        )
+        self._gimbal_state: dict[str, Any] = self._format_gimbal_state(
+            self._gimbal_cmd, smoothing=str(self._nir25_config["smoothing"])
+        )
         self.active_model_id: str | None = "demo" if self.demo_dir.is_dir() else None
 
     def close(self) -> None:
@@ -297,11 +326,15 @@ class StudioSession:
                     pass
                 self._nir25_tracker = None
             tpl = self._active_profile_template_path()
+            decimation = _pose_decimation_for_smoothing(str(self._nir25_config.get("smoothing", "balanced")))
             init_params = inspect.signature(Nir25LiveTracker.__init__).parameters
+            kwargs: dict[str, Any] = {}
             if "template_path" in init_params:
-                self._nir25_tracker = Nir25LiveTracker(self.calib_path, template_path=tpl)
-            else:
-                self._nir25_tracker = Nir25LiveTracker(self.calib_path)
+                kwargs["template_path"] = tpl
+            if "pose_decimation" in init_params:
+                kwargs["pose_decimation"] = decimation
+            self._nir25_tracker = Nir25LiveTracker(self.calib_path, **kwargs)
+            self._nir25_tracker.pose_decimation = decimation
             self._nir25_tracker_calib_sig = sig
         return self._nir25_tracker
 
@@ -580,12 +613,79 @@ class StudioSession:
                 "calibration": calib_summary,
             }
 
+    def _format_gimbal_state(
+        self, cmd: GimbalCommand, *, smoothing: str | None = None
+    ) -> dict[str, Any]:
+        mode = str(smoothing if smoothing is not None else self._nir25_config.get("smoothing", "balanced"))
+        decimation = _pose_decimation_for_smoothing(mode)
+        return {
+            "pan_deg": round(math.degrees(cmd.pan_rad), 3),
+            "tilt_deg": round(math.degrees(cmd.tilt_rad), 3),
+            "pan_vel_deg_s": round(math.degrees(cmd.pan_vel_rad_s), 2),
+            "tilt_vel_deg_s": round(math.degrees(cmd.tilt_vel_rad_s), 2),
+            "state": cmd.state,
+            "laser_enable": bool(cmd.laser_enable),
+            "hold": bool(cmd.hold),
+            "min_eye_clearance_mm": (
+                round(float(cmd.min_eye_clearance_mm), 2)
+                if cmd.min_eye_clearance_mm is not None and math.isfinite(cmd.min_eye_clearance_mm)
+                else None
+            ),
+            "blank_reasons": list(cmd.blank_reasons),
+            "gb01_hex": cmd.encode_gb01().hex(),
+            "fast_follow_active": mode == "fast_follow",
+            "pose_decimation": decimation,
+        }
+
+    def _step_gimbal(
+        self, nir_state: dict[str, Any], *, now_s: float | None = None
+    ) -> dict[str, Any]:
+        ts = time.monotonic() if now_s is None else float(now_s)
+        smoothing = str(self._nir25_config.get("smoothing", "balanced"))
+        with self._gimbal_lock:
+            if self._gimbal_last_ts is None:
+                dt_s = 1.0 / 60.0
+            else:
+                dt_s = max(1e-3, min(0.1, ts - self._gimbal_last_ts))
+            self._gimbal_last_ts = ts
+            self._gimbal_cmd = self._gimbal.step(
+                nir_state, now_s=ts, dt_s=dt_s, operator_enable=False
+            )
+            self._gimbal_state = self._format_gimbal_state(
+                self._gimbal_cmd, smoothing=smoothing
+            )
+            return dict(self._gimbal_state)
+
+    def get_gimbal_state(self) -> dict[str, Any]:
+        with self._live_cond:
+            smoothing = str(self._nir25_config.get("smoothing", "balanced"))
+            stale = bool(
+                not self._nir25_state["seq"]
+                or not self._live_telemetry.get("running", False)
+                or (time.monotonic() - self._nir25_updated > 1.2)
+            )
+        with self._gimbal_lock:
+            if stale and self._gimbal_cmd.state != "PARKED":
+                ts = time.monotonic()
+                self._gimbal_last_ts = ts
+                self._gimbal_cmd = self._gimbal.step(
+                    unavailable_state(),
+                    now_s=ts,
+                    dt_s=1.0 / 60.0,
+                    operator_enable=False,
+                )
+            self._gimbal_state = self._format_gimbal_state(
+                self._gimbal_cmd, smoothing=smoothing
+            )
+            return dict(self._gimbal_state)
+
     def get_nir25_state(self) -> dict[str, Any]:
         with self._live_cond:
             state = self._nir25_state
+            config = dict(self._nir25_config)
             if state["seq"] and (not self._live_telemetry["running"] or time.monotonic() - self._nir25_updated > 1.2):
                 state = unavailable_state()
-            return {**state, "config": dict(self._nir25_config)}
+        return {**state, "config": config, "gimbal": self.get_gimbal_state()}
 
     def configure_nir25(self, body: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(body, dict) or set(body) - {"target_id", "spot_reff_mm", "smoothing", "reset"}:
@@ -597,14 +697,21 @@ class StudioSession:
                 raise ValueError("target_id must be an integer from 0 to 9")
             if type(spot) not in (int, float) or spot not in (15., 25.):
                 raise ValueError("spot_reff_mm must be 15 or 25")
-            if smoothing not in ("smooth", "balanced", "fast") or type(body.get("reset", False)) is not bool:
+            if smoothing not in ("smooth", "balanced", "fast", "fast_follow") or type(body.get("reset", False)) is not bool:
                 raise ValueError("Invalid smoothing or reset value")
+            decimation = _pose_decimation_for_smoothing(smoothing)
             if config != self._nir25_config or body.get("reset"):
                 self._nir25_config = config
                 self._nir25_generation += 1
                 self._nir25_state = unavailable_state()
+                if self._nir25_tracker is not None:
+                    self._nir25_tracker.pose_decimation = decimation
                 self._live_cond.notify_all()
-            return {"config": dict(config)}
+            return {
+                "config": dict(config),
+                "pose_decimation": decimation,
+                "fast_follow_active": smoothing == "fast_follow",
+            }
 
     def start_live_stream(self, *, max_duration_s: float = 3600.0) -> dict[str, Any]:
         def _live_worker() -> None:
@@ -670,11 +777,13 @@ class StudioSession:
                         tracker = self._get_or_reload_nir25_tracker()
                         smoothing = config.pop("smoothing")
                         if revision != generation:
+                            tracker.pose_decimation = _pose_decimation_for_smoothing(smoothing)
                             tracker.reset(smoothing)
                             generation = revision
                         state = tracker.track(
                             *frames, seq=seq, timestamps_us=timestamps, received_at=received_at,
                             fps=fps, native_sizes=dimensions, **config)
+                        self._step_gimbal(state, now_s=received_at)
                         with self._live_cond:
                             if not finished and not self._live_stop.is_set() and revision == self._nir25_generation:
                                 self._nir25_state = state
@@ -2013,6 +2122,9 @@ def create_studio_server(
             if path_part == "/api/live/nir25":
                 self._send_json(session.get_nir25_state())
                 return
+            if path_part == "/api/live/gimbal":
+                self._send_json(session.get_gimbal_state())
+                return
             if path_part == "/api/profile/status":
                 self._send_json(session.get_profile_status())
                 return
@@ -2684,6 +2796,14 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     white-space: nowrap;
   }
   .coord-row:hover { background: var(--elevated); }
+  .gimbal-badge {
+    display: inline-block; padding: 2px 6px; border-radius: 4px;
+    font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--canvas); color: var(--muted);
+  }
+  .gimbal-badge.hold { border-color: rgba(244, 63, 94, 0.55); background: rgba(244, 63, 94, 0.14); color: #fda4af; }
+  .gimbal-badge.blanked { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.14); color: #fcd34d; }
+  .gimbal-badge.armed { border-color: rgba(52, 211, 153, 0.55); background: rgba(52, 211, 153, 0.14); color: #6ee7b7; }
 
   /* Engineer Drawer / Page */
   .eng-page { display: none; flex-direction: column; gap: 16px; }
@@ -2979,6 +3099,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
               <option value="balanced">均衡</option>
               <option value="smooth">更稳</option>
               <option value="fast">更快</option>
+              <option value="fast_follow">极速追随</option>
             </select>
           </label>
         </div>
@@ -2993,6 +3114,22 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <details id="details-coords">
           <summary><span>查看 25 点 3D 坐标（mm）</span><span class="mono" style="font-size:11px;"><span class="details-toggle-closed">展开</span><span class="details-toggle-open">收起</span></span></summary>
           <div class="details-body"><div id="nir-points" class="coord-list"></div></div>
+        </details>
+
+        <details id="details-gimbal">
+          <summary><span>云台联调仿真（Pan/Tilt &amp; 安全余量）</span><span class="mono" style="font-size:11px;"><span class="details-toggle-closed">展开</span><span class="details-toggle-open">收起</span></span></summary>
+          <div class="details-body" style="padding-top:8px;">
+            <div class="metrics" style="gap:6px;">
+              <div class="metric"><span>云台角 (Pan / Tilt)</span><strong id="gimbal-angles" class="mono">0.00° / 0.00°</strong></div>
+              <div class="metric"><span>角速度</span><strong id="gimbal-vel" class="mono">0.0 / 0.0 °/s</strong></div>
+              <div class="metric"><span>眼部安全球余量</span><strong id="gimbal-eye-clr" class="mono">— mm</strong></div>
+              <div class="metric"><span>云台状态</span><strong id="gimbal-state"><span class="gimbal-badge">PARKED</span></strong></div>
+            </div>
+            <div class="mono" style="font-size:11px; color:var(--dim); margin-top:6px; word-break:break-all;">
+              GB01 帧：<span id="gimbal-gb01">—</span>
+            </div>
+            <div id="gimbal-reasons" class="mono" style="font-size:11px; color:var(--muted); margin-top:4px;">—</div>
+          </div>
         </details>
 
         <details>
@@ -3708,8 +3845,33 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     $("details-coords").addEventListener("toggle", function () {
       if (!$("details-coords").open) hoveredIdx = -1;
     });
+    $("details-gimbal").addEventListener("toggle", function () {
+      if (!$("details-gimbal").open) return;
+      if (nirState && nirState.gimbal) {
+        updateGimbalUi(nirState.gimbal);
+      } else {
+        apiGet("/api/live/gimbal", 2500).then(function (g) {
+          if (g) updateGimbalUi(g);
+        }).catch(function () {});
+      }
+    });
   }
   initCoordRows();
+
+  function updateGimbalUi(g) {
+    if (!g) return;
+    $("gimbal-angles").textContent = num(g.pan_deg, 2) + "° / " + num(g.tilt_deg, 2) + "°";
+    $("gimbal-vel").textContent = num(g.pan_vel_deg_s, 1) + " / " + num(g.tilt_vel_deg_s, 1) + " °/s";
+    $("gimbal-eye-clr").textContent = (g.min_eye_clearance_mm !== null && g.min_eye_clearance_mm !== undefined)
+      ? (num(g.min_eye_clearance_mm, 1) + " mm")
+      : "— mm";
+    var st = String(g.state || "PARKED");
+    var cls = st === "HOLD_FROZEN" ? "hold" : (st === "TRACKING_BLANKED" ? "blanked" : (st === "TRACKING_ARMED" ? "armed" : ""));
+    $("gimbal-state").innerHTML = '<span class="gimbal-badge ' + cls + '">' + esc(st) + "</span>";
+    $("gimbal-gb01").textContent = g.gb01_hex || "—";
+    var rs = g.blank_reasons || [];
+    $("gimbal-reasons").textContent = rs.length ? rs.join(" · ") : "NONE";
+  }
 
   /* Step 3: Live NIR25 Telemetry & PRD v1.0 10-Priority Honest Status Card */
   function updateNirUi(state) {
@@ -3718,6 +3880,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       card.className = "notice danger";
       $("nir-gate").textContent = "遥测中断 · 状态未知";
       $("nir-human-reason").textContent = "超过 1.5 秒未收到追踪遥测数据，已按安全断光处理，正在尝试恢复连接…";
+      updateGimbalUi({ pan_deg: 0, tilt_deg: 0, pan_vel_deg_s: 0, tilt_vel_deg_s: 0, min_eye_clearance_mm: null, state: "PARKED", gb01_hex: "—", blank_reasons: ["TELEMETRY_LOST"] });
       return;
     }
     if (state && state.error) {
@@ -3738,6 +3901,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       $("m-safe").textContent = "—";
       $("nir-reasons").textContent = "—";
       $("nir-telemetry").textContent = "—";
+      if (state && state.gimbal) updateGimbalUi(state.gimbal);
       return;
     }
     var s = state.safety || {};
@@ -3837,6 +4001,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ref.srcEl.textContent = p ? (p.source === "TRIANGULATED" ? "实测3D" : "模板回填") : "仅2D";
         ref.xyzEl.textContent = p && p.xyz_cam0_mm ? p.xyz_cam0_mm.map(function (v) { return num(v, 1); }).join(", ") : "—";
       }
+    }
+    if ($("details-gimbal").open && state.gimbal) {
+      updateGimbalUi(state.gimbal);
     }
   }
 
@@ -4305,6 +4472,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       syncTargetUi(st.config.target_id);
       $("nir-spot").value = String(st.config.spot_reff_mm);
       $("nir-smoothing").value = st.config.smoothing;
+    }
+    if (st && st.gimbal) {
+      updateGimbalUi(st.gimbal);
     }
   }).catch(function () {});
 })();
