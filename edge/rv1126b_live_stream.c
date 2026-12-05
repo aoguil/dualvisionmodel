@@ -184,7 +184,7 @@ static void bayer_rgb(const cam_dev_t *c, const uint8_t *r0, const uint8_t *r1,
 }
 
 /* Fast 4x4 LE40 Bayer -> I420 (YUV420p) downsample: 50% smaller than RGB24 */
-static void downsample_raw10_to_i420(const cam_dev_t *c, uint8_t *i420_out) {
+static void downsample_raw10(const cam_dev_t *c, uint8_t *out, int y_only) {
     const int ow = c->out_w;
     const int oh = c->out_h;
     const int stride = c->stride;
@@ -215,19 +215,16 @@ static void downsample_raw10_to_i420(const cam_dev_t *c, uint8_t *i420_out) {
         }
     }
 
-    uint8_t *y_plane = i420_out;
-    uint8_t *u_plane = i420_out + (size_t)ow * (size_t)oh;
-    uint8_t *v_plane = u_plane + ((size_t)(ow / 2) * (size_t)(oh / 2));
+    uint8_t *u_plane = y_only ? out : out + (size_t)ow * (size_t)oh;
+    uint8_t *v_plane = y_only ? out : u_plane + ((size_t)(ow / 2) * (size_t)(oh / 2));
 
     for (int oy = 0; oy < oh; ++oy) {
         int sy = oy * step;
         const uint8_t *r0 = c->latest_raw + (size_t)sy * (size_t)stride;
         const uint8_t *r1 = r0 + (size_t)stride;
         int dst_y = c->flip_180 ? (oh - 1 - oy) : oy;
-        uint8_t *y_row = y_plane + (size_t)dst_y * (size_t)ow;
-        int do_uv = ((oy & 1) == 0);
-        uint8_t *u_row = u_plane + (size_t)(dst_y >> 1) * (size_t)(ow >> 1);
-        uint8_t *v_row = v_plane + (size_t)(dst_y >> 1) * (size_t)(ow >> 1);
+        uint8_t *y_row = out + (size_t)dst_y * (size_t)ow;
+        int do_uv = !y_only && (oy & 1) == 0;
 
         for (int ox = 0; ox < ow; ++ox) {
             unsigned rgb[3];
@@ -237,10 +234,11 @@ static void downsample_raw10_to_i420(const cam_dev_t *c, uint8_t *i420_out) {
             int Y = (77 * R + 150 * G + 29 * B) >> 8;
             y_row[dst_x] = (uint8_t)(Y > 255 ? 255 : Y);
             if (do_uv && ((ox & 1) == 0)) {
+                size_t uv_index = (size_t)(dst_y >> 1) * (size_t)(ow >> 1) + (dst_x >> 1);
                 int U = ((-43 * R - 85 * G + 128 * B) >> 8) + 128;
                 int V = ((128 * R - 107 * G - 21 * B) >> 8) + 128;
-                u_row[dst_x >> 1] = (uint8_t)(U < 0 ? 0 : (U > 255 ? 255 : U));
-                v_row[dst_x >> 1] = (uint8_t)(V < 0 ? 0 : (V > 255 ? 255 : V));
+                u_plane[uv_index] = (uint8_t)(U < 0 ? 0 : (U > 255 ? 255 : U));
+                v_plane[uv_index] = (uint8_t)(V < 0 ? 0 : (V > 255 ? 255 : V));
             }
         }
     }
@@ -286,13 +284,14 @@ int main(int argc, char **argv) {
         args[i-1] = strtol(argv[i], &end, 10);
         if (errno || end == argv[i] || *end) valid_args = 0;
     }
-    int extended = argc == 7 && strcmp(argv[6], "DVL3") == 0;
+    int y_only = argc == 7 && (strcmp(argv[6], "DVL3Y8") == 0 || strcmp(argv[6], "Y8") == 0);
+    int extended = y_only || (argc == 7 && strcmp(argv[6], "DVL3") == 0);
     if (!valid_args || argc > 7 || (argc == 7 && !extended) || (args[2] != 2 && args[2] != 4) ||
         args[3] < -1 || args[3] > 1 || args[4] < -1 || args[4] > 1 || args[1] < 0 || args[1] > 65535) {
-        fprintf(stderr, "Usage: %s [max_fps] [tcp_port] [2|4] [-1|0|1] [-1|0|1] [DVL3]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [max_fps] [tcp_port] [2|4] [-1|0|1] [-1|0|1] [DVL3|DVL3Y8|Y8]\n", argv[0]);
         return 1;
     }
-    unsigned max_fps = args[0] < 1 ? 1 : args[0] > 30 ? 30 : (unsigned)args[0];
+    unsigned max_fps = args[0] < 1 ? 1 : args[0] > 60 ? 60 : (unsigned)args[0];
     int tcp_port = (int)args[1]; /* 0 = stdout, >0 = listen on TCP port */
     int scale = (int)args[2], flip0 = (int)args[3], flip1 = (int)args[4];
     uint64_t min_period_us = UINT64_C(1000000) / max_fps;
@@ -344,8 +343,12 @@ int main(int argc, char **argv) {
         setsockopt(out_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     }
 
-    size_t yuv0_len = ((size_t)cam0.out_w * (size_t)cam0.out_h * 3) / 2;
-    size_t yuv1_len = ((size_t)cam1.out_w * (size_t)cam1.out_h * 3) / 2;
+    size_t yuv0_len = (size_t)cam0.out_w * (size_t)cam0.out_h;
+    size_t yuv1_len = (size_t)cam1.out_w * (size_t)cam1.out_h;
+    if (!y_only) {
+        yuv0_len = yuv0_len * 3 / 2;
+        yuv1_len = yuv1_len * 3 / 2;
+    }
     uint8_t *yuv0 = (uint8_t *)malloc(yuv0_len);
     uint8_t *yuv1 = (uint8_t *)malloc(yuv1_len);
     if (!yuv0 || !yuv1) {
@@ -383,11 +386,11 @@ int main(int argc, char **argv) {
             if (dt_sync <= 20000 && t0 > last_sent_us && t0 - last_sent_us >= min_period_us - 4000) {
                 last_sent_us = t0;
                 cam0.has_frame = cam1.has_frame = 0;
-                downsample_raw10_to_i420(&cam0, yuv0);
-                downsample_raw10_to_i420(&cam1, yuv1);
+                downsample_raw10(&cam0, yuv0, y_only);
+                downsample_raw10(&cam1, yuv1, y_only);
 
-                /* DVL3 appends two V4L2 timestamps and four native dimensions to DVL2. */
-                uint8_t hdr[60] = {MAGIC0, MAGIC1, MAGIC2, extended ? '3' : '2'};
+                /* DVL3 adds metadata to DVL2. DVL4 uses the DVL3 layout with Y8 payloads. */
+                uint8_t hdr[60] = {MAGIC0, MAGIC1, MAGIC2, y_only ? '4' : (extended ? '3' : '2')};
                 uint32_t vals[] = {
                     (uint32_t)cam0.out_w, (uint32_t)cam0.out_h,
                     (uint32_t)cam1.out_w, (uint32_t)cam1.out_h,
