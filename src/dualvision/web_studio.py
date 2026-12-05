@@ -248,7 +248,7 @@ class StudioSession:
             try:
                 fn = ps.load_active_personal_skull
                 params = inspect.signature(fn).parameters
-                active = fn(self.profiles_dir) if len(params) >= 1 else fn()
+                active = fn(self.profiles_dir.parent) if len(params) >= 1 else fn()
                 if isinstance(active, dict):
                     p = active.get("template_path") or active.get("path")
                     if p and Path(p).is_file():
@@ -1861,15 +1861,16 @@ class StudioSession:
         if ps is not None and hasattr(ps, "enroll_personal_skull"):
             try:
                 fn = ps.enroll_personal_skull
-                params = inspect.signature(fn).parameters
-                kwargs: dict[str, Any] = {}
-                if "profiles_dir" in params:
-                    kwargs["profiles_dir"] = self.profiles_dir
-                elif "output_dir" in params:
-                    kwargs["output_dir"] = prof_dir
-                if "subject_id" in params:
-                    kwargs["subject_id"] = sid
-                res = fn(pts_stack, **kwargs)
+                frames_3d = [np.nan_to_num(pts_stack[i], nan=0.0) for i in range(n_obs)]
+                valid_masks = [np.isfinite(pts_stack[i]).all(axis=1) for i in range(n_obs)]
+                calib_sig_str = ":".join(str(x) for x in self._calib_file_signature())
+                res = fn(
+                    frames_3d,
+                    valid_masks,
+                    subject_id=sid,
+                    output_root=self.profiles_dir.parent,
+                    calib_sig=calib_sig_str,
+                )
                 if isinstance(res, dict):
                     intra_spread_mm = round(float(res.get("intra_spread_mm", intra_spread_mm)), 3)
                     n_obs = int(res.get("frames_used", n_obs))
@@ -1929,7 +1930,7 @@ class StudioSession:
                 fn = ps.clear_active_personal_skull
                 params = inspect.signature(fn).parameters
                 if len(params) >= 1:
-                    fn(self.profiles_dir)
+                    fn(self.profiles_dir.parent)
                 else:
                     fn()
             except Exception:
