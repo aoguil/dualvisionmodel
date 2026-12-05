@@ -19,6 +19,7 @@ from dualvision.landmarks import ViewLandmarks2D
 from dualvision.nir25_live import (
     FACE_INDICES, PROFILE_POINTS, Nir25LiveTracker, OneEuroFilter, nominal_calibration,
 )
+from dualvision.personal_skull import enroll_personal_skull
 from dualvision.web_studio import StudioSession, create_studio_server
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture(scope="module")
 def cli(tmp_path_factory):
     build = tmp_path_factory.mktemp("live-build")
-    subprocess.run(["make", "-C", str(ROOT / "edge"), f"BUILD_DIR={build}", "all"], check=True)
+    subprocess.run(["make", "-C", str(ROOT / "edge"), f"BUILD_DIR={build}", "host"], check=True)
     return build / "host/rv1126b_nir25_cli"
 
 
@@ -91,11 +92,12 @@ def test_one_euro_jitter_step_and_reacquisition():
     np.testing.assert_array_equal(filter_.update([.8, .7], 10.22), [.8, .7])
 
 
-def _scene(calibration):
+def _scene(calibration, yaw_deg=0.):
     rows = re.findall(r"^    \{([^{}]+)\}, /\* P\d+ \*/",
                       (ROOT / "edge/nir25/nir25_skull_template.h").read_text(), re.M)
     skull = np.array([[float(x) for x in row.split(",")] for row in rows])
     skull *= [1, -1, -1]
+    skull = skull @ cv2.Rodrigues(np.deg2rad([0., yaw_deg, 0.]))[0].T
     skull += [0, -18, 620]
     landmarks, poses, images = [], [], []
     for i, cam in enumerate((calibration.cam0, calibration.cam1)):
@@ -113,9 +115,6 @@ def _scene(calibration):
         points = np.tile(center, (468, 1))
         points[list(FACE_INDICES)] = uv[:15]
         points[[454, 234]] = uv[[15, 17]]
-        # This fixture uses exact helix projections for the blended ROI cues.
-        up = .18 * (uv[4] - uv[12])
-        points[[356, 127]] = (uv[[16, 18]] - .75 * (uv[[15, 17]] + up)) / .25
         points[[397, 172]] = project([[43., 76., 625.], [-43., 76., 625.]])
         lo, hi = points.min(axis=0), points.max(axis=0)
         landmarks.append(ViewLandmarks2D(points, np.ones(468), (*lo, *hi), True, "fixture"))
@@ -162,13 +161,19 @@ def test_live_tracker_end_to_end(tmp_path, cli, format_):
     images, face, pose, skull = _scene(calibration)
     tracker = Nir25LiveTracker(path, executable=cli, face=face, pose=pose)
     try:
-        for seq in (1,2):
+        for seq in range(1, 6):
             now = time.monotonic()
             t0 = 1_000_000 + seq * 34_000
             state = tracker.track(*images, seq=seq, timestamps_us=(t0,t0+700),
                                   received_at=now, fps=30, target_id=7)
         assert state["calibration_mode"] == ("nominal_preview" if format_ == "none" else "measured")
         assert state["safety"]["cutoff_laser"] is True
+        assert state["tracking_state"] == "LOCKED"
+        assert state["reacquire_progress"] == {"clean_frames": 5, "required_frames": 5}
+        assert state["baseline_mm"] == calibration.baseline_mm
+        assert state["personal_profile"] is None
+        assert state["safety"]["calibration_valid"] is (format_ != "none")
+        assert state["safety"]["interlock_verified"] is False
         assert "INVALID_CALIBRATION" in state["safety"]["cutoff_reasons_list"]
         assert all(state["points_mm"])
         point = state["points_mm"][13]
@@ -178,14 +183,17 @@ def test_live_tracker_end_to_end(tmp_path, cli, format_):
         assert state["safety"]["eye_safe_radius_mm"] > 25
         assert face.rois[:2] == [None, None] and all(face.rois[2:])
         for view in ("cam0_overlay", "cam1_overlay"):
+            assert state[view]["render_mode"] == "LIVE"
             assert all(state[view]["points"])
+            for i in range(15, 19):
+                assert state[view]["points"][i]["source"] == "TEMPLATE_FILLED"
             assert all(len(sphere) == 48 for sphere in state[view]["eye_spheres"])
             assert len(state[view]["eye_spheres"]) == 2
             assert len(state[view]["target"]) == 2
 
         u, v = face.views[0].points_px[280].astype(int)
         images[0][v-2:v+3, u-2:u+3, 2] = 255
-        state = tracker.track(*images, seq=3, timestamps_us=(t0+34_000,t0+34_700),
+        state = tracker.track(*images, seq=6, timestamps_us=(t0+34_000,t0+34_700),
                               received_at=time.monotonic(), fps=30, target_id=7)
         assert state["cam0_overlay"]["points"][13]["glare_weight"] == 0
         assert state["points_mm"][13]["source"] == "TEMPLATE_FILLED"
@@ -202,16 +210,49 @@ def test_roi_loss_and_profile_fallback(tmp_path, cli):
         profile.append(ProfileAnchors2D(points, dict.fromkeys(points, 1.), True))
     tracker = Nir25LiveTracker(tmp_path/"stereo.json", executable=cli, face=face, pose=_Pose(profile))
     try:
-        tracker.track(*images, seq=1, timestamps_us=(1_000_000,1_000_700),
-                      received_at=time.monotonic(), fps=30)
+        for seq in range(1, 6):
+            timestamp = 1_000_000 + seq * 34_000
+            tracker.track(*images, seq=seq, timestamps_us=(timestamp, timestamp+700),
+                          received_at=time.monotonic(), fps=30)
+        face.rois.clear()
         face.views = [ViewLandmarks2D.missing("fixture")] * 2
-        state = tracker.track(*images, seq=2, timestamps_us=(1_034_000,1_034_700),
+        state = tracker.track(*images, seq=6, timestamps_us=(1_204_000,1_204_700),
                               received_at=time.monotonic(), fps=30)
+        assert face.rois[0] is not None and face.rois[1] is None
         assert face.rois[2] is not None and face.rois[3] is None
-        assert face.rois[4] is not None and face.rois[5] is None
-        assert state["safety"]["skull_common_count"] >= 7
-        for i in PROFILE_POINTS:
-            assert state["points_mm"][i]["source"] == "TRIANGULATED"
+        assert state["tracking_state"] == "OCCLUDED_SAFE_STOP"
+        assert state["occlusion_reason"] == "DETECTOR_SOURCE_SWITCH"
+        assert state["safety"]["skull_common_count"] == 0
+        assert state["cam0_overlay"]["points"] == state["cam1_overlay"]["points"] == []
+        assert state["target"]["valid"] is False
+    finally:
+        tracker.close()
+
+
+def test_personal_template_cli_negotiation(tmp_path, cli):
+    images, face, pose, skull = _scene(nominal_calibration())
+    skull[15:, 0] *= 1.10
+    enroll_personal_skull([skull], [np.ones(19, bool)], subject_id="test",
+                          output_root=tmp_path)
+    template = tmp_path / "profiles/test/skull_template.json"
+    help_result = subprocess.run([cli, "--help"], capture_output=True)
+    supports_template = b"--template" in help_result.stdout + help_result.stderr
+    tracker = Nir25LiveTracker(tmp_path / "stereo.json", executable=cli, face=face,
+                               pose=pose, template_path=template)
+    try:
+        for seq in range(1, 6):
+            ts = 1_000_000 + 34_000 * seq
+            state = tracker.track(*images, seq=seq, timestamps_us=(ts, ts + 700),
+                                  received_at=time.monotonic(), fps=30)
+        assert state["tracking_state"] == "LOCKED"
+        if supports_template:
+            assert state["personal_profile"] == {
+                "subject_id": "test", "frames_used": 1, "template_path": str(template),
+            }
+            np.testing.assert_allclose(state["points_mm"][16]["xyz_cam0_mm"], skull[16], atol=.01)
+        else:
+            assert state["personal_profile"] is None
+            assert abs(state["points_mm"][16]["xyz_cam0_mm"][0] - skull[16, 0]) > 5.
     finally:
         tracker.close()
 
@@ -270,7 +311,7 @@ def test_nir25_http_with_latest_pair(tmp_path, cli, monkeypatch):
         while time.monotonic() < deadline:
             state = request("nir25")
             assert "error" not in state, state.get("error")
-            if state["seq"]:
+            if state["tracking_state"] == "LOCKED":
                 break
             time.sleep(.05)
         assert state["seq"] > 0

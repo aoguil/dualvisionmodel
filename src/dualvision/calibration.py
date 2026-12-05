@@ -206,13 +206,73 @@ def _refine_stereo(objects, pixels0, pixels1, cameras, R, T, board_poses):
     return cv2.Rodrigues(result.x[:3])[0], result.x[3:6], rms
 
 
+def _fixed_stereo(objects, pixels0, pixels1, resolutions):
+    rms0, K0, D0, rv0, tv0 = cv2.calibrateCamera(objects, pixels0, resolutions[0], None, None)
+    rms1, K1, D1 = cv2.calibrateCamera(objects, pixels1, resolutions[1], None, None)[:3]
+    _, _, _, _, _, R, T, _, _ = cv2.stereoCalibrate(
+        objects, pixels0, pixels1, K0, D0, K1, D1, resolutions[0], flags=cv2.CALIB_FIX_INTRINSIC,
+    )
+    poses = np.column_stack((np.asarray(rv0).reshape(-1, 3), np.asarray(tv0).reshape(-1, 3)))
+    R, T, rms = _refine_stereo(objects, pixels0, pixels1, ((K0, D0), (K1, D1)), R, T, poses)
+    return rms0, rms1, K0, D0, K1, D1, R, T, rms
+
+
+def _pair_errors(objects, pixels0, pixels1, K0, D0, K1, D1, R, T):
+    errors = []
+    r01 = cv2.Rodrigues(R)[0]
+    for obj, p0, p1 in zip(objects, pixels0, pixels1):
+        ok, rb, tb = cv2.solvePnP(obj, p0, K0, D0)
+        if not ok:
+            errors.append(np.inf)
+            continue
+        rb1, tb1 = cv2.composeRT(rb, tb, r01, T.reshape(3, 1))[:2]
+        proj0 = cv2.projectPoints(obj, rb, tb, K0, D0)[0].reshape(-1, 2)
+        proj1 = cv2.projectPoints(obj, rb1, tb1, K1, D1)[0].reshape(-1, 2)
+        errors.append(max(np.sqrt(np.mean(np.sum((proj - pixels)**2, axis=1)))
+                          for proj, pixels in ((proj0, p0), (proj1, p1))))
+    return np.asarray(errors)
+
+
+def _joint_stereo(objects, pixels0, pixels1, resolution, K0, D0, K1, D1, R, T, rms):
+    fixed = K0, D0, K1, D1, R, T, rms
+    flags = (cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_PRINCIPAL_POINT
+             | cv2.CALIB_ZERO_TANGENT_DIST | cv2.CALIB_FIX_K3)
+    try:
+        refined_rms, A, da, B, db, rotation, translation, _, _ = cv2.stereoCalibrate(
+            objects, pixels0, pixels1, K0.copy(), D0.copy(), K1.copy(), D1.copy(), resolution,
+            flags=flags, criteria=(cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-8),
+        )
+    except cv2.error:
+        return fixed
+    focal_ratios = np.concatenate((A.diagonal()[:2] / K0.diagonal()[:2],
+                                  B.diagonal()[:2] / K1.diagonal()[:2]))
+    baseline = np.linalg.norm(T)
+    refined_baseline = np.linalg.norm(translation)
+    if (0 <= refined_rms < rms and np.all((focal_ratios >= .5) & (focal_ratios <= 2.))
+            and refined_baseline > 1e-6 and .5 * baseline <= refined_baseline <= 2. * baseline
+            and translation.ravel() @ T > 0
+            and all(np.isfinite(item).all() for item in (A, da, B, db, rotation, translation))
+            and np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6)
+            and np.isclose(np.linalg.det(rotation), 1., atol=1e-6)):
+        return A, da, B, db, rotation, translation.ravel(), refined_rms
+    return fixed
+
+
 def calibrate_stereo_from_pairs(
-    pairs: Iterable[StereoFramePair], board_config: Mapping | None = None, *, max_sync_delta_ms: float = 17.0,
+    pairs: Iterable[StereoFramePair], board_config: Mapping | None = None, *,
+    max_sync_delta_ms: float = 17.0, square_mm: float | None = None, marker_mm: float | None = None,
 ) -> StereoCalibration:
     """Calibrate from at least three synchronized, distinct shared board poses."""
     if not np.isfinite(max_sync_delta_ms) or max_sync_delta_ms < 0:
         raise ValueError("Invalid maximum sync delta")
-    pattern, detect = _board_detector(board_config)
+    config = DEFAULT_BOARD | dict(board_config or {})
+    if square_mm is not None:
+        if marker_mm is None and config["type"] == "charuco":
+            marker_mm = float(config["marker_mm"]) * square_mm / float(config["square_mm"])
+        config["square_mm"] = square_mm
+    if marker_mm is not None:
+        config["marker_mm"] = marker_mm
+    pattern, detect = _board_detector(config)
     objects, pixels0, pixels1 = [], [], []
     resolutions = names = None
     modes = set()
@@ -249,13 +309,22 @@ def calibrate_stereo_from_pairs(
         raise ValueError("Calibration pairs must all come from the same source mode")
 
     try:
-        rms0, K0, D0, rv0, tv0 = cv2.calibrateCamera(objects, pixels0, resolutions[0], None, None)
-        rms1, K1, D1 = cv2.calibrateCamera(objects, pixels1, resolutions[1], None, None)[:3]
-        _, _, _, _, _, R, T, _, _ = cv2.stereoCalibrate(
-            objects, pixels0, pixels1, K0, D0, K1, D1, resolutions[0], flags=cv2.CALIB_FIX_INTRINSIC,
-        )
-        board_poses = np.column_stack((np.asarray(rv0).reshape(-1, 3), np.asarray(tv0).reshape(-1, 3)))
-        R, T, stereo_rms = _refine_stereo(objects, pixels0, pixels1, ((K0, D0), (K1, D1)), R, T, board_poses)
+        rms0, rms1, K0, D0, K1, D1, R, T, stereo_rms = _fixed_stereo(
+            objects, pixels0, pixels1, resolutions)
+        if len(objects) > 6:
+            scores = _pair_errors(objects, pixels0, pixels1, K0, D0, K1, D1, R, T)
+            finite = scores[np.isfinite(scores)]
+            if len(finite) >= 6:
+                median = np.median(finite)
+                clean = scores <= max(2.5, median + 3 * np.median(np.abs(finite - median)))
+                if 6 <= clean.sum() < len(objects):
+                    objects, pixels0, pixels1 = (
+                        [data[i] for i in np.flatnonzero(clean)] for data in (objects, pixels0, pixels1)
+                    )
+                    rms0, rms1, K0, D0, K1, D1, R, T, stereo_rms = _fixed_stereo(
+                        objects, pixels0, pixels1, resolutions)
+        K0, D0, K1, D1, R, T, stereo_rms = _joint_stereo(
+            objects, pixels0, pixels1, resolutions[0], K0, D0, K1, D1, R, T, stereo_rms)
     except cv2.error as exc:
         raise ValueError(f"OpenCV could not calibrate this stereo sequence: {exc}") from exc
 
