@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "geometry.h"
 #include "json.h"
-#include "nir25_skull_template.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -30,6 +30,189 @@ static int binary_stream(nir25_session_t *session)
 static bool json_space(int byte)
 {
     return byte == ' ' || byte == '\n' || byte == '\t' || byte == '\r';
+}
+
+static bool take_json(const char **p, char token)
+{
+    while (json_space(**p))
+        ++*p;
+    if (**p != token)
+        return false;
+    ++*p;
+    return true;
+}
+
+static bool json_string(const char **p, bool *is_points_key)
+{
+    if (!take_json(p, '"'))
+        return false;
+    const char *start = *p;
+    while (**p != '"') {
+        unsigned char c = (unsigned char)**p;
+        if (c < 32)
+            return false;
+        ++*p;
+        if (c == '\\') {
+            if (**p == 'u') {
+                ++*p;
+                for (unsigned i = 0; i < 4; ++i) {
+                    if (!isxdigit((unsigned char)**p))
+                        return false;
+                    ++*p;
+                }
+            } else if (**p && strchr("\"\\/bfnrt", **p)) {
+                ++*p;
+            } else {
+                return false;
+            }
+        }
+    }
+    if (is_points_key)
+        *is_points_key = *p - start == 9 && !memcmp(start, "points_mm", 9);
+    ++*p;
+    return true;
+}
+
+static bool decimal_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static bool template_number(const char **p, double *value, bool json)
+{
+    const char *start = *p;
+    while (json ? json_space(*start) : isspace((unsigned char)*start))
+        ++start;
+    const char *q = start;
+    if (json) {
+        if (*q == '-')
+            ++q;
+        if (!decimal_digit(*q))
+            return false;
+        if (*q++ != '0')
+            while (decimal_digit(*q))
+                ++q;
+        if (*q == '.') {
+            if (!decimal_digit(*++q))
+                return false;
+            while (decimal_digit(*q))
+                ++q;
+        }
+        if (*q == 'e' || *q == 'E') {
+            ++q;
+            if (*q == '+' || *q == '-')
+                ++q;
+            if (!decimal_digit(*q))
+                return false;
+            while (decimal_digit(*q))
+                ++q;
+        }
+        if (!value) {
+            *p = q;
+            return true;
+        }
+    }
+    char *end;
+    *value = strtod(start, &end);
+    if (end == start || !isfinite(*value) || (json && end != q) ||
+        (!json && *end && !isspace((unsigned char)*end)))
+        return false;
+    *p = end;
+    return true;
+}
+
+/* Enrollment files can carry metadata alongside points_mm. */
+static bool skip_json_value(const char **p, unsigned depth)
+{
+    if (!depth)
+        return false;
+    while (json_space(**p))
+        ++*p;
+    char token = **p;
+    if (token == '"')
+        return json_string(p, NULL);
+    if (token == '{' || token == '[') {
+        ++*p;
+        char close = token == '{' ? '}' : ']';
+        if (take_json(p, close))
+            return true;
+        do {
+            if (token == '{' && (!json_string(p, NULL) || !take_json(p, ':')))
+                return false;
+            if (!skip_json_value(p, depth - 1))
+                return false;
+        } while (take_json(p, ','));
+        return take_json(p, close);
+    }
+    const char *literal = token == 't' ? "true" : token == 'f' ? "false" :
+                          token == 'n' ? "null" : NULL;
+    if (!literal)
+        return template_number(p, NULL, true);
+    size_t size = strlen(literal);
+    if (strncmp(*p, literal, size))
+        return false;
+    *p += size;
+    return true;
+}
+
+static bool parse_template_points(const char **p, double points[NIR25_SKULL_COUNT][3], bool json)
+{
+    if (json && !take_json(p, '['))
+        return false;
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+        if (json && ((i && !take_json(p, ',')) || !take_json(p, '[')))
+            return false;
+        for (unsigned j = 0; j < 3; ++j)
+            if ((json && j && !take_json(p, ',')) || !template_number(p, &points[i][j], json))
+                return false;
+        if (json && !take_json(p, ']'))
+            return false;
+    }
+    return !json || take_json(p, ']');
+}
+
+static bool parse_template(const char *p, double points[NIR25_SKULL_COUNT][3])
+{
+    if (!take_json(&p, '{')) {
+        if (!parse_template_points(&p, points, false))
+            return false;
+        while (isspace((unsigned char)*p))
+            ++p;
+        return !*p;
+    }
+    bool found = false;
+    do {
+        bool is_points_key;
+        if (!json_string(&p, &is_points_key) || !take_json(&p, ':'))
+            return false;
+        if (is_points_key) {
+            if (found || !parse_template_points(&p, points, true))
+                return false;
+            found = true;
+        } else if (!skip_json_value(&p, 16)) {
+            return false;
+        }
+    } while (take_json(&p, ','));
+    if (!found || !take_json(&p, '}'))
+        return false;
+    while (json_space(*p))
+        ++p;
+    return !*p;
+}
+
+static bool load_template(nir25_session_t *session, const char *path)
+{
+    char buffer[32768];
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    size_t size = fread(buffer, 1, sizeof(buffer), file);
+    bool complete = size < sizeof(buffer) && feof(file) && !ferror(file);
+    if (fclose(file) || !complete || memchr(buffer, '\0', size))
+        return false;
+    buffer[size] = '\0';
+    double points[NIR25_SKULL_COUNT][3];
+    return parse_template(buffer, points) && nir25_session_set_template(session, points);
 }
 
 static int json_stream(nir25_session_t *session)
@@ -121,7 +304,7 @@ static bool benchmark_frame(nir25_session_t *session, nir25_frame_input_t *in)
     for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
         vec3 xyz;
         if (i < NIR25_SKULL_COUNT) {
-            xyz = vec(nir25_skull_template[i]);
+            xyz = vec(session->skull_template_mm[i]);
             xyz.y = -xyz.y;
             xyz.z = 500 - xyz.z;
         } else {
@@ -141,13 +324,11 @@ static bool benchmark_frame(nir25_session_t *session, nir25_frame_input_t *in)
     return true;
 }
 
-static int benchmark(uint32_t iterations)
+static int benchmark(nir25_session_t *session, uint32_t iterations)
 {
-    nir25_session_t session;
-    nir25_init(&session, NULL, NULL);
     nir25_frame_input_t in;
     memset(&in, 0, sizeof(in));
-    if (!benchmark_frame(&session, &in))
+    if (!benchmark_frame(session, &in))
         return 1;
 
     uint64_t total = 0, min = UINT64_MAX, max = 0;
@@ -159,7 +340,7 @@ static int benchmark(uint32_t iterations)
         uint64_t start, end;
         if (!clock_ns(&start))
             return 1;
-        nir25_evaluate(&session, &in, &result);
+        nir25_evaluate(session, &in, &result);
         if (!clock_ns(&end) || result.safety.cutoff_laser ||
             result.safety.skull_common_count != NIR25_SKULL_COUNT)
             return 1;
@@ -182,37 +363,52 @@ static int benchmark(uint32_t iterations)
 
 static int usage(const char *program)
 {
-    fprintf(stderr, "Usage: %s [--calib file.dvsc] [--json | --binary]\n"
-                    "       %s --bench iterations\n", program, program);
+    fprintf(stderr, "Usage: %s [--calib file.dvsc] [--template path] [--json | --binary | --stream-bin]\n"
+                    "       %s --bench iterations [--template path]\n"
+                    "Template format: JSON points_mm (19 triples) or 57 whitespace-separated floats.\n",
+            program, program);
     return 2;
 }
 
 int main(int argc, char **argv)
 {
-    const char *path = NULL;
+    const char *path = NULL, *template_path = NULL;
     bool json = false, mode_set = false;
+    uint32_t iterations = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--calib") && i + 1 < argc && !path) {
             path = argv[++i];
-        } else if ((!strcmp(argv[i], "--json") || !strcmp(argv[i], "--binary")) && !mode_set) {
+        } else if (!strcmp(argv[i], "--template") && i + 1 < argc && !template_path) {
+            template_path = argv[++i];
+        } else if ((!strcmp(argv[i], "--json") || !strcmp(argv[i], "--binary") ||
+                    !strcmp(argv[i], "--stream-bin")) && !mode_set) {
             json = !strcmp(argv[i], "--json");
             mode_set = true;
-        } else if (!strcmp(argv[i], "--bench") && argc == 3) {
+        } else if (!strcmp(argv[i], "--bench") && i + 1 < argc && !iterations) {
+            const char *argument = argv[++i];
             char *end;
             errno = 0;
-            unsigned long count = strtoul(argv[2], &end, 10);
-            if (errno || argv[2][0] < '0' || argv[2][0] > '9' ||
+            unsigned long count = strtoul(argument, &end, 10);
+            if (errno || !decimal_digit(*argument) ||
                 *end || count == 0 || count > UINT32_MAX)
                 return usage(argv[0]);
-            return benchmark((uint32_t)count);
+            iterations = (uint32_t)count;
         } else {
             return usage(argv[0]);
         }
     }
 
+    if (iterations && (path || mode_set))
+        return usage(argv[0]);
     nir25_session_t session;
     nir25_calibration_t calibration;
     nir25_init(&session, NULL, NULL);
+    if (template_path && !load_template(&session, template_path)) {
+        fprintf(stderr, "Skull template failed validation: %s\n", template_path);
+        return 1;
+    }
+    if (iterations)
+        return benchmark(&session, iterations);
     /* Offline evaluator. Production drivers supply their own beam attestation
      * and enforce freshness against the local capture clock. */
     if (nir25_calibration_load(path, &calibration))

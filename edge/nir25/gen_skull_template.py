@@ -5,26 +5,21 @@ from pathlib import Path
 
 import numpy as np
 
+# Keep in sync with dualvision.nir25_live.FACE_INDICES (checked by the edge tests).
+FACE_INDICES = (362, 263, 133, 33, 6, 197, 4, 358, 129, 291, 61, 11, 175, 280, 50)
+
 
 def skull_template(path: Path) -> np.ndarray:
     with np.load(path) as mesh:
         vertices = mesh["v_template_mm"].astype(np.float64)
-        ibug = vertices[mesh["ibug68_idx"]]
         anchors = dict(zip(mesh["anchor_names"], vertices[mesh["anchor_indices"]]))
         triangles = mesh["faces"][mesh["mp468_tri_idx"]]
         surface = np.einsum("ij,ijk->ik", mesh["mp468_bary"], vertices[triangles])
 
-    # Use iBUG for the nose bridge, alar edges and lip. MP468 280/50
-    # supply the bilateral malar landmarks absent from iBUG and named anchors.
-    points = np.array([
-        anchors["left_eye_inner"], anchors["left_eye_outer"],
-        anchors["right_eye_inner"], anchors["right_eye_outer"],
-        ibug[27], ibug[28], anchors["nose_tip"], ibug[35], ibug[31],
-        anchors["mouth_left"], anchors["mouth_right"], ibug[51],
-        anchors["chin_menton"], surface[280], surface[50],
+    points = np.vstack((surface[list(FACE_INDICES)], [
         anchors["left_ear_tragus"], anchors["left_ear_helix"],
         anchors["right_ear_tragus"], anchors["right_ear_helix"],
-    ])
+    ]))
     origin = points[4]
     x = points[:2].mean(axis=0) - points[2:4].mean(axis=0)
     x /= np.linalg.norm(x)
@@ -33,10 +28,21 @@ def skull_template(path: Path) -> np.ndarray:
     y /= np.linalg.norm(y)
     z = np.cross(x, y)
     local = (points - origin) @ np.column_stack((x, y, z))
-    left, right = local[[0, 1, 7, 9, 13, 15, 16]], local[[2, 3, 8, 10, 14, 17, 18]]
+    left_indices = [0, 1, 7, 9, 13, 15, 16]
+    right_indices = [2, 3, 8, 10, 14, 17, 18]
+    mirror = np.array([-1, 1, 1])
+    for i, j in zip(left_indices, right_indices):
+        reflected = local[j] * mirror
+        if np.any(np.abs(local[i] - reflected) > 0.1):
+            local[i] = (local[i] + reflected) * 0.5
+            local[j] = local[i] * mirror
+    centerline = np.array([4, 5, 6, 11, 12])
+    local[centerline[np.abs(local[centerline, 0]) > 0.1], 0] = 0.0
+
+    left, right = local[left_indices], local[right_indices]
     assert np.isfinite(local).all() and 5 < local[6, 2] < 50
     assert (left[:, 0] > 0).all() and (right[:, 0] < 0).all()
-    np.testing.assert_allclose(left, right * [-1, 1, 1], atol=0.1)
+    np.testing.assert_allclose(left, right * mirror, atol=0.1)
     assert 65 < np.linalg.norm(local[1] - local[3]) < 115
     assert 70 < np.linalg.norm(local[12]) < 130
     assert 130 < np.linalg.norm(local[16] - local[18]) < 220

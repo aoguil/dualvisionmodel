@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from dualvision import spec_25pt as spec
+from dualvision.nir25_live import FACE_INDICES
 
 ROOT = Path(__file__).resolve().parents[2]
 EDGE = ROOT / "edge"
@@ -75,8 +76,22 @@ def test_template_reproducibility_and_anatomical_frame(skull, tmp_path):
     np.testing.assert_allclose(left, right * [-1, 1, 1], atol=0.1)
     assert 65 < np.linalg.norm(skull[1] - skull[3]) < 115
     assert 70 < np.linalg.norm(skull[12]) < 130
-    np.testing.assert_allclose(skull[:2].mean(0)[1:], skull[2:4].mean(0)[1:], atol=1e-9)
+    np.testing.assert_allclose(skull[:2].mean(0)[1:], skull[2:4].mean(0)[1:], atol=0.1)
     assert skull[12, 1] < 0 and abs(skull[12, 2]) < 1e-9
+
+    with np.load(ROOT / "assets/models/ict_head_neck_basis.npz") as mesh:
+        vertices = mesh["v_template_mm"]
+        ids = list(FACE_INDICES)
+        triangles = mesh["faces"][mesh["mp468_tri_idx"][ids]]
+        face = np.einsum("ij,ijk->ik", mesh["mp468_bary"][ids], vertices[triangles].astype(float))
+    face -= face[4].copy()
+    x = face[:2].mean(0) - face[2:4].mean(0)
+    x /= np.linalg.norm(x)
+    y = -face[12] + x * (x @ face[12])
+    y /= np.linalg.norm(y)
+    expected = face @ np.array([x, y, np.cross(x, y)]).T
+    expected[12, 0] = 0  # The ICT chin is just over the centerline tolerance.
+    np.testing.assert_allclose(skull[:15], expected, atol=0.1)
 
 
 def yaw(degrees):
@@ -253,6 +268,68 @@ def test_clean_frame_and_json_wire_interoperability(cli, stereo, points):
         finally:
             if process.poll() is None:
                 process.kill()
+
+
+@pytest.mark.parametrize("file_format", ["json", "text"])
+def test_personal_template_stream_and_bench(cli, stereo, skull, tmp_path, file_format):
+    personal = skull * [1.12, 0.85, 1.35]
+    head = personal @ (yaw(20) @ np.diag([1, -1, -1])).T + [0, 0, 500]
+    frame = hide(stereo.frame(np.vstack((head, NECK))), "cam1", [17])
+    baseline = evaluate(cli, stereo, frame)
+    assert baseline.safety.reproj_valid and baseline.safety.reproj_rmse_px > 0.5
+    template = tmp_path / "skull_template"
+    if file_format == "json":
+        template.write_text(json.dumps({
+            "schema_version": 1, "subject_id": 'test "points_mm"',
+            "points_mm": personal.tolist(), "intra_spread_mm": 0.3,
+        }, indent=2))
+    else:
+        np.savetxt(template, personal)
+
+    record = subprocess.check_output(
+        [cli, "--stream-bin", "--calib", stereo.path, "--template", template],
+        input=encode(frame),
+    )
+    result = decode(record)
+    assert result.safety.reproj_valid and result.safety.reproj_rmse_px < 0.5
+    assert result.points[17].source == Source.TEMPLATE_FILLED
+    np.testing.assert_allclose(result.points[17].xyz_cam0_mm, head[17], atol=1e-6)
+    bench = json.loads(subprocess.check_output([cli, "--template", template, "--bench", "2"]))
+    assert bench["iterations"] == 2
+
+
+def test_explicit_builtin_template_preserves_wire_output(cli, stereo, points, skull, tmp_path):
+    template = tmp_path / "builtin.txt"
+    np.savetxt(template, skull)
+    frame = hide(stereo.frame(points), "cam1", [17])
+    command = [cli, "--calib", stereo.path]
+    implicit = subprocess.check_output(command, input=encode(frame))
+    explicit = subprocess.check_output([*command, "--template", template], input=encode(frame))
+    assert explicit == implicit
+
+
+def test_malformed_personal_templates_fail_cleanly(cli, skull, tmp_path):
+    path = tmp_path / "template"
+    entries = skull.tolist()
+    collinear = np.column_stack((skull[:, 0], np.zeros((19, 2))))
+    invalid_templates = [
+        json.dumps({"points_mm": entries[:-1]}),
+        json.dumps({"points_mm": entries + [entries[0]]}),
+        json.dumps({"points_mm": [[1, 2, 3, 4], *entries[1:]]}),
+        json.dumps({"points_mm": entries}).replace('], [', '] [', 1),
+        json.dumps({"points_mm": entries}) + " trailing",
+        json.dumps({"points_mm": [[1, 2, float("nan")], *entries[1:]]}),
+        json.dumps({"points_mm": (skull * 0.1).tolist()}),
+        json.dumps({"points_mm": collinear.tolist()}),
+        " ".join(map(str, skull.flat)) + " 0",
+    ]
+    for invalid in [None, *invalid_templates]:
+        if invalid is not None:
+            path.write_text(invalid)
+        result = subprocess.run([cli, "--stream-bin", "--template", path], input=b"",
+                                capture_output=True)
+        assert result.returncode == 1 and not result.stdout
+        assert b"Skull template failed validation" in result.stderr
 
 
 @pytest.mark.parametrize("angle", [0, 66])
