@@ -21,8 +21,15 @@ from .calibration import (
 )
 from .head_cues import ProfilePoseDetector
 from .landmarks import DualViewLandmarkDetector, ViewLandmarks2D
-from .personal_skull import DEFAULT_SKULL_TEMPLATE, StereoSkullObservation, load_personal_skull
-from .spec_25pt import CutoffReason, PointSource, TargetId
+from .personal_skull import (
+    DEFAULT_SKULL_TEMPLATE, StereoSkullObservation, load_personal_skull,
+    select_active_personal_skull,
+)
+from .spec_25pt import CutoffReason, GuidanceFlag, PointSource, TargetId
+try:
+    from .face_identity import FaceIdentityMatcher
+except ImportError:
+    FaceIdentityMatcher = None  # type: ignore[assignment,misc]
 
 NATIVE_SIZES = ((2880, 1616), (1920, 1080))
 # Map MediaPipe 468 indices to anatomical P0-P14:
@@ -242,11 +249,22 @@ class Nir25LiveTracker:
         else:
             self.calibration = nominal_calibration()
             self.calibration_mode = "nominal_preview"
+        self._calibration_path = path
+        self._profiles_root = path.parent
         self.baseline_mm = self.calibration.baseline_mm
         self.personal_profile = None
         self.skull_template = DEFAULT_SKULL_TEMPLATE
         self.filter_reset_epoch = 0
         self._executable = executable or ROOT / "artifacts/edge_build/host/rv1126b_nir25_cli"
+        self._faceid_auto = True
+        self._last_faceid: dict | None = None
+        self._last_head_pose_angles: tuple[float, float, float] | None = None
+        self._faceid_matcher = None
+        if FaceIdentityMatcher is not None and (self._profiles_root / "profiles").is_dir():
+            try:
+                self._faceid_matcher = FaceIdentityMatcher(self._profiles_root)
+            except Exception:
+                self._faceid_matcher = None
         self.face = face
         self.pose = pose
         self._own_face = face is None
@@ -307,11 +325,52 @@ class Nir25LiveTracker:
             frames_used=profile["frames_used"],
             template_path=str(template_path),
         )
-        if profile.get("method") == "stereo_2d_ba" or profile.get("fit_rmse_px") is not None:
+        if profile.get("method") in ("stereo_2d_ba", "multiview_2d_ba") or profile.get("fit_rmse_px") is not None:
             info["method"] = profile.get("method", "stereo_2d_ba")
             info["fit_rmse_px"] = profile.get("fit_rmse_px")
             info["calib_sig"] = profile.get("calib_sig", "")
+        for key in ("bins_filled", "max_yaw_deg", "side_anchors_calibrated"):
+            if key in profile:
+                info[key] = profile[key]
         return info
+
+    def set_faceid_auto(self, enabled: bool) -> None:
+        self._faceid_auto = bool(enabled)
+        if self._faceid_matcher is not None:
+            self._faceid_matcher.auto_recognize = self._faceid_auto
+
+    def reload_faceid_gallery(self) -> None:
+        if FaceIdentityMatcher is None:
+            return
+        if self._faceid_matcher is None and (self._profiles_root / "profiles").is_dir():
+            try:
+                self._faceid_matcher = FaceIdentityMatcher(self._profiles_root)
+                self._faceid_matcher.auto_recognize = self._faceid_auto
+            except Exception:
+                self._faceid_matcher = None
+        elif self._faceid_matcher is not None:
+            try:
+                self._faceid_matcher.reload_gallery()
+            except Exception:
+                pass
+
+    def _estimate_monocular_pose(self, view: _View) -> tuple[float, float, float] | None:
+        mask = (view.confidence[:15] >= .48) & np.isfinite(view.points[:15]).all(axis=1)
+        if int(mask.sum()) < 6:
+            return None
+        cam = self.calibration.cam0
+        uv = (view.points[:15][mask] * cam.resolution).astype(np.float64)
+        obj = np.asarray(self.skull_template[:15][mask], dtype=np.float64)
+        ok, rvec, _ = cv2.solvePnP(obj, uv, cam.K, cam.dist_coeffs, flags=cv2.SOLVEPNP_EPNP)
+        if not ok or not np.isfinite(rvec).all():
+            return None
+        R_mat = cv2.Rodrigues(rvec)[0]
+        yaw = float(np.degrees(np.arctan2(R_mat[0, 2], -R_mat[2, 2])))
+        pitch = float(np.degrees(np.arcsin(np.clip(-R_mat[1, 2], -1.0, 1.0))))
+        roll = float(np.degrees(np.arctan2(R_mat[1, 0], R_mat[1, 1])))
+        if not np.isfinite((yaw, pitch, roll)).all():
+            return None
+        return yaw, pitch, roll
 
     def reload_template(self, template_path: str | Path | None) -> bool:
         """Hot-reload only the NI25 C evaluator with a new personal skull template."""
@@ -533,9 +592,12 @@ class Nir25LiveTracker:
             w_ear = float(pose.confidence.get(name, 0.))
             if ear is not None and np.isfinite(ear).all() and w_ear >= 0.90:
                 points[i] = 0.45 * np.asarray(ear, dtype=np.float64) + 0.55 * face.points_px[brow]
-                # Keep visual sideburn confidence < 0.48 so it renders cleanly without distorting
-                # the 15-point rigid facial skull Sim3 fit (core.c template-fills 3D ears when RMSE<=4px).
-                confidence[i] = 0.42
+                # Elevate near-side tragus confidence only when a personal multi-view template is
+                # active and the near cheek is clearly exposed, keeping generic tracking untouched.
+                near_side_turn = bool(
+                    self.personal_profile is not None and d_opp > 1.0 and d_self >= 1.35 * d_opp
+                )
+                confidence[i] = 0.60 if near_side_turn else 0.42
             else:
                 points[i] = face.points_px[brow]
                 confidence[i] = 0.35
@@ -548,6 +610,39 @@ class Nir25LiveTracker:
         p = obs.points * obs.size
         required = [0, 1, 2, 3, 4, 9, 10, 12]
         if not np.all(obs.confidence[required] >= .48):
+            # Wide-yaw half-face branch (ONLY when a validated personal 3D template is active):
+            # allow complete near-side eye + nasion/nose/chin + >= 6 total visible skull anchors.
+            if self.personal_profile is not None:
+                left_eye_ok = bool(np.all(obs.confidence[[0, 1]] >= .48))
+                right_eye_ok = bool(np.all(obs.confidence[[2, 3]] >= .48))
+                mid_ok = bool(np.all(obs.confidence[[4, 6, 12]] >= .48))
+                vis_count = int(np.sum(obs.confidence[:19] >= .48))
+                if (left_eye_ok or right_eye_ok) and mid_ok and vis_count >= 6:
+                    height = float(np.linalg.norm(p[4] - p[12]))
+                    if height < 2.0:
+                        return None, False, True
+                    eye_c = p[0:2].mean(axis=0) if left_eye_ok else p[2:4].mean(axis=0)
+                    if (eye_c[1] >= p[12, 1]):
+                        return None, False, True
+                    pseudo_span = 0.58 * height
+                    ratios = np.array([
+                        float(np.linalg.norm(p[0] - p[1])) / pseudo_span if left_eye_ok else np.nan,
+                        float(np.linalg.norm(p[2] - p[3])) / pseudo_span if right_eye_ok else np.nan,
+                        height / pseudo_span,
+                        np.nan,
+                        np.nan,
+                    ])
+                    vis_idx = np.flatnonzero(obs.confidence[:15] >= .48)
+                    current = _FaceMetrics(pseudo_span, p[vis_idx].mean(axis=0), ratios)
+                    previous = self.previous_metrics[view]
+                    if previous is None or self.tracking_state in ("WAITING", "OCCLUDED_SAFE_STOP"):
+                        return current, True, False
+                    scale = pseudo_span / previous.eye_distance
+                    if not .75 <= scale <= 1.30:
+                        return current, False, True
+                    limit = max(.30 * pseudo_span, 20.0)
+                    ok = (abs(scale - 1.) <= .20 and np.linalg.norm(current.centroid - previous.centroid) <= limit)
+                    return current, bool(ok), False
             return None, False, False
         eye_axis = p[:2].mean(axis=0) - p[2:4].mean(axis=0)
         distance = np.linalg.norm(eye_axis)
@@ -886,6 +981,9 @@ class Nir25LiveTracker:
         if not scale_lo <= scale <= scale_hi:
             return None, None, False, ("JUMP" if enrolled else "SOFT_3D")
         yaw = np.degrees(np.arctan2(rotation[2, 0], -rotation[2, 2]))
+        pitch = float(np.degrees(np.arcsin(np.clip(-rotation[2, 1], -1.0, 1.0))))
+        roll = float(np.degrees(np.arctan2(rotation[0, 1], rotation[1, 1])))
+        self._last_head_pose_angles = (float(yaw), pitch, roll)
         current = _Geometry(xyz, sources, fit[:15].mean(axis=0), scale, normal, target_id, ts)
         anchors = TARGET_ANCHORS[target_id]
         if rmse <= 4.0:
@@ -925,8 +1023,18 @@ class Nir25LiveTracker:
                 if old.normal @ normal < np.cos(np.deg2rad(15.)):
                     return None, None, False, "JUMP"
         ipd = np.linalg.norm([lx-rx, ly-ry, lz-rz])
-        eyes_observed = mask[:4].all()
-        max_eye_dz = 28.0 if rmse <= 4.0 else 42.0
+        if enrolled and rmse <= 4.0 and count >= 6:
+            # Validated personal 3D template: scale eye-depth allowance physically with |yaw|,
+            # and allow single directly-observed near eye when C99 projects the occluded far eye
+            # with expanded safety margin (GuidanceFlag.PROFILE_MODEL_EYE).
+            max_eye_dz = float(ipd * np.sin(np.deg2rad(min(abs(yaw) + 15.0, 80.0))) + 18.0)
+            eyes_observed = bool(
+                mask[:4].all()
+                or (abs(yaw) >= 20.0 and (mask[0:2].all() or mask[2:4].all()))
+            )
+        else:
+            max_eye_dz = 28.0 if rmse <= 4.0 else 42.0
+            eyes_observed = bool(mask[:4].all())
         eyes_ok = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and abs(lz-rz) <= max_eye_dz)
         # A rigid side turn can fail only the eye-depth gate. Preserve its yaw
         # evidence for the diagnostic, while withholding target and eye geometry.
@@ -1108,6 +1216,7 @@ class Nir25LiveTracker:
         clean = False
         soft_3d = False
         captured_skull_obs = False
+        self._last_head_pose_angles = None
         count = flags = reasons = 0
         rmse = radius = incidence = None
         eyes = []
@@ -1146,11 +1255,13 @@ class Nir25LiveTracker:
             soft_3d = (not clean) and (not steep_turn) and (reject_kind in (None, "SOFT_3D"))
             hard_errors = (CutoffReason.INVALID_TIMESTAMP | CutoffReason.INVALID_INPUT
                            | CutoffReason.NONFINITE_INPUT | CutoffReason.INVALID_CALIBRATION)
-            valid_2d = (
-                (views[0].confidence[:19] >= .48) & (views[1].confidence[:19] >= .48)
-                & (views[0].glare[:19] > 0) & (views[1].glare[:19] > 0)
-            )
-            if (clean or soft_3d) and not (reasons & hard_errors) and int(valid_2d[:15].sum()) >= 10:
+            vis0 = (views[0].confidence[:19] >= .48) & (views[0].glare[:19] > 0)
+            vis1 = (views[1].confidence[:19] >= .48) & (views[1].glare[:19] > 0)
+            valid_2d = vis0 & vis1
+            pose_est = self._last_head_pose_angles or self._estimate_monocular_pose(views[0])
+            obs_yaw = pose_est[0] if pose_est is not None else yaw
+            obs_pitch = pose_est[1] if pose_est is not None else None
+            if (clean or soft_3d) and not (reasons & hard_errors) and int(valid_2d[:19].sum()) >= 6:
                 tri_mask = sources[:19] == PointSource.TRIANGULATED
                 xyz_obs = np.where(tri_mask[:, None], xyz[:19], np.nan)
                 self.last_skull_observation = StereoSkullObservation(
@@ -1163,7 +1274,10 @@ class Nir25LiveTracker:
                     conf1=views[1].confidence[:19].copy(),
                     xyz_3d=xyz_obs.copy(),
                     triangulated_mask=tri_mask.copy(),
-                    yaw_deg=yaw,
+                    yaw_deg=obs_yaw,
+                    pitch_deg=obs_pitch,
+                    vis0_mask=vis0.copy(),
+                    vis1_mask=vis1.copy(),
                 )
                 captured_skull_obs = True
             if clean:
@@ -1232,6 +1346,75 @@ class Nir25LiveTracker:
             reason_names.append(reason)
         if 4 <= count < 8:
             reason_names.append("INSUFFICIENT_ARMED_ANCHORS")
+        # Live Head Pose HUD summary (3D SE(3) when available, else monocular cam0 PnP fallback)
+        pose_angles = self._last_head_pose_angles
+        if pose_angles is None and views[0].face.detected:
+            pose_angles = self._estimate_monocular_pose(views[0])
+        yaw_deg = round(float(pose_angles[0]), 1) if pose_angles is not None else None
+        pitch_deg = round(float(pose_angles[1]), 1) if pose_angles is not None else None
+        roll_deg = round(float(pose_angles[2]), 1) if pose_angles is not None else None
+        eye_margin_expanded = bool(flags & int(GuidanceFlag.PROFILE_MODEL_EYE))
+        is_wide_yaw = bool(
+            eye_margin_expanded
+            or (self.personal_profile is not None and yaw_deg is not None and abs(yaw_deg) >= 25.0)
+        )
+        profile_side = (
+            ("LEFT" if yaw_deg > 0 else "RIGHT")
+            if (is_wide_yaw and yaw_deg is not None and abs(yaw_deg) >= 15.0)
+            else None
+        )
+        head_pose = dict(
+            yaw_deg=yaw_deg,
+            pitch_deg=pitch_deg,
+            roll_deg=roll_deg,
+            pose_mode=("PROFILE_WIDE_YAW" if is_wide_yaw else "FRONTAL_FULL"),
+            profile_side=profile_side,
+            eye_margin_expanded=eye_margin_expanded,
+        )
+
+        # Offline FaceID auto-recognition (fail-closed, zero overhead when no gallery enrolled)
+        faceid_payload = None
+        if self._faceid_matcher is not None:
+            active_sid = self.personal_profile["subject_id"] if self.personal_profile else None
+            self._faceid_matcher.active_subject_id = active_sid
+            if self._faceid_auto and views[0].face.detected and getattr(self._faceid_matcher, "_gallery", None):
+                try:
+                    pts15 = (views[0].points[:15] * views[0].size).astype(np.float64)
+                    vmask15 = views[0].confidence[:15] >= .48
+                    xyz15 = (
+                        self.last_skull_observation.xyz_3d[:15]
+                        if self.last_skull_observation is not None
+                        else None
+                    )
+                    fid = self._faceid_matcher.observe(
+                        image0, pts15, vmask15,
+                        timestamp=ts,
+                        yaw_deg=float(yaw_deg or 0.0),
+                        xyz_3d=xyz15,
+                    )
+                    if fid.should_switch and fid.recommended_subject_id and fid.recommended_subject_id != active_sid:
+                        tpl = self._profiles_root / "profiles" / fid.recommended_subject_id / "skull_template.json"
+                        if tpl.is_file():
+                            try:
+                                select_active_personal_skull(self._profiles_root, fid.recommended_subject_id)
+                            except Exception:
+                                pass
+                            self.reload_template(tpl)
+                    elif fid.should_unload and self.personal_profile is not None:
+                        self.reload_template(None)
+                    faceid_payload = fid.to_dict()
+                    self._last_faceid = faceid_payload
+                except Exception:
+                    faceid_payload = self._last_faceid
+            else:
+                faceid_payload = dict(
+                    enabled=self._faceid_auto,
+                    state=("MANUAL" if (not self._faceid_auto and active_sid) else "IDLE"),
+                    matched_subject_id=None,
+                    confidence=0.0,
+                    active_subject_id=active_sid,
+                )
+
         now = time.monotonic()
         interval = now - (self.previous_publish if self.previous_publish is not None else start)
         self.previous_publish = now
@@ -1240,6 +1423,7 @@ class Nir25LiveTracker:
             latency_ms=round((now-received_at)*1000, 1), sync_delta_ms=abs(t0-t1)/1000,
             calibration_mode=self.calibration_mode, target_id=int(target_id), baseline_mm=self.baseline_mm,
             calib_sig=self.calib_sig, personal_profile=self.personal_profile,
+            head_pose=head_pose, faceid=faceid_payload,
             tracking_state=self.tracking_state, occlusion_reason=reason,
             cam0_occluded=blocked[0], cam1_occluded=blocked[1],
             cam0_face_ok=not blocked[0], cam1_face_ok=not blocked[1],

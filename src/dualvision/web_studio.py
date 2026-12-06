@@ -1958,38 +1958,55 @@ class StudioSession:
             "confidence": None,
         }
 
-    def _save_faceid_exemplars(self, subject_id: str, frames_bgr: list[np.ndarray]) -> bool:
+    def _save_faceid_exemplars(
+        self,
+        subject_id: str,
+        frames_bgr: list[np.ndarray],
+        observations: list[StereoSkullObservation] | None = None,
+    ) -> bool:
         if _face_identity_mod is None or not frames_bgr:
             return False
         root = self.profiles_dir.parent
-        for fn_name in ("enroll_face_identity", "save_face_exemplars", "enroll_subject"):
-            fn = getattr(_face_identity_mod, fn_name, None)
-            if not callable(fn):
-                continue
-            try:
-                sig = inspect.signature(fn).parameters
-                kwargs: dict[str, Any] = {}
-                if "subject_id" in sig:
-                    kwargs["subject_id"] = subject_id
-                if "output_root" in sig:
-                    kwargs["output_root"] = root
-                elif "captures_dir" in sig:
-                    kwargs["captures_dir"] = root
-                elif "profiles_dir" in sig:
-                    kwargs["profiles_dir"] = self.profiles_dir
-                fn(frames_bgr, **kwargs)
-                return True
-            except Exception:
-                continue
+        enroll_fn = getattr(_face_identity_mod, "enroll_face_identity", None)
+        sample_cls = getattr(_face_identity_mod, "FaceIdentitySample", None)
+        if callable(enroll_fn) and sample_cls is not None and observations:
+            samples = []
+            calib, _ = self._load_measured_calibration()
+            native_w = float(calib.cam0.resolution[0]) if calib is not None else 2880.0
+            native_h = float(calib.cam0.resolution[1]) if calib is not None else 1616.0
+            for obs, img in zip(observations, frames_bgr):
+                if img is None or getattr(img, "size", 0) == 0:
+                    continue
+                ih, iw = img.shape[:2]
+                pts15 = np.asarray(obs.obs0_px[:15], dtype=np.float64).copy()
+                pts15[:, 0] *= iw / max(native_w, 1.0)
+                pts15[:, 1] *= ih / max(native_h, 1.0)
+                vmask15 = np.asarray(obs.valid_mask[:15], dtype=bool)
+                xyz15 = np.asarray(obs.xyz_3d[:15], dtype=np.float64) if obs.xyz_3d is not None else None
+                samples.append(sample_cls(
+                    image_bgr=img,
+                    points_15_px=pts15,
+                    valid_mask=vmask15,
+                    yaw_deg=float(obs.yaw_deg or 0.0),
+                    xyz_3d=xyz15,
+                ))
+            if samples:
+                try:
+                    enroll_fn(subject_id, samples, root)
+                    if self._nir25_tracker is not None and hasattr(self._nir25_tracker, "reload_faceid_gallery"):
+                        self._nir25_tracker.reload_faceid_gallery()
+                    return True
+                except Exception:
+                    return False
         return False
 
     def _select_active_profile_disk(self, subject_id: str | None) -> dict[str, Any] | None:
         root = self.profiles_dir.parent
-        if select_active_personal_skull is not None:
-            return select_active_personal_skull(root, subject_id)
         if subject_id is None:
             clear_active_personal_skull(root)
             return None
+        if select_active_personal_skull is not None:
+            return select_active_personal_skull(root, subject_id)
         sid = _validate_subject_id(subject_id)
         tpl_path = self.profiles_dir / sid / "skull_template.json"
         if not tpl_path.is_file():
@@ -2204,7 +2221,11 @@ class StudioSession:
             else:
                 yaw_live = None
                 pitch_live = None
-        if not isinstance(state, dict) or state.get("tracking_state") != "LOCKED":
+        if (
+            not isinstance(state, dict)
+            or not (state.get("cam0_face_ok") and state.get("cam1_face_ok"))
+            or state.get("tracking_state") in ("OCCLUDED_SAFE_STOP", "TRANSIENT_HOLD")
+        ):
             return False
         if tracker is None or not hasattr(tracker, "snapshot_skull_observation"):
             return False
@@ -2262,6 +2283,8 @@ class StudioSession:
             }
             if "bins_by_name" in sig:
                 mv_kwargs["bins_by_name"] = bins_by_name
+            if "require_profile_bins" in sig:
+                mv_kwargs["require_profile_bins"] = not force_partial
             res = enroll_personal_skull_multiview_ba(all_obs, calib, **mv_kwargs)
         else:
             res = enroll_personal_skull_stereo_ba(
@@ -2312,7 +2335,7 @@ class StudioSession:
             except Exception:
                 pass
 
-        self._save_faceid_exemplars(sid, all_frames)
+        self._save_faceid_exemplars(sid, all_frames, all_obs)
         self._invalidate_nir25_template()
 
         with self._enroll_lock:

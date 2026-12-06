@@ -783,6 +783,11 @@ def _make_synthetic_skull_obs(
     p0_uv, _ = cv2.projectPoints(c0, zero3, zero3, calib.cam0.K, calib.cam0.dist_coeffs)
     p1_uv, _ = cv2.projectPoints(c1, zero3, zero3, calib.cam1.K, calib.cam1.dist_coeffs)
     valid15 = np.arange(19) < 15
+    if abs(yaw_deg) >= 20.0:
+        # Side profile exposes only the near-side ear (tragus + upper helix); the far ear stays occluded.
+        near = 15 if c0[15, 2] < c0[17, 2] else 17
+        valid15 = valid15.copy()
+        valid15[[near, near + 1]] = True
     return StereoSkullObservation(
         seq=seq,
         timestamp=ts,
