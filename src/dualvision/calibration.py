@@ -206,9 +206,30 @@ def _refine_stereo(objects, pixels0, pixels1, cameras, R, T, board_poses):
     return cv2.Rodrigues(result.x[:3])[0], result.x[3:6], rms
 
 
+def _calibrate_mono_safe(objects, pixels, resolution):
+    """Calibrate single camera with k3=0 & zero tangent; clamp principal point if planar board drifts it."""
+    w, h = resolution
+    base_flags = cv2.CALIB_ZERO_TANGENT_DIST | cv2.CALIB_FIX_K3
+    rms, K, D, rvs, tvs = cv2.calibrateCamera(objects, pixels, resolution, None, None, flags=base_flags)
+    cx_err = abs(float(K[0, 2]) - (w - 1) * 0.5) / max(w, 1)
+    cy_err = abs(float(K[1, 2]) - (h - 1) * 0.5) / max(h, 1)
+    if cx_err > 0.05 or cy_err > 0.05:
+        k_init = np.array(
+            [[float(K[0, 0]), 0.0, (w - 1) * 0.5],
+             [0.0, float(K[1, 1]), (h - 1) * 0.5],
+             [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        rms, K, D, rvs, tvs = cv2.calibrateCamera(
+            objects, pixels, resolution, k_init, np.zeros(5, dtype=np.float64),
+            flags=cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_PRINCIPAL_POINT | base_flags,
+        )
+    return rms, K, D, rvs, tvs
+
+
 def _fixed_stereo(objects, pixels0, pixels1, resolutions):
-    rms0, K0, D0, rv0, tv0 = cv2.calibrateCamera(objects, pixels0, resolutions[0], None, None)
-    rms1, K1, D1 = cv2.calibrateCamera(objects, pixels1, resolutions[1], None, None)[:3]
+    rms0, K0, D0, rv0, tv0 = _calibrate_mono_safe(objects, pixels0, resolutions[0])
+    rms1, K1, D1 = _calibrate_mono_safe(objects, pixels1, resolutions[1])[:3]
     _, _, _, _, _, R, T, _, _ = cv2.stereoCalibrate(
         objects, pixels0, pixels1, K0, D0, K1, D1, resolutions[0], flags=cv2.CALIB_FIX_INTRINSIC,
     )
