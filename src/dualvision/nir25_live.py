@@ -141,8 +141,8 @@ def _glare(image, points, confidence):
             # Suppress genuine red/NIR LED glare (strong R channel dominance) or severe R-channel clip
             # without false-triggering on single specular pixels or bright neutral white indoor lighting.
             red_glare = (r_f >= 235.0) & ((r_f - gb_max) >= 40.0)
-            hard_clip_frac = float(np.mean(r_f >= 253.0))
-            if np.any(red_glare) or hard_clip_frac >= 0.5:
+            hard_clip_red = float(np.mean((r_f >= 253.0) & ((r_f - gb_max) >= 15.0)))
+            if np.any(red_glare) or hard_clip_red >= 0.5:
                 weights[i] = 0.0
         return weights
     try:
@@ -718,18 +718,30 @@ class Nir25LiveTracker:
         old = self.previous_geometry
         if old is not None and self.tracking_state != "OCCLUDED_SAFE_STOP":
             dt = ts - old.timestamp
-            if (dt <= 0 or np.linalg.norm(current.centroid - old.centroid) > min(230. * dt, 15.)
-                    or abs(scale / old.scale - 1.) > .05):
+            if dt <= 0:
+                return None, None, False
+            # Separate transverse (XY, ~0.29 mm/px) from noisy stereo depth (Z, ~3.87 mm/px at B=44 mm)
+            d_cent = current.centroid - old.centroid
+            xy_jump = float(np.hypot(d_cent[0], d_cent[1]))
+            z_jump = abs(float(d_cent[2]))
+            xy_limit = min(230. * dt, 15.)
+            z_limit = max(45.0, xy_limit * 3.0)
+            scale_limit = .05 if rmse <= 4.0 else .14
+            if xy_jump > xy_limit or z_jump > z_limit or abs(scale / old.scale - 1.) > scale_limit:
                 return None, None, False
             common = [i for i in anchors if sources[i] and old.sources[i]]
-            if common and np.any(np.linalg.norm(xyz[common] - old.xyz[common], axis=1) > 12.):
-                return None, None, False
-            if old.target_id == target_id and np.any(old.normal) and np.any(normal):
+            if common:
+                d_anc = xyz[common] - old.xyz[common]
+                anc_xy = np.hypot(d_anc[:, 0], d_anc[:, 1])
+                anc_z = np.abs(d_anc[:, 2])
+                if np.any(anc_xy > 12.) or np.any(anc_z > (25. if rmse <= 4.0 else 48.)):
+                    return None, None, False
+            if rmse <= 4.0 and old.target_id == target_id and np.any(old.normal) and np.any(normal):
                 if old.normal @ normal < np.cos(np.deg2rad(15.)):
                     return None, None, False
         ipd = np.linalg.norm([lx-rx, ly-ry, lz-rz])
         eyes_observed = mask[:4].all()
-        max_eye_dz = 15.0 if rmse <= 4.0 else 28.0
+        max_eye_dz = 28.0 if rmse <= 4.0 else 42.0
         eyes_ok = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and abs(lz-rz) <= max_eye_dz)
         # A rigid side turn can fail only the eye-depth gate. Preserve its yaw
         # evidence for the diagnostic, while withholding target and eye geometry.
@@ -943,6 +955,10 @@ class Nir25LiveTracker:
             incidence = incidence_angle if incidence_valid else None
             self._record_profile_evidence(geometry, yaw, metrics, ts)
             clean = geometry is not None and eyes_ok
+            soft_eye_gap = (
+                geometry is not None and not eyes_ok and not self._steep_profile(ts)
+                and count >= 6
+            )
             if clean:
                 self.absent_since = None
                 self._accept(views, metrics, geometry)
@@ -954,6 +970,21 @@ class Nir25LiveTracker:
                             solutions[i] = dict(xyz_cam0_mm=filtered.tolist(), source=PointSource(source).name)
                     eyes = [self.spatial_filters[25+i].update(eye, ts)
                             for i, eye in enumerate(((lx, ly, lz), (rx, ry, rz)))]
+            elif soft_eye_gap:
+                # Tier-1 visual continuity: both 2D faces & 3D skull are steady; only 1 eye canthus
+                # dropped for a frame (e.g. glasses/glare). Keep LIVE 25-pt dots & enrollment snapshot
+                # without blanking or thrashing filter_reset_epoch, while keeping laser/target cut off!
+                self.absent_since = None
+                self.rois = [view.roi for view in views]
+                self.previous_metrics = metrics
+                if count >= 8:
+                    self.last_clean_skull_3d = (
+                        geometry.xyz[:19].copy(), geometry.sources[:19] == PointSource.TRIANGULATED
+                    )
+                for i, source in enumerate(sources):
+                    if source:
+                        filtered = self.spatial_filters[i].update(xyz[i], ts)
+                        solutions[i] = dict(xyz_cam0_mm=filtered.tolist(), source=PointSource(source).name)
             else:
                 reason = ("STEEP_PROFILE_TURN" if geometry is not None and self._steep_profile(ts)
                           else "TRACKING_JUMP_REJECTED")
@@ -961,14 +992,15 @@ class Nir25LiveTracker:
 
         if (self.tracking_state == "TRANSIENT_HOLD" and ts - self.hold_time > .130):
             self.tracking_state = "OCCLUDED_SAFE_STOP"
-        if not clean:
+        if not clean and not (not any(blocked) and count >= 6 and reason is None):
             head_evidence = any(any(name in view.pose.points_px for name in PROFILE_POINTS.values())
                                 for view in views)
             self._reject(ts, blocked, strong, all(lost), head_evidence)
         if self.tracking_state == "WAITING" and reason != "STEEP_PROFILE_TURN":
             reason = None
         valid = bool(valid and clean and self.tracking_state == "LOCKED")
-        overlays = self._overlays(views, solutions, eyes, radius, valid, center, normal, clean, blocked, ts)
+        overlays = self._overlays(views, solutions, eyes, radius, valid, center, normal,
+                                  clean or (not any(blocked) and count >= 6), blocked, ts)
         measured = self.calibration_mode == "measured"
         dimensions = self.calibration.cam0.resolution, self.calibration.cam1.resolution
         calibration_valid = measured and tuple(map(tuple, native_sizes or dimensions)) == dimensions

@@ -4125,21 +4125,23 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       var tState = nirState.tracking_state || "LOCKED";
       var safety = nirState.safety || {};
 
-      // BLANK mode: 0 dots, 0 lines, 0 target, 0 eye spheres (+ badge only when actively occluded)
+      // BLANK mode: 0 dots, 0 lines, 0 target, 0 eye spheres (+ accurate dark-pill badge on active stop)
       if (renderMode === "BLANK") {
         nirDisplay[view] = [];
         if (tState === "OCCLUDED_SAFE_STOP") {
+          var occR = nirState.occlusion_reason || "";
+          var isJumpOnly = occR === "TRACKING_JUMP_REJECTED";
           ctx.save();
           ctx.font = '600 11px "PingFang SC", sans-serif';
-          var bTxt = "镜头被遮挡 · 已清空";
+          var bTxt = isJumpOnly ? "信号抖动 · 重锁中" : "镜头被遮挡 · 已清空";
           var bw = ctx.measureText(bTxt).width + 14;
           var bx = Math.max(8, w - bw - 8), by = h - 30;
-          ctx.fillStyle = "rgba(251, 113, 133, 0.22)";
-          ctx.strokeStyle = "rgba(251, 113, 133, 0.65)";
-          ctx.lineWidth = 1;
+          ctx.fillStyle = "rgba(15, 23, 42, 0.86)";
+          ctx.strokeStyle = isJumpOnly ? "rgba(251, 191, 36, 0.85)" : "rgba(251, 113, 133, 0.85)";
+          ctx.lineWidth = 1.2;
           ctx.fillRect(bx, by, bw, 22);
           ctx.strokeRect(bx, by, bw, 22);
-          ctx.fillStyle = "#ffe4e6";
+          ctx.fillStyle = isJumpOnly ? "#fde68a" : "#ffe4e6";
           ctx.fillText(bTxt, bx + 7, by + 15);
           ctx.restore();
         }
@@ -4193,7 +4195,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       var compactFace = faceW < 140;
       var anyOccluded = !!(nirState.cam0_occluded || nirState.cam1_occluded);
       var isLockedLive = (tState === "LOCKED") && !anyOccluded;
-      var viewAlpha = isLockedLive ? 1.0 : 0.55;
+      var viewAlpha = isLockedLive ? 1.0 : (anyOccluded ? 0.65 : 0.88);
 
       // Eye safety spheres (Honest rendering: solid cyan ONLY when cutoff_laser === false && LOCKED; dashed amber "未验证" when cutoff_laser === true)
       var intruded = ((safety.cutoff_reasons) || 0) & 1;
@@ -4237,13 +4239,18 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
       }
 
-      // Skeleton edges
-      ctx.lineWidth = compactFace ? 1.0 : 1.25;
+      // High-contrast skeleton edges (dark halo under-stroke so lines stay crisp on bright skin)
+      var edgeW = compactFace ? 1.2 : 1.5;
       EDGES.forEach(function (e) {
         var a = screenPts[e[0]], b = screenPts[e[1]];
         if (!a || !b) return;
+        ctx.strokeStyle = "rgba(15, 23, 42, 0.80)";
+        ctx.lineWidth = edgeW + 2.0;
+        ctx.globalAlpha = 0.65 * viewAlpha;
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
         ctx.strokeStyle = groupColor(e[0]);
-        ctx.globalAlpha = 0.45 * viewAlpha;
+        ctx.lineWidth = edgeW;
+        ctx.globalAlpha = 0.85 * viewAlpha;
         ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
       });
       ctx.globalAlpha = viewAlpha;
@@ -4272,22 +4279,32 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         return false;
       };
-      var baseR = compactFace ? 2.2 : 3.2;
+      var baseR = compactFace ? 2.8 : 3.6;
       for (var j = 0; j < 25; j++) {
         var sp = screenPts[j], raw = ov.points[j];
         if (!sp || !raw) continue;
         var col = groupColor(j);
         var hl = j === hoveredIdx;
         ctx.globalAlpha = hl ? 1.0 : viewAlpha;
-        ctx.fillStyle = col; ctx.strokeStyle = col;
-        ctx.lineWidth = hl ? 2.2 : 1.5;
+        var dotR = hl ? 6.5 : (raw.source === "TEMPLATE_FILLED" ? baseR + 1.2 : baseR);
         ctx.beginPath();
-        ctx.arc(sp[0], sp[1], hl ? 6.5 : (raw.source === "TEMPLATE_FILLED" ? baseR + 1.2 : baseR), 0, Math.PI * 2);
+        ctx.arc(sp[0], sp[1], dotR, 0, Math.PI * 2);
         if (raw.source === "TEMPLATE_FILLED") {
+          ctx.strokeStyle = "rgba(15, 23, 42, 0.85)";
+          ctx.lineWidth = 3.2;
+          ctx.stroke();
+          ctx.strokeStyle = col;
+          ctx.lineWidth = hl ? 2.2 : 1.6;
           ctx.setLineDash([2.5, 2]); ctx.stroke(); ctx.setLineDash([]);
         } else {
+          ctx.fillStyle = col;
           ctx.fill();
+          ctx.strokeStyle = "rgba(15, 23, 42, 0.90)";
+          ctx.lineWidth = hl ? 2.4 : 1.6;
+          ctx.stroke();
         }
+        ctx.fillStyle = col; ctx.strokeStyle = col;
+        ctx.lineWidth = hl ? 2.2 : 1.5;
         if (hl) {
           ctx.beginPath(); ctx.arc(sp[0], sp[1], 11, 0, Math.PI * 2); ctx.stroke();
         }
