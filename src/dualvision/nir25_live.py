@@ -21,7 +21,7 @@ from .calibration import (
 )
 from .head_cues import ProfilePoseDetector
 from .landmarks import DualViewLandmarkDetector, ViewLandmarks2D
-from .personal_skull import DEFAULT_SKULL_TEMPLATE, load_personal_skull
+from .personal_skull import DEFAULT_SKULL_TEMPLATE, StereoSkullObservation, load_personal_skull
 from .spec_25pt import CutoffReason, PointSource, TargetId
 
 NATIVE_SIZES = ((2880, 1616), (1920, 1080))
@@ -246,6 +246,7 @@ class Nir25LiveTracker:
         self.personal_profile = None
         self.skull_template = DEFAULT_SKULL_TEMPLATE
         self.filter_reset_epoch = 0
+        self._executable = executable or ROOT / "artifacts/edge_build/host/rv1126b_nir25_cli"
         self.face = face
         self.pose = pose
         self._own_face = face is None
@@ -286,20 +287,66 @@ class Nir25LiveTracker:
                     except (OSError, ValueError, TypeError, KeyError):
                         pass
                 self.pipe = _Ni25Pipe(
-                    executable or ROOT / "artifacts/edge_build/host/rv1126b_nir25_cli", dvsc,
+                    self._executable, dvsc,
                     template_path=template_path if profile else None,
                 )
                 if profile and self.pipe.template_enabled:
-                    self.skull_template = np.asarray(profile["points_mm"])
-                    self.personal_profile = dict(subject_id=profile["subject_id"],
-                                                 frames_used=profile["frames_used"],
-                                                 template_path=str(template_path))
+                    self.skull_template = np.asarray(profile["points_mm"], dtype=float)
+                    self.personal_profile = self._build_personal_profile_dict(profile, template_path)
                 # Keep the snapshot alive until the child has opened it and replied.
                 self.pipe.evaluate(self._empty_input())
         except BaseException:
             self.close()
             raise
         self.reset()
+
+    @staticmethod
+    def _build_personal_profile_dict(profile: dict, template_path: str | Path) -> dict:
+        info = dict(
+            subject_id=profile["subject_id"],
+            frames_used=profile["frames_used"],
+            template_path=str(template_path),
+        )
+        if profile.get("method") == "stereo_2d_ba" or profile.get("fit_rmse_px") is not None:
+            info["method"] = profile.get("method", "stereo_2d_ba")
+            info["fit_rmse_px"] = profile.get("fit_rmse_px")
+            info["calib_sig"] = profile.get("calib_sig", "")
+        return info
+
+    def reload_template(self, template_path: str | Path | None) -> bool:
+        """Hot-reload only the NI25 C evaluator with a new personal skull template."""
+        profile = None
+        if template_path is not None and Path(template_path).is_file():
+            try:
+                profile = load_personal_skull(Path(template_path))
+            except (OSError, ValueError, TypeError, KeyError):
+                profile = None
+        with tempfile.TemporaryDirectory(prefix="dualvision-nir25-") as directory:
+            dvsc = save_calibration_bin(self.calibration, Path(directory) / "stereo.dvsc")
+            new_pipe = _Ni25Pipe(
+                self._executable, dvsc,
+                template_path=template_path if profile else None,
+            )
+            try:
+                new_pipe.evaluate(self._empty_input())
+            except BaseException:
+                new_pipe.close()
+                raise
+        old_pipe = self.pipe
+        self.pipe = new_pipe
+        if old_pipe is not None:
+            try:
+                old_pipe.close()
+            except Exception:
+                pass
+        if profile and self.pipe.template_enabled:
+            self.skull_template = np.asarray(profile["points_mm"], dtype=float)
+            self.personal_profile = self._build_personal_profile_dict(profile, template_path)
+        else:
+            self.skull_template = DEFAULT_SKULL_TEMPLATE
+            self.personal_profile = None
+        self.reset()
+        return bool(self.personal_profile is not None)
 
     def _empty_input(self):
         views = b"".join(
@@ -359,6 +406,7 @@ class Nir25LiveTracker:
         self.profile_metrics = None
         self.profile_time = None
         self.last_clean_skull_3d = None
+        self.last_skull_observation: StereoSkullObservation | None = None
         self.last_clean_overlays = None
         self.hold_time = None
         self.hold_frames = 0
@@ -374,6 +422,24 @@ class Nir25LiveTracker:
         """Return a copy of the latest enrollable skull and its triangulation mask."""
         snapshot = self.last_clean_skull_3d
         return tuple(array.copy() for array in snapshot) if snapshot is not None else None
+
+    def snapshot_skull_observation(self) -> StereoSkullObservation | None:
+        """Return a deep copy of the latest unfiltered stereo 2D/3D skull observation."""
+        obs = self.last_skull_observation
+        if obs is None:
+            return None
+        return StereoSkullObservation(
+            seq=obs.seq,
+            timestamp=obs.timestamp,
+            obs0_px=obs.obs0_px.copy(),
+            obs1_px=obs.obs1_px.copy(),
+            valid_mask=obs.valid_mask.copy(),
+            conf0=obs.conf0.copy(),
+            conf1=obs.conf1.copy(),
+            xyz_3d=obs.xyz_3d.copy(),
+            triangulated_mask=obs.triangulated_mask.copy(),
+            yaw_deg=obs.yaw_deg,
+        )
 
     def _observations(self, view, image, *, ts=None, target_id=TargetId.NASOLABIAL_LEFT, seq=0):
         h, w = image.shape[:2]
@@ -704,6 +770,95 @@ class Nir25LiveTracker:
         fit = (self.skull_template - source_mean) @ rotation * scale + observed_mean
         return fit, rotation, scale
 
+    def _fit_se3_2d(self, views, mask, init_rot, init_centroid):
+        """6-iter damped 6-DoF SE(3) (scale=1) stereo 2D pixel refinement matching C's SE(3) pose."""
+        cam0, cam1 = self.calibration.cam0, self.calibration.cam1
+        K0, dist0 = cam0.K, cam0.dist_coeffs
+        K1, dist1 = cam1.K, cam1.dist_coeffs
+        R_s = self.calibration.R
+        T_s = self.calibration.T_mm.reshape(3)
+        zero3 = np.zeros(3, dtype=np.float64)
+
+        m0 = mask & (views[0].confidence[:19] >= .48) & (views[0].glare[:19] > 0)
+        m1 = mask & (views[1].confidence[:19] >= .48) & (views[1].glare[:19] > 0)
+        idx0 = np.flatnonzero(m0)
+        idx1 = np.flatnonzero(m1)
+        if len(idx0) + len(idx1) < 4:
+            return None
+        obs0 = views[0].points[idx0] * cam0.resolution
+        obs1 = views[1].points[idx1] * cam1.resolution
+        tmpl = self.skull_template
+
+        R_col = np.asarray(init_rot, dtype=np.float64).T
+        source_mean = tmpl[mask].mean(axis=0)
+        tvec = np.asarray(init_centroid, dtype=np.float64) - source_mean @ init_rot
+        rvec, _ = cv2.Rodrigues(R_col)
+        params = np.concatenate([rvec.reshape(3), tvec.reshape(3)])
+
+        def eval_res(p):
+            R_c, _ = cv2.Rodrigues(p[:3])
+            t_c = p[3:6]
+            parts = []
+            if len(idx0):
+                c0 = tmpl[idx0] @ R_c.T + t_c
+                if np.any(c0[:, 2] <= 1.0):
+                    return None
+                p0, _ = cv2.projectPoints(c0, zero3, zero3, K0, dist0)
+                parts.append((p0.reshape(-1, 2) - obs0).ravel())
+            if len(idx1):
+                c1 = (tmpl[idx1] @ R_c.T + t_c) @ R_s.T + T_s
+                if np.any(c1[:, 2] <= 1.0):
+                    return None
+                p1, _ = cv2.projectPoints(c1, zero3, zero3, K1, dist1)
+                parts.append((p1.reshape(-1, 2) - obs1).ravel())
+            return np.concatenate(parts)
+
+        r = eval_res(params)
+        if r is None or not np.isfinite(r).all():
+            return None
+        cost = float(r @ r)
+        lam = 1e-3
+        eps = np.array([1e-5, 1e-5, 1e-5, 1e-2, 1e-2, 1e-2], dtype=np.float64)
+        n_r = len(r)
+        for _ in range(6):
+            J = np.empty((n_r, 6), dtype=np.float64)
+            valid_j = True
+            for j in range(6):
+                p_step = params.copy()
+                p_step[j] += eps[j]
+                r_step = eval_res(p_step)
+                if r_step is None:
+                    valid_j = False
+                    break
+                J[:, j] = (r_step - r) / eps[j]
+            if not valid_j:
+                break
+            H = J.T @ J
+            g = J.T @ r
+            diag = np.maximum(np.diag(H), 1e-6)
+            try:
+                step = -np.linalg.solve(H + lam * np.diag(diag), g)
+            except np.linalg.LinAlgError:
+                break
+            if not np.isfinite(step).all():
+                break
+            cand = params + step
+            r_cand = eval_res(cand)
+            if r_cand is not None and np.isfinite(r_cand).all():
+                cand_cost = float(r_cand @ r_cand)
+                if cand_cost < cost:
+                    params, r, cost = cand, r_cand, cand_cost
+                    lam = max(lam * 0.3, 1e-6)
+                    if np.linalg.norm(step[:3]) < 1e-5 and np.linalg.norm(step[3:6]) < 1e-2:
+                        break
+                    continue
+            lam = min(lam * 5.0, 1e4)
+
+        R_c, _ = cv2.Rodrigues(params[:3])
+        t_c = params[3:6]
+        fit = tmpl @ R_c.T + t_c
+        return fit, R_c.T, 1.0
+
     def _geometry_gate(self, xyz, sources, normal, target_id, views, ts, safety):
         (_, reasons, _, count, reproj_valid, rmse, eye_valid, lx, ly, lz, rx, ry, rz,
          _, _, _) = safety
@@ -723,6 +878,10 @@ class Nir25LiveTracker:
             return None, None, False, "SOFT_3D"
         mask = sources[:19] == PointSource.TRIANGULATED
         fit, rotation, scale = self._fit(xyz, mask)
+        if enrolled:
+            se3 = self._fit_se3_2d(views, mask, rotation, xyz[:19][mask].mean(axis=0))
+            if se3 is not None:
+                fit, rotation, scale = se3
         scale_lo, scale_hi = (.75, 1.25) if enrolled else (.65, 1.40)
         if not scale_lo <= scale <= scale_hi:
             return None, None, False, ("JUMP" if enrolled else "SOFT_3D")
@@ -860,8 +1019,10 @@ class Nir25LiveTracker:
             self.last_clean_skull_3d = (
                 geometry.xyz[:19].copy(), geometry.sources[:19] == PointSource.TRIANGULATED)
 
-    def _reject(self, ts, blocked, strong, both_absent, pose_evidence):
+    def _reject(self, ts, blocked, strong, both_absent, pose_evidence, *, keep_skull_obs=False):
         self.last_clean_skull_3d = None
+        if not keep_skull_obs:
+            self.last_skull_observation = None
         self.clean_frames = 0
         if both_absent and not pose_evidence:
             if self.absent_since is None:
@@ -946,6 +1107,7 @@ class Nir25LiveTracker:
         strong = any(severe) or any(lost)
         clean = False
         soft_3d = False
+        captured_skull_obs = False
         count = flags = reasons = 0
         rmse = radius = incidence = None
         eyes = []
@@ -982,6 +1144,28 @@ class Nir25LiveTracker:
             clean = geometry is not None and eyes_ok
             steep_turn = geometry is not None and self._steep_profile(ts)
             soft_3d = (not clean) and (not steep_turn) and (reject_kind in (None, "SOFT_3D"))
+            hard_errors = (CutoffReason.INVALID_TIMESTAMP | CutoffReason.INVALID_INPUT
+                           | CutoffReason.NONFINITE_INPUT | CutoffReason.INVALID_CALIBRATION)
+            valid_2d = (
+                (views[0].confidence[:19] >= .48) & (views[1].confidence[:19] >= .48)
+                & (views[0].glare[:19] > 0) & (views[1].glare[:19] > 0)
+            )
+            if (clean or soft_3d) and not (reasons & hard_errors) and int(valid_2d[:15].sum()) >= 10:
+                tri_mask = sources[:19] == PointSource.TRIANGULATED
+                xyz_obs = np.where(tri_mask[:, None], xyz[:19], np.nan)
+                self.last_skull_observation = StereoSkullObservation(
+                    seq=int(seq),
+                    timestamp=float(ts),
+                    obs0_px=(views[0].points[:19] * self.calibration.cam0.resolution).copy(),
+                    obs1_px=(views[1].points[:19] * self.calibration.cam1.resolution).copy(),
+                    valid_mask=valid_2d.copy(),
+                    conf0=views[0].confidence[:19].copy(),
+                    conf1=views[1].confidence[:19].copy(),
+                    xyz_3d=xyz_obs.copy(),
+                    triangulated_mask=tri_mask.copy(),
+                    yaw_deg=yaw,
+                )
+                captured_skull_obs = True
             if clean:
                 self.absent_since = None
                 self._accept(views, metrics, geometry)
@@ -1032,7 +1216,7 @@ class Nir25LiveTracker:
         if not clean and not soft_3d:
             head_evidence = any(any(name in view.pose.points_px for name in PROFILE_POINTS.values())
                                 for view in views)
-            self._reject(ts, blocked, strong, all(lost), head_evidence)
+            self._reject(ts, blocked, strong, all(lost), head_evidence, keep_skull_obs=captured_skull_obs)
         if self.tracking_state == "WAITING" and reason != "STEEP_PROFILE_TURN":
             reason = None
         valid = bool(valid and clean and self.tracking_state == "LOCKED")

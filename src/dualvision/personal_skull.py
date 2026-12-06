@@ -1,17 +1,40 @@
 """Canonical millimetre-scale skull enrollment and local profile storage."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
+import cv2
 import numpy as np
+from scipy.optimize import least_squares
+from scipy.sparse import lil_matrix
 
 PROFILE_DIR_NAME = "profiles"
 _TEMPLATE_FILE = "skull_template.json"
 _ACTIVE_FILE = "active.json"
+_SYMMETRIC_PAIRS = ((0, 2), (1, 3), (7, 8), (9, 10), (13, 14))
+_MIDLINE_INDICES = (4, 5, 6, 11, 12)
+_ZERO3 = np.zeros(3, dtype=np.float64)
+
+
+@dataclass
+class StereoSkullObservation:
+    """Unfiltered stereo 2D pixel + optional 3D observation for skull enrollment."""
+
+    seq: int
+    timestamp: float
+    obs0_px: np.ndarray
+    obs1_px: np.ndarray
+    valid_mask: np.ndarray
+    conf0: np.ndarray
+    conf1: np.ndarray
+    xyz_3d: np.ndarray
+    triangulated_mask: np.ndarray
+    yaw_deg: float | None = None
 
 # Packaged fallback for deployments that omit the C source tree.
 _PACKAGED_TEMPLATE = np.array([
@@ -184,10 +207,297 @@ def enroll_personal_skull(frames_3d: list[np.ndarray], valid_masks: list[np.ndar
     # The coordinate-wise consensus may shift the measured eye/chin axes slightly.
     points = canonicalize_skull_points(points, np.isfinite(points).all(axis=1), DEFAULT_SKULL_TEMPLATE)
     _validate_anatomy(points)
-    payload = dict(schema_version=1, subject_id=subject_id, frames_used=len(kept),
-                   calib_sig=calib_sig, created_at=datetime.now(timezone.utc).isoformat(),
+    payload = dict(schema_version=1, subject_id=subject_id, method="legacy_3d_median",
+                   frames_used=len(kept), calib_sig=calib_sig,
+                   created_at=datetime.now(timezone.utc).isoformat(),
                    points_mm=points.tolist(), intra_spread_mm=float(np.nanmedian(
                        np.linalg.norm(kept[:, :15] - points[:15], axis=2))))
+    _write_json(directory / _TEMPLATE_FILE, payload)
+    _write_json(root / _ACTIVE_FILE, {"subject_id": subject_id})
+    return payload
+
+
+def _extract_stereo_obs(obs) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if isinstance(obs, dict):
+        obs0 = np.asarray(obs["obs0_px"], dtype=np.float64)
+        obs1 = np.asarray(obs["obs1_px"], dtype=np.float64)
+        valid = np.asarray(obs["valid_mask"], dtype=bool)
+        xyz = np.asarray(obs.get("xyz_3d", np.full((19, 3), np.nan)), dtype=np.float64)
+        tri = np.asarray(obs.get("triangulated_mask", np.zeros(19, dtype=bool)), dtype=bool)
+    else:
+        obs0 = np.asarray(obs.obs0_px, dtype=np.float64)
+        obs1 = np.asarray(obs.obs1_px, dtype=np.float64)
+        valid = np.asarray(obs.valid_mask, dtype=bool)
+        xyz = np.asarray(obs.xyz_3d, dtype=np.float64)
+        tri = np.asarray(obs.triangulated_mask, dtype=bool)
+    if obs0.shape != (19, 2) or obs1.shape != (19, 2) or valid.shape != (19,):
+        raise ValueError("Expected (19, 2) pixel observations and (19,) valid_mask")
+    if xyz.shape != (19, 3):
+        xyz = np.full((19, 3), np.nan, dtype=np.float64)
+    if tri.shape != (19,):
+        tri = np.zeros(19, dtype=bool)
+    return obs0, obs1, valid, xyz, tri
+
+
+def _init_pnp_pose(
+    tmpl_15: np.ndarray,
+    obs0_15: np.ndarray,
+    idx: np.ndarray,
+    K0: np.ndarray,
+    dist0: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    obj = np.ascontiguousarray(tmpl_15[idx], dtype=np.float64)
+    img = np.ascontiguousarray(obs0_15[idx], dtype=np.float64)
+    ok, rvec, tvec = cv2.solvePnP(obj, img, K0, dist0, flags=cv2.SOLVEPNP_EPNP)
+    if ok and np.isfinite(rvec).all() and np.isfinite(tvec).all() and 50.0 < float(tvec.ravel()[2]) < 2500.0:
+        ok2, rvec2, tvec2 = cv2.solvePnP(
+            obj, img, K0, dist0, rvec=rvec, tvec=tvec,
+            useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if ok2 and np.isfinite(rvec2).all() and np.isfinite(tvec2).all() and 50.0 < float(tvec2.ravel()[2]) < 2500.0:
+            return rvec2.reshape(3), tvec2.reshape(3)
+        return rvec.reshape(3), tvec.reshape(3)
+    # Frontal fallback guess (R = diag(1, -1, -1), Z = 600 mm)
+    r_guess = np.array([np.pi, 0.0, 0.0], dtype=np.float64)
+    t_guess = np.array([0.0, 0.0, 600.0], dtype=np.float64)
+    ok, rvec, tvec = cv2.solvePnP(
+        obj, img, K0, dist0, rvec=r_guess, tvec=t_guess,
+        useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE,
+    )
+    if ok and np.isfinite(rvec).all() and np.isfinite(tvec).all() and 50.0 < float(tvec.ravel()[2]) < 2500.0:
+        return rvec.reshape(3), tvec.reshape(3)
+    return None
+
+
+def _fit_stereo_se3_pose(
+    tmpl_15: np.ndarray,
+    obs0_15: np.ndarray,
+    obs1_15: np.ndarray,
+    idx: np.ndarray,
+    rvec_init: np.ndarray,
+    tvec_init: np.ndarray,
+    K0: np.ndarray,
+    dist0: np.ndarray,
+    K1: np.ndarray,
+    dist1: np.ndarray,
+    R_s: np.ndarray,
+    T_s: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Refine 6-DoF SE(3) pose (scale=1) against stereo 2D pixels; return (rvec, tvec, err_px)."""
+    pts_obj = tmpl_15[idx]
+    o0 = obs0_15[idx]
+    o1 = obs1_15[idx]
+
+    def res_fn(p: np.ndarray) -> np.ndarray:
+        R_k, _ = cv2.Rodrigues(p[:3])
+        c0 = pts_obj @ R_k.T + p[3:6]
+        c1 = c0 @ R_s.T + T_s
+        if np.any(c0[:, 2] <= 1.0) or np.any(c1[:, 2] <= 1.0):
+            return np.full(len(idx) * 4, 1e3, dtype=np.float64)
+        p0, _ = cv2.projectPoints(c0, _ZERO3, _ZERO3, K0, dist0)
+        p1, _ = cv2.projectPoints(c1, _ZERO3, _ZERO3, K1, dist1)
+        return np.concatenate([(p0.reshape(-1, 2) - o0).ravel(), (p1.reshape(-1, 2) - o1).ravel()])
+
+    sol = least_squares(res_fn, np.concatenate([rvec_init, tvec_init]), method="lm", max_nfev=30)
+    rvec = sol.x[:3]
+    tvec = sol.x[3:6]
+    R_k, _ = cv2.Rodrigues(rvec)
+    c0 = pts_obj @ R_k.T + tvec
+    c1 = c0 @ R_s.T + T_s
+    p0, _ = cv2.projectPoints(c0, _ZERO3, _ZERO3, K0, dist0)
+    p1, _ = cv2.projectPoints(c1, _ZERO3, _ZERO3, K1, dist1)
+    d0 = np.linalg.norm(p0.reshape(-1, 2) - o0, axis=1)
+    d1 = np.linalg.norm(p1.reshape(-1, 2) - o1, axis=1)
+    return rvec, tvec, np.concatenate([d0, d1])
+
+
+def enroll_personal_skull_stereo_ba(
+    observations: list[StereoSkullObservation],
+    calibration,
+    *,
+    subject_id: str,
+    output_root: Path,
+    calib_sig: str = "",
+    init_template: np.ndarray | None = None,
+    max_fit_rmse_px: float = 5.5,
+) -> dict:
+    """Jointly optimize canonical 15-pt personal skull + per-frame SE(3) poses in stereo 2D pixels."""
+    root = Path(output_root) / PROFILE_DIR_NAME
+    directory = _subject_dir(root, subject_id)
+
+    if init_template is not None:
+        tmpl0 = np.asarray(init_template, dtype=np.float64)[:15].copy()
+        if tmpl0.shape != (15, 3) or not np.isfinite(tmpl0).all():
+            raise ValueError("Invalid init_template for stereo 2D-BA enrollment")
+    else:
+        tmpl0 = DEFAULT_SKULL_TEMPLATE[:15].copy()
+
+    K0 = np.asarray(calibration.cam0.K, dtype=np.float64)
+    dist0 = np.asarray(calibration.cam0.dist_coeffs, dtype=np.float64)
+    K1 = np.asarray(calibration.cam1.K, dtype=np.float64)
+    dist1 = np.asarray(calibration.cam1.dist_coeffs, dtype=np.float64)
+    R_s = np.asarray(calibration.R, dtype=np.float64)
+    T_s = np.asarray(calibration.T_mm, dtype=np.float64).reshape(3)
+
+    usable = []
+    for raw in observations:
+        try:
+            obs0, obs1, valid, xyz, tri = _extract_stereo_obs(raw)
+        except (KeyError, TypeError, ValueError):
+            continue
+        valid_15 = valid[:15] & np.isfinite(obs0[:15]).all(axis=1) & np.isfinite(obs1[:15]).all(axis=1)
+        idx = np.flatnonzero(valid_15)
+        if len(idx) < 10:
+            continue
+        pose = _init_pnp_pose(tmpl0, obs0[:15], idx, K0, dist0)
+        if pose is None:
+            continue
+        usable.append((obs0[:15], obs1[:15], idx, pose[0], pose[1], xyz[:15], tri[:15]))
+
+    if len(usable) < 3:
+        raise ValueError(f"Need at least 3 usable stereo skull observations (got {len(usable)})")
+
+    n_frames = len(usable)
+    n_data = sum(len(item[2]) * 4 for item in usable)
+    n_gauge = 45
+    n_sym = len(_SYMMETRIC_PAIRS) * 3 + len(_MIDLINE_INDICES)
+    n_res = n_data + n_gauge + n_sym
+    n_params = 6 * n_frames + 45
+
+    sym_w = max(1.0, float(np.sqrt(n_frames / 2.0))) / 3.0
+    gauge_w = 0.35
+
+    sparsity = lil_matrix((n_res, n_params), dtype=int)
+    row = 0
+    for k, (_, _, idx, _, _, _, _) in enumerate(usable):
+        p_col = 6 * k
+        for pt in idx:
+            t_col = 6 * n_frames + 3 * int(pt)
+            sparsity[row : row + 4, p_col : p_col + 6] = 1
+            sparsity[row : row + 4, t_col : t_col + 3] = 1
+            row += 4
+    for i in range(45):
+        sparsity[row + i, 6 * n_frames + i] = 1
+    row += 45
+    for l_idx, r_idx in _SYMMETRIC_PAIRS:
+        lc = 6 * n_frames + 3 * l_idx
+        rc = 6 * n_frames + 3 * r_idx
+        for axis in range(3):
+            sparsity[row + axis, lc + axis] = 1
+            sparsity[row + axis, rc + axis] = 1
+        row += 3
+    for m_idx in _MIDLINE_INDICES:
+        sparsity[row, 6 * n_frames + 3 * m_idx] = 1
+        row += 1
+
+    x0 = np.zeros(n_params, dtype=np.float64)
+    for k, (_, _, _, rvec, tvec, _, _) in enumerate(usable):
+        x0[6 * k : 6 * k + 3] = rvec
+        x0[6 * k + 3 : 6 * k + 6] = tvec
+
+    def residuals(x: np.ndarray) -> np.ndarray:
+        delta = x[6 * n_frames :].reshape(15, 3)
+        tmpl = tmpl0 + delta
+        out = np.empty(n_res, dtype=np.float64)
+        cursor = 0
+        for k, (obs0_15, obs1_15, idx, _, _, _, _) in enumerate(usable):
+            rvec = x[6 * k : 6 * k + 3]
+            tvec = x[6 * k + 3 : 6 * k + 6]
+            R_k, _ = cv2.Rodrigues(rvec)
+            pts_c0 = tmpl[idx] @ R_k.T + tvec
+            pts_c1 = pts_c0 @ R_s.T + T_s
+            n_k = len(idx) * 4
+            if np.any(pts_c0[:, 2] <= 1.0) or np.any(pts_c1[:, 2] <= 1.0):
+                out[cursor : cursor + n_k] = 1e3
+            else:
+                p0, _ = cv2.projectPoints(pts_c0, _ZERO3, _ZERO3, K0, dist0)
+                p1, _ = cv2.projectPoints(pts_c1, _ZERO3, _ZERO3, K1, dist1)
+                d0 = p0.reshape(-1, 2) - obs0_15[idx]
+                d1 = p1.reshape(-1, 2) - obs1_15[idx]
+                block = np.hstack([d0, d1]).ravel()
+                out[cursor : cursor + n_k] = block
+            cursor += n_k
+        out[cursor : cursor + 45] = gauge_w * delta.ravel()
+        cursor += 45
+        for l_idx, r_idx in _SYMMETRIC_PAIRS:
+            out[cursor] = sym_w * (tmpl[l_idx, 0] + tmpl[r_idx, 0])
+            out[cursor + 1] = sym_w * (tmpl[l_idx, 1] - tmpl[r_idx, 1])
+            out[cursor + 2] = sym_w * (tmpl[l_idx, 2] - tmpl[r_idx, 2])
+            cursor += 3
+        for m_idx in _MIDLINE_INDICES:
+            out[cursor] = sym_w * tmpl[m_idx, 0]
+            cursor += 1
+        return out
+
+    result = least_squares(
+        residuals,
+        x0,
+        jac_sparsity=sparsity,
+        loss="soft_l1",
+        f_scale=4.0,
+        max_nfev=100,
+    )
+    tmpl_opt = tmpl0 + result.x[6 * n_frames :].reshape(15, 3)
+
+    opt_19 = np.full((19, 3), np.nan, dtype=np.float64)
+    opt_19[:15] = tmpl_opt
+    valid_19 = np.zeros(19, dtype=bool)
+    valid_19[:15] = True
+    points = canonicalize_skull_points(opt_19, valid_19, DEFAULT_SKULL_TEMPLATE)
+    _validate_anatomy(points)
+
+    max_z_skew = max(abs(float(points[l_idx, 2] - points[r_idx, 2])) for l_idx, r_idx in _SYMMETRIC_PAIRS)
+    if max_z_skew > 8.0:
+        raise ValueError(f"Mirrored facial Z skew too large ({max_z_skew:.2f} mm > 8.0 mm)")
+
+    # Re-fit each frame's 6-DoF SE(3) pose cleanly against canonical points[:15] at scale=1.0
+    all_err_px = []
+    yaws_deg = []
+    spread_mm_samples = []
+    focal0 = float(np.mean(np.diag(K0)[:2]))
+    for obs0_15, obs1_15, idx, _, _, xyz_15, tri_15 in usable:
+        pose = _init_pnp_pose(points[:15], obs0_15, idx, K0, dist0)
+        if pose is None:
+            continue
+        rvec, tvec, errs = _fit_stereo_se3_pose(
+            points[:15], obs0_15, obs1_15, idx, pose[0], pose[1],
+            K0, dist0, K1, dist1, R_s, T_s,
+        )
+        all_err_px.append(errs)
+        R_k, _ = cv2.Rodrigues(rvec)
+        forward = R_k[:, 2]
+        yaws_deg.append(float(np.degrees(np.arctan2(forward[0], -forward[2]))))
+        tri_valid = tri_15 & np.isfinite(xyz_15).all(axis=1)
+        if int(tri_valid.sum()) >= 6:
+            local_3d = (xyz_15[tri_valid] - tvec) @ R_k
+            spread_mm_samples.append(np.linalg.norm(local_3d - points[:15][tri_valid], axis=1))
+        else:
+            z_med = max(250.0, float(tvec[2]))
+            spread_mm_samples.append(errs * (z_med / max(1.0, focal0)))
+
+    if not all_err_px:
+        raise ValueError("Failed to re-fit canonical personal skull poses")
+    flat_errs = np.concatenate(all_err_px)
+    fit_rmse_px = float(np.sqrt(np.mean(flat_errs ** 2)))
+    if not np.isfinite(fit_rmse_px) or fit_rmse_px > float(max_fit_rmse_px):
+        raise ValueError(
+            f"Stereo 2D-BA fit RMSE {fit_rmse_px:.2f} px exceeds limit {float(max_fit_rmse_px):.2f} px"
+        )
+    intra_spread_mm = float(np.median(np.concatenate(spread_mm_samples))) if spread_mm_samples else 0.0
+    pose_span_deg = float(max(yaws_deg) - min(yaws_deg)) if len(yaws_deg) >= 2 else 0.0
+
+    payload = dict(
+        schema_version=1,
+        subject_id=subject_id,
+        method="stereo_2d_ba",
+        frames_used=n_frames,
+        calib_sig=calib_sig,
+        fit_rmse_px=round(fit_rmse_px, 4),
+        intra_spread_mm=round(intra_spread_mm, 4),
+        pose_span_deg=round(pose_span_deg, 2),
+        created_at=datetime.now(timezone.utc).isoformat(),
+        points_mm=points.tolist(),
+    )
     _write_json(directory / _TEMPLATE_FILE, payload)
     _write_json(root / _ACTIVE_FILE, {"subject_id": subject_id})
     return payload

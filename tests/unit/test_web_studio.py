@@ -26,6 +26,7 @@ from dualvision.head_multiview import (
 )
 from dualvision.head_synthetic import generate_synthetic_multiview_dataset
 from dualvision.landmarks import DualViewLandmarkDetector, ViewLandmarks2D
+from dualvision.personal_skull import DEFAULT_SKULL_TEMPLATE, StereoSkullObservation
 from dualvision.synthetic import SyntheticFrameSource
 from dualvision.triangulation import triangulate_landmarks
 from dualvision.web_studio import StudioSession, create_studio_server
@@ -438,9 +439,12 @@ def test_web_studio_prd_v1_html_and_api_contracts(tmp_path: Path, monkeypatch: p
         demo_dir=tmp_path / "demo_missing",
     )
 
-    # Seed clean synthetic 3D skull observations for /api/profile/enroll
+    # Seed clean synthetic 3D skull observations for /api/profile/enroll (backward-compat 3D-only dict path)
+    anatomical_skull = DEFAULT_SKULL_TEMPLATE * [1.0, -1.0, -1.0] + [0.0, 0.0, 520.0]
     fake_pts = [
-        {"xyz_cam0_mm": [float(i * 4.0), float((i % 5) * 3.0), 500.0 + float(i % 3)], "source": "TRIANGULATED"}
+        {"xyz_cam0_mm": anatomical_skull[i].tolist(), "source": "TRIANGULATED"}
+        if i < 19
+        else {"xyz_cam0_mm": [0.0, 120.0, 520.0], "source": "TRIANGULATED"}
         for i in range(25)
     ]
     fake_obs = [
@@ -544,6 +548,59 @@ def test_web_studio_prd_v1_html_and_api_contracts(tmp_path: Path, monkeypatch: p
             p1 = json.loads(r.read().decode("utf-8"))
         assert p1["enrolled"] is True
         assert p1["subject_id"] == "alice_01"
+        assert p1["method"] == "legacy_3d_median"
+        assert p1["needs_reenroll"] is True
+        assert p1["reenroll_reason"] == "legacy_3d_profile"
+        assert not (session.profiles_dir / "active_profile.json").exists()
+
+        # 5. Stereo 2D-BA enrollment path clears legacy nudge and sets method="stereo_2d_ba"
+        zero3 = np.zeros(3, dtype=np.float64)
+        ba_obs = []
+        for k, yaw in enumerate((-8.0, -2.0, 4.0, 10.0)):
+            R_pose = cv2.Rodrigues(np.deg2rad([0.0, yaw, 0.0]))[0] @ np.diag([1.0, -1.0, -1.0])
+            t_pose = np.array([0.0, -10.0, 560.0])
+            c0 = DEFAULT_SKULL_TEMPLATE @ R_pose.T + t_pose
+            c1 = c0 @ ds.calibration.R.T + ds.calibration.T_mm.reshape(3)
+            p0_uv, _ = cv2.projectPoints(c0, zero3, zero3, ds.calibration.cam0.K, ds.calibration.cam0.dist_coeffs)
+            p1_uv, _ = cv2.projectPoints(c1, zero3, zero3, ds.calibration.cam1.K, ds.calibration.cam1.dist_coeffs)
+            valid15 = np.arange(19) < 15
+            ba_obs.append(
+                StereoSkullObservation(
+                    seq=100 + k,
+                    timestamp=20.0 + k * 0.15,
+                    obs0_px=p0_uv.reshape(19, 2),
+                    obs1_px=p1_uv.reshape(19, 2),
+                    valid_mask=valid15,
+                    conf0=np.where(valid15, 0.95, 0.0),
+                    conf1=np.where(valid15, 0.95, 0.0),
+                    xyz_3d=c0,
+                    triangulated_mask=valid15.copy(),
+                    yaw_deg=yaw,
+                )
+            )
+        monkeypatch.setattr(session, "_collect_enrollment_observations", lambda target_frames=12: ba_obs)
+        req_ba = urllib.request.Request(
+            f"{url}api/profile/enroll",
+            data=json.dumps({"subject_id": "alice_2d", "frames": 4}).encode("utf-8"),
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ba, timeout=5) as r:
+            ba_res = json.loads(r.read().decode("utf-8"))
+        assert ba_res["ok"] is True
+        assert ba_res["method"] == "stereo_2d_ba"
+        assert ba_res["fit_rmse_px"] < 2.0
+        assert ba_res["needs_reenroll"] is False
+        assert ba_res["reenroll_reason"] is None
+
+        # Stale calib_sig triggers calibration_changed nudge
+        tpl_path = session.profiles_dir / "alice_2d" / "skull_template.json"
+        tpl_data = json.loads(tpl_path.read_text(encoding="utf-8"))
+        tpl_data["calib_sig"] = "1700000.0:1700000.0"
+        tpl_path.write_text(json.dumps(tpl_data), encoding="utf-8")
+        with urllib.request.urlopen(f"{url}api/profile/status", timeout=5) as r:
+            p_stale = json.loads(r.read().decode("utf-8"))
+        assert p_stale["needs_reenroll"] is True
+        assert p_stale["reenroll_reason"] == "calibration_changed"
 
         req_clear = urllib.request.Request(f"{url}api/profile/clear", data=b"{}", method="POST")
         with urllib.request.urlopen(req_clear, timeout=5) as r:

@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -25,6 +26,7 @@ from .calibration import (
     calibrate_stereo_from_pairs,
     compute_virtual_rectification,
     load_calibration,
+    load_calibration_bin,
     save_calibration,
     save_calibration_bin,
 )
@@ -62,6 +64,13 @@ from .head_multiview import (
 )
 from .landmarks import DualViewLandmarkDetector
 from .nir25_live import NATIVE_SIZES, Nir25LiveTracker, unavailable_state
+from .personal_skull import (
+    StereoSkullObservation,
+    clear_active_personal_skull,
+    enroll_personal_skull,
+    enroll_personal_skull_stereo_ba,
+    load_active_personal_skull,
+)
 from .spec_25pt import CutoffReason, TargetId
 from .triangulation import project_cam0_points, triangulate_landmarks
 from .web_viewer import VIEWER_HTML_NAME, export_web_viewer
@@ -200,6 +209,8 @@ class StudioSession:
         }
         self._calib_cache_sig: tuple[float, float] = (-2.0, -2.0)
         self._calib_cache_summary: dict[str, Any] | None = None
+        self._calib_crc_cache_sig: tuple[float, float] = (-2.0, -2.0)
+        self._calib_crc_cache_val: str = ""
         self._nir25_state = unavailable_state()
         self._nir25_config = {"target_id": 1, "spot_reff_mm": 25., "smoothing": "balanced"}
         self._nir25_generation = 0
@@ -263,50 +274,37 @@ class StudioSession:
             self._calib_cache_summary = summary
         return sig_str, (dict(self._calib_cache_summary) if self._calib_cache_summary is not None else None)
 
-    @staticmethod
-    def _import_personal_skull() -> Any | None:
-        try:
-            from . import personal_skull  # type: ignore[attr-defined]
-            return personal_skull
-        except Exception:
-            return None
+    def _current_calib_sig(self) -> str:
+        tracker = self._nir25_tracker
+        if tracker is not None and getattr(tracker, "calib_sig", ""):
+            return str(tracker.calib_sig)
+        file_sig = self._calib_file_signature()
+        if file_sig != self._calib_crc_cache_sig:
+            crc_hex = ""
+            try:
+                if self.calib_bin_path.is_file():
+                    raw = self.calib_bin_path.read_bytes()
+                    if len(raw) >= 28:
+                        crc_hex = f"{struct.unpack_from('<I', raw, 24)[0]:08x}"
+                elif self.calib_path.is_file():
+                    cal = load_calibration(self.calib_path)
+                    with TemporaryDirectory(prefix="dualvision-crc-") as tmp:
+                        dvsc = save_calibration_bin(cal, Path(tmp) / "stereo.dvsc")
+                        crc_hex = f"{struct.unpack_from('<I', dvsc.read_bytes(), 24)[0]:08x}"
+            except Exception:
+                crc_hex = ""
+            self._calib_crc_cache_sig = file_sig
+            self._calib_crc_cache_val = crc_hex
+        return self._calib_crc_cache_val
 
     def _active_profile_template_path(self) -> Path | None:
-        ps = self._import_personal_skull()
-        if ps is not None and hasattr(ps, "load_active_personal_skull"):
-            try:
-                fn = ps.load_active_personal_skull
-                params = inspect.signature(fn).parameters
-                active = fn(self.profiles_dir.parent) if len(params) >= 1 else fn()
-                if isinstance(active, dict):
-                    p = active.get("template_path") or active.get("path")
-                    if p and Path(p).is_file():
-                        return Path(p)
-                    sid = active.get("subject_id")
-                    if sid:
-                        cand = self.profiles_dir / _sanitize_subject_id(str(sid)) / "skull_template.json"
-                        if cand.is_file():
-                            return cand
-                elif active is not None:
-                    p = getattr(active, "template_path", None) or getattr(active, "path", None)
-                    if p and Path(p).is_file():
-                        return Path(p)
-            except Exception:
-                pass
-        ptr = self.profiles_dir / "active_profile.json"
-        if ptr.is_file():
-            try:
-                data = json.loads(ptr.read_text(encoding="utf-8"))
-                sid = data.get("subject_id")
-                if sid:
-                    cand = self.profiles_dir / _sanitize_subject_id(str(sid)) / "skull_template.json"
-                    if cand.is_file():
-                        return cand
-                p = data.get("template_path")
-                if p and Path(p).is_file():
-                    return Path(p)
-            except Exception:
-                pass
+        active = load_active_personal_skull(self.profiles_dir.parent)
+        if isinstance(active, dict):
+            sid = active.get("subject_id")
+            if sid:
+                cand = self.profiles_dir / str(sid) / "skull_template.json"
+                if cand.is_file():
+                    return cand
         return None
 
     def _calib_signature(self) -> tuple[Any, ...]:
@@ -319,13 +317,21 @@ class StudioSession:
     def _get_or_reload_nir25_tracker(self) -> Nir25LiveTracker:
         sig = self._calib_signature()
         if self._nir25_tracker is None or sig != self._nir25_tracker_calib_sig:
+            tpl = self._active_profile_template_path()
+            if (
+                self._nir25_tracker is not None
+                and sig[:2] == self._nir25_tracker_calib_sig[:2]
+                and hasattr(self._nir25_tracker, "reload_template")
+            ):
+                self._nir25_tracker.reload_template(tpl)
+                self._nir25_tracker_calib_sig = sig
+                return self._nir25_tracker
             if self._nir25_tracker is not None:
                 try:
                     self._nir25_tracker.close()
                 except Exception:
                     pass
                 self._nir25_tracker = None
-            tpl = self._active_profile_template_path()
             decimation = _pose_decimation_for_smoothing(str(self._nir25_config.get("smoothing", "balanced")))
             init_params = inspect.signature(Nir25LiveTracker.__init__).parameters
             kwargs: dict[str, Any] = {}
@@ -1847,12 +1853,17 @@ class StudioSession:
                     meta = json.loads(tpl_path.read_text(encoding="utf-8"))
                 except Exception:
                     meta = {}
+                created = meta.get("created_at") or meta.get("created_utc")
                 profiles.append(
                     {
                         "subject_id": child.name,
+                        "method": meta.get("method") or "legacy_3d_median",
                         "frames_used": int(meta.get("frames_used", 0)),
+                        "fit_rmse_px": meta.get("fit_rmse_px"),
                         "intra_spread_mm": meta.get("intra_spread_mm"),
-                        "created_utc": meta.get("created_utc"),
+                        "calib_sig": meta.get("calib_sig"),
+                        "created_at": created,
+                        "created_utc": created,
                         "viewer_url": self._profile_viewer_url(child.name),
                     }
                 )
@@ -1868,54 +1879,73 @@ class StudioSession:
             active_sid = str(active_meta.get("subject_id") or active_tpl.parent.name)
 
         enrolled = active_sid is not None
+        current_calib_sig = self._current_calib_sig()
+        method = (active_meta.get("method") or "legacy_3d_median") if enrolled else None
+        fit_rmse_px = active_meta.get("fit_rmse_px") if enrolled else None
+        profile_calib_sig = str(active_meta.get("calib_sig") or "") if enrolled else None
+        needs_reenroll = False
+        reenroll_reason: str | None = None
+        if enrolled:
+            if method != "stereo_2d_ba":
+                needs_reenroll = True
+                reenroll_reason = "legacy_3d_profile"
+            elif current_calib_sig and profile_calib_sig != current_calib_sig:
+                needs_reenroll = True
+                reenroll_reason = "calibration_changed"
+
+        created_active = (active_meta.get("created_at") or active_meta.get("created_utc")) if enrolled else None
         return {
             "enrolled": enrolled,
             "template_active": enrolled,
             "subject_id": active_sid,
+            "method": method,
             "frames_used": int(active_meta.get("frames_used", 0)) if enrolled else 0,
+            "fit_rmse_px": fit_rmse_px,
             "intra_spread_mm": active_meta.get("intra_spread_mm") if enrolled else None,
+            "calib_sig": profile_calib_sig,
+            "current_calib_sig": current_calib_sig,
+            "needs_reenroll": needs_reenroll,
+            "reenroll_reason": reenroll_reason,
+            "created_at": created_active,
             "viewer_url": self._profile_viewer_url(active_sid) if enrolled else None,
             "profiles": profiles,
         }
 
-    def _collect_enrollment_observations(self, target_frames: int = 8) -> list[dict[str, Any]]:
-        collected: list[dict[str, Any]] = []
+    def _collect_enrollment_observations(self, target_frames: int = 12) -> list[StereoSkullObservation]:
+        collected: list[StereoSkullObservation] = []
         seen_seqs: set[int] = set()
-        deadline = time.monotonic() + 1.25
+        last_sample_t = 0.0
+        deadline = time.monotonic() + 2.2
         while len(collected) < target_frames and time.monotonic() < deadline:
-            with self._live_cond:
-                st = self._nir25_state
-                seq = int(st.get("seq", 0)) if isinstance(st, dict) else 0
-                if seq > 0 and seq not in seen_seqs:
-                    tstate = st.get("tracking_state")
-                    pts = st.get("points_mm") or []
-                    safety = st.get("safety") or {}
-                    common = int(safety.get("skull_common_count", 0) or 0)
-                    valid_pts = 0
-                    for p in pts[:19]:
-                        if isinstance(p, dict):
-                            xyz = p.get("xyz_cam0_mm")
-                            if isinstance(xyz, (list, tuple)) and len(xyz) == 3 and all(
-                                isinstance(v, (int, float)) and np.isfinite(v) for v in xyz
-                            ):
-                                valid_pts += 1
-                    if (
-                        tstate not in ("OCCLUDED_SAFE_STOP", "TRANSIENT_HOLD")
-                        and (common >= 4 or valid_pts >= 4)
-                        and valid_pts >= 4
-                    ):
-                        seen_seqs.add(seq)
-                        collected.append(dict(st))
+            tracker = self._nir25_tracker
+            if tracker is not None and hasattr(tracker, "snapshot_skull_observation"):
+                obs = tracker.snapshot_skull_observation()
+                if obs is not None and obs.seq not in seen_seqs:
+                    now = time.monotonic()
+                    if not collected or (now - last_sample_t) >= 0.10:
+                        seen_seqs.add(obs.seq)
+                        collected.append(obs)
+                        last_sample_t = now
             if len(collected) >= target_frames:
                 break
-            time.sleep(0.04)
+            time.sleep(0.03)
         return collected
+
+    def _load_measured_calibration(self):
+        tracker = self._nir25_tracker
+        if tracker is not None and getattr(tracker, "calibration_mode", "") == "measured":
+            return tracker.calibration, str(tracker.calib_sig)
+        if self.calib_bin_path.is_file():
+            return load_calibration_bin(self.calib_bin_path), self._current_calib_sig()
+        if self.calib_path.is_file():
+            return load_calibration(self.calib_path), self._current_calib_sig()
+        return None, ""
 
     def enroll_personal_profile(
         self,
         subject_id: str = "me_01",
         *,
-        frames: int = 8,
+        frames: int = 12,
     ) -> dict[str, Any]:
         sid = _sanitize_subject_id(subject_id)
         target_frames = max(1, min(30, int(frames)))
@@ -1934,91 +1964,54 @@ class StudioSession:
             except Exception:
                 pass
 
-        # Extract (N, 19, 3) finite 3D skull point array
-        n_obs = len(observations)
-        pts_stack = np.full((n_obs, 19, 3), np.nan, dtype=np.float64)
-        for fi, st in enumerate(observations):
-            pts = st.get("points_mm") or []
-            for pi in range(min(19, len(pts))):
-                p = pts[pi]
-                if isinstance(p, dict):
-                    xyz = p.get("xyz_cam0_mm")
-                    if isinstance(xyz, (list, tuple)) and len(xyz) == 3 and all(
-                        isinstance(v, (int, float)) and np.isfinite(v) for v in xyz
-                    ):
-                        pts_stack[fi, pi] = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
-
-        # Compute centered per-frame skull clouds and intra-subject spread
-        centered = np.full_like(pts_stack, np.nan)
-        for fi in range(n_obs):
-            valid = np.isfinite(pts_stack[fi]).all(axis=1)
-            if np.any(valid):
-                centered[fi, valid] = pts_stack[fi, valid] - np.mean(pts_stack[fi, valid], axis=0)
-        with np.errstate(all="ignore"):
-            median_pts = np.nanmedian(centered, axis=0)
-            diffs = np.linalg.norm(centered - median_pts[None, :, :], axis=2)
-            finite_diffs = diffs[np.isfinite(diffs)]
-            intra_spread_mm = round(float(np.median(finite_diffs)), 3) if finite_diffs.size else 0.0
-
-        self.profiles_dir.mkdir(parents=True, exist_ok=True)
-        prof_dir = self.profiles_dir / sid
-        prof_dir.mkdir(parents=True, exist_ok=True)
-        tpl_path = prof_dir / "skull_template.json"
-
-        enrolled_via_module = False
-        ps = self._import_personal_skull()
-        if ps is not None and hasattr(ps, "enroll_personal_skull"):
-            try:
-                fn = ps.enroll_personal_skull
-                frames_3d = [np.nan_to_num(pts_stack[i], nan=0.0) for i in range(n_obs)]
-                valid_masks = [np.isfinite(pts_stack[i]).all(axis=1) for i in range(n_obs)]
-                calib_sig_str = ":".join(str(x) for x in self._calib_file_signature())
-                res = fn(
-                    frames_3d,
-                    valid_masks,
-                    subject_id=sid,
-                    output_root=self.profiles_dir.parent,
-                    calib_sig=calib_sig_str,
-                )
-                if isinstance(res, dict):
-                    intra_spread_mm = round(float(res.get("intra_spread_mm", intra_spread_mm)), 3)
-                    n_obs = int(res.get("frames_used", n_obs))
-                enrolled_via_module = tpl_path.is_file()
-            except Exception:
-                enrolled_via_module = False
-
-        if not enrolled_via_module:
-            tpl_payload = {
-                "schema": "dualvision_personal_skull_v1",
-                "subject_id": sid,
-                "frames_used": int(n_obs),
-                "intra_spread_mm": float(intra_spread_mm),
-                "created_utc": datetime.now(timezone.utc).isoformat(),
-                "points_mm": [
-                    [round(float(v), 3) for v in median_pts[i]]
-                    if np.isfinite(median_pts[i]).all()
-                    else None
-                    for i in range(19)
-                ],
-            }
-            tpl_path.write_text(json.dumps(tpl_payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-
-        active_ptr = self.profiles_dir / "active_profile.json"
-        active_ptr.write_text(
-            json.dumps(
-                {
-                    "subject_id": sid,
-                    "template_path": str(tpl_path),
-                    "updated_utc": datetime.now(timezone.utc).isoformat(),
-                },
-                indent=2,
-                allow_nan=False,
-            ) + "\n",
-            encoding="utf-8",
+        is_stereo_2d = all(
+            isinstance(o, StereoSkullObservation)
+            or (isinstance(o, dict) and "obs0_px" in o and "obs1_px" in o)
+            for o in observations
         )
+        calib, calib_sig_str = self._load_measured_calibration()
+
+        if is_stereo_2d and calib is not None:
+            res = enroll_personal_skull_stereo_ba(
+                observations,
+                calib,
+                subject_id=sid,
+                output_root=self.profiles_dir.parent,
+                calib_sig=calib_sig_str,
+            )
+        else:
+            frames_3d: list[np.ndarray] = []
+            valid_masks: list[np.ndarray] = []
+            for obs in observations:
+                if isinstance(obs, StereoSkullObservation):
+                    pts_arr = np.nan_to_num(obs.xyz_3d[:19], nan=0.0)
+                    mask_arr = np.asarray(obs.triangulated_mask[:19], dtype=bool) & np.isfinite(obs.xyz_3d[:19]).all(axis=1)
+                else:
+                    pts_arr = np.full((19, 3), np.nan, dtype=np.float64)
+                    pts = obs.get("points_mm") or []
+                    for pi in range(min(19, len(pts))):
+                        p = pts[pi]
+                        if isinstance(p, dict):
+                            xyz = p.get("xyz_cam0_mm")
+                            if isinstance(xyz, (list, tuple)) and len(xyz) == 3 and all(
+                                isinstance(v, (int, float)) and np.isfinite(v) for v in xyz
+                            ):
+                                pts_arr[pi] = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
+                    mask_arr = np.isfinite(pts_arr).all(axis=1)
+                    pts_arr = np.nan_to_num(pts_arr, nan=0.0)
+                frames_3d.append(pts_arr)
+                valid_masks.append(mask_arr)
+            res = enroll_personal_skull(
+                frames_3d,
+                valid_masks,
+                subject_id=sid,
+                output_root=self.profiles_dir.parent,
+                calib_sig=calib_sig_str,
+            )
 
         with self._live_cond:
-            self._nir25_tracker_calib_sig = (-1.0, -1.0, "", -1.0)
+            prev = self._nir25_tracker_calib_sig
+            self._nir25_tracker_calib_sig = (prev[0], prev[1], "", -1.0)
             self._nir25_generation += 1
             self._live_cond.notify_all()
 
@@ -2027,28 +2020,18 @@ class StudioSession:
             "ok": True,
             **st_out,
             "subject_id": sid,
-            "frames_used": int(n_obs),
-            "intra_spread_mm": float(intra_spread_mm),
+            "frames_used": int(res.get("frames_used", len(observations))),
+            "intra_spread_mm": round(float(res.get("intra_spread_mm", 0.0)), 3),
+            "fit_rmse_px": res.get("fit_rmse_px"),
+            "method": res.get("method"),
             "template_active": True,
         }
 
     def clear_personal_profile(self) -> dict[str, Any]:
-        ps = self._import_personal_skull()
-        if ps is not None and hasattr(ps, "clear_active_personal_skull"):
-            try:
-                fn = ps.clear_active_personal_skull
-                params = inspect.signature(fn).parameters
-                if len(params) >= 1:
-                    fn(self.profiles_dir.parent)
-                else:
-                    fn()
-            except Exception:
-                pass
-        active_ptr = self.profiles_dir / "active_profile.json"
-        if active_ptr.is_file():
-            active_ptr.unlink()
+        clear_active_personal_skull(self.profiles_dir.parent)
         with self._live_cond:
-            self._nir25_tracker_calib_sig = (-1.0, -1.0, "", -1.0)
+            prev = self._nir25_tracker_calib_sig
+            self._nir25_tracker_calib_sig = (prev[0], prev[1], "", -1.0)
             self._nir25_generation += 1
             self._live_cond.notify_all()
         return {"ok": True, **self.get_profile_status()}
@@ -2251,7 +2234,7 @@ def create_studio_server(
                     self._send_json(
                         session.enroll_personal_profile(
                             str(body.get("subject_id", "me_01")),
-                            frames=int(body.get("frames", 8)),
+                            frames=int(body.get("frames", 12)),
                         )
                     )
                     return
@@ -2675,6 +2658,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     display: flex; flex-direction: column; gap: 8px;
   }
   .profile-card.enrolled { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.06); }
+  .profile-card.warn { border-color: rgba(251, 191, 36, 0.55); background: rgba(251, 191, 36, 0.08); }
   .profile-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .profile-head strong { font-size: 13px; color: var(--ink); }
   .profile-row { display: flex; gap: 8px; align-items: center; }
@@ -2688,6 +2672,10 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     padding: 5px 10px; border-radius: 999px;
     background: rgba(52, 211, 153, 0.14); border: 1px solid rgba(52, 211, 153, 0.45);
     color: #d1fae5; font-size: 12px; font-weight: 600;
+  }
+  .profile-chip.warn {
+    background: rgba(251, 191, 36, 0.16); border-color: rgba(251, 191, 36, 0.55);
+    color: #fef3c7;
   }
 
   .checklist { display: flex; flex-direction: column; gap: 8px; }
@@ -3738,15 +3726,39 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     var emptyView = $("profile-empty-view");
     var enrolledView = $("profile-enrolled-view");
     var meta = $("profile-meta");
+    var chip = $("profile-chip");
+    var btnReenroll = $("btn-profile-reenroll");
     var viewerLink = $("btn-profile-viewer");
     if (st && st.enrolled && st.subject_id) {
-      card.classList.add("enrolled");
+      var needsReenroll = !!st.needs_reenroll;
+      card.classList.toggle("enrolled", !needsReenroll);
+      card.classList.toggle("warn", needsReenroll);
+      chip.classList.toggle("warn", needsReenroll);
       emptyView.style.display = "none";
       enrolledView.style.display = "flex";
-      $("profile-chip").textContent = "已记住：" + st.subject_id + " ✓（个人模板生效中）";
+      if (needsReenroll) {
+        if (st.reenroll_reason === "calibration_changed") {
+          chip.textContent = "已记住：" + st.subject_id + "（双目标定已更新，建议重录）";
+        } else {
+          chip.textContent = "已记住：" + st.subject_id + "（旧版 3D 档案，建议升级）";
+        }
+        btnReenroll.className = "btn btn-cyan";
+        btnReenroll.style.flex = "1";
+        btnReenroll.style.padding = "6px 10px";
+        btnReenroll.style.fontSize = "12px";
+        btnReenroll.textContent = "重新录入（新版 2D 精修）";
+      } else {
+        chip.textContent = "已记住：" + st.subject_id + " ✓（个人模板生效中）";
+        btnReenroll.className = "btn-ghost";
+        btnReenroll.style.flex = "1";
+        btnReenroll.style.padding = "";
+        btnReenroll.style.fontSize = "";
+        btnReenroll.textContent = "重新录入";
+      }
       $("profile-subject-input").value = st.subject_id;
+      var rmseTxt = typeof st.fit_rmse_px === "number" ? (" · " + num(st.fit_rmse_px, 2) + " px") : "";
       var spreadTxt = typeof st.intra_spread_mm === "number" ? (" · 离散 " + num(st.intra_spread_mm, 2) + " mm") : "";
-      meta.textContent = "个人模板" + spreadTxt;
+      meta.textContent = (st.method === "stereo_2d_ba" ? "2D 精修" : "旧版 3D") + rmseTxt + spreadTxt;
       if (st.viewer_url) {
         viewerLink.href = st.viewer_url;
         viewerLink.style.display = "inline-block";
@@ -3755,6 +3767,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     } else {
       card.classList.remove("enrolled");
+      card.classList.remove("warn");
+      chip.classList.remove("warn");
       emptyView.style.display = "block";
       enrolledView.style.display = "none";
       meta.textContent = "通用模板";
@@ -3772,14 +3786,18 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     var msg = $("profile-msg");
     msg.style.display = "block";
     msg.style.color = "var(--cyan)";
-    msg.textContent = "正在采集你的 3D 头骨特征…";
+    msg.textContent = "正对镜头微幅左右点头 1.5 秒，正在 2D 精修建模…";
     $("btn-profile-enroll").disabled = true;
     $("btn-profile-reenroll").disabled = true;
     try {
-      var res = await apiPost("/api/profile/enroll", { subject_id: sid, frames: 8 });
+      var res = await apiPost("/api/profile/enroll", { subject_id: sid, frames: 12 });
       renderProfileCard(res);
       msg.style.color = "var(--green)";
-      msg.textContent = "已记住：" + res.subject_id + " ✓（采集 " + (res.frames_used || 0) + " 帧，已热加载生效）";
+      if (typeof res.fit_rmse_px === "number") {
+        msg.textContent = "已记住：" + res.subject_id + " ✓ · 重投影 " + num(res.fit_rmse_px, 2) + " px · 离散 " + num(res.intra_spread_mm, 2) + " mm（已热加载生效）";
+      } else {
+        msg.textContent = "已记住：" + res.subject_id + " ✓（采集 " + (res.frames_used || 0) + " 帧，已热加载生效）";
+      }
     } catch (e) {
       msg.style.color = "var(--rose)";
       msg.textContent = "录入失败：" + e.message;
