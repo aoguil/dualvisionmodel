@@ -360,13 +360,21 @@ class Nir25LiveTracker:
             return None
         cam = self.calibration.cam0
         uv = (view.points[:15][mask] * cam.resolution).astype(np.float64)
-        obj = np.asarray(self.skull_template[:15][mask], dtype=np.float64)
+        # Use clean canonical DEFAULT_SKULL_TEMPLATE if active profile is legacy/unverified so
+        # live wizard yaw/pitch agrees closely with personal_skull._multiview_angles().
+        use_personal = (
+            self.personal_profile is not None
+            and self.personal_profile.get("method") in ("stereo_2d_ba", "multiview_2d_ba")
+        )
+        tmpl = self.skull_template if use_personal else DEFAULT_SKULL_TEMPLATE
+        obj = np.asarray(tmpl[:15][mask], dtype=np.float64)
         ok, rvec, _ = cv2.solvePnP(obj, uv, cam.K, cam.dist_coeffs, flags=cv2.SOLVEPNP_EPNP)
         if not ok or not np.isfinite(rvec).all():
             return None
         R_mat = cv2.Rodrigues(rvec)[0]
-        yaw = float(np.degrees(np.arctan2(R_mat[0, 2], -R_mat[2, 2])))
-        pitch = float(np.degrees(np.arcsin(np.clip(-R_mat[1, 2], -1.0, 1.0))))
+        forward = R_mat[:, 2]
+        yaw = float(np.degrees(np.arctan2(forward[0], -forward[2])))
+        pitch = float(np.degrees(np.arctan2(forward[1], np.hypot(forward[0], forward[2]))))
         roll = float(np.degrees(np.arctan2(R_mat[1, 0], R_mat[1, 1])))
         if not np.isfinite((yaw, pitch, roll)).all():
             return None
@@ -981,7 +989,7 @@ class Nir25LiveTracker:
         if not scale_lo <= scale <= scale_hi:
             return None, None, False, ("JUMP" if enrolled else "SOFT_3D")
         yaw = np.degrees(np.arctan2(rotation[2, 0], -rotation[2, 2]))
-        pitch = float(np.degrees(np.arcsin(np.clip(-rotation[2, 1], -1.0, 1.0))))
+        pitch = float(np.degrees(np.arctan2(rotation[2, 1], np.hypot(rotation[2, 0], rotation[2, 2]))))
         roll = float(np.degrees(np.arctan2(rotation[0, 1], rotation[1, 1])))
         self._last_head_pose_angles = (float(yaw), pitch, roll)
         current = _Geometry(xyz, sources, fit[:15].mean(axis=0), scale, normal, target_id, ts)

@@ -2285,6 +2285,8 @@ class StudioSession:
                 mv_kwargs["bins_by_name"] = bins_by_name
             if "require_profile_bins" in sig:
                 mv_kwargs["require_profile_bins"] = not force_partial
+            if "max_fit_rmse_px" in sig:
+                mv_kwargs["max_fit_rmse_px"] = 6.5
             res = enroll_personal_skull_multiview_ba(all_obs, calib, **mv_kwargs)
         else:
             res = enroll_personal_skull_stereo_ba(

@@ -740,14 +740,49 @@ def enroll_personal_skull_multiview_ba(
         if max(map(len, indices)) < 4:
             pose = least_squares(lambda p: _stereo_pixel_residual(
                 initial, p, pixels, indices, *stereo), pose, method="lm", max_nfev=50).x
-        pose_bin = classify_pose_bin(*_multiview_angles(pose[:3]))
+        yaw_k, pitch_k = _multiview_angles(pose[:3])
+        pose_bin = classify_pose_bin(yaw_k, pitch_k)
         if pose_bin is not None:
             bins[pose_bin].append(len(frames))
         frames.append(_MultiviewFrame(pixels, indices, pose, pose_bin, xyz, tri))
 
     bin_counts = {name: len(members) for name, members in bins.items()}
+    if require_profile_bins and len(frames) >= 6 and any(bin_counts[name] < 2 for name in POSE_BINS[:3]):
+        # Desk-mounted cameras naturally look up/down 12-25 deg at the face, and live PnP vs
+        # BA PnP can differ by 2-5 deg across the 15..22 deg dead zone. Compensate neutral
+        # frontal pitch tilt and close the 16..22 deg yaw dead zone when real yaw diversity exists.
+        solved_angles = [_multiview_angles(f.pose[:3]) for f in frames]
+        raw_yaws = [a[0] for a in solved_angles]
+        if max(raw_yaws) - min(raw_yaws) >= 28.0:
+            near_front_pitches = [p for y, p in solved_angles if abs(y) <= 18.0]
+            pitch_zero = float(np.median(near_front_pitches)) if near_front_pitches else 0.0
+            bins = {name: [] for name in POSE_BINS}
+            rebinned = []
+            for k, (frame, (yk, pk)) in enumerate(zip(frames, solved_angles)):
+                p_rel = pk - pitch_zero
+                if abs(yk) <= 16.0 and abs(p_rel) <= 22.0:
+                    b = "front"
+                elif 16.0 < yk <= 75.0:
+                    b = "left"
+                elif -75.0 <= yk < -16.0:
+                    b = "right"
+                elif abs(yk) <= 25.0 and p_rel >= 12.0:
+                    b = "up"
+                elif abs(yk) <= 25.0 and p_rel <= -12.0:
+                    b = "down"
+                else:
+                    b = None
+                if b is not None:
+                    bins[b].append(k)
+                rebinned.append(_MultiviewFrame(frame.pixels, frame.indices, frame.pose, b, frame.xyz, frame.triangulated))
+            frames = rebinned
+            bin_counts = {name: len(members) for name, members in bins.items()}
+
     if require_profile_bins and (len(frames) < 6 or any(bin_counts[name] < 2 for name in POSE_BINS[:3])):
-        raise ValueError("Need at least two usable observations in each front, left and right pose bin")
+        raise ValueError(
+            "Need at least two usable observations in each front, left and right pose bin "
+            f"(got front={bin_counts['front']}, left={bin_counts['left']}, right={bin_counts['right']})"
+        )
     if len(frames) < 3:
         raise ValueError("Need at least three usable stereo skull observations")
     holdout = {members[-1] for members in bins.values() if len(members) >= 3}
