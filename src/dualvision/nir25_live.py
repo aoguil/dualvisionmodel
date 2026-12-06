@@ -450,53 +450,32 @@ class Nir25LiveTracker:
         return _View(points / size, confidence, glare, face, pose, roi, size)
 
     def _ear_observations(self, view, points, confidence, face, pose, width, size):
+        """Estimate sideburn/preauricular points (P15-P18) using high-confidence Pose ears + FaceMesh sideburns."""
         axis = points[4] - points[12]
         height = np.linalg.norm(axis)
         if height < 1:
             return
-        cheeks = face.points_px[[454, 234]]
-        lateral = cheeks[0] - cheeks[1]
-        cheek_width = np.linalg.norm(lateral)
-        if cheek_width < 1:
-            return
-        lateral /= cheek_width
-        left, right = "left_ear_tragus", "right_ear_tragus"
-        ears = [np.asarray(pose.points_px.get(side, (np.nan, np.nan))) for side in (left, right)]
-        weights = [pose.confidence.get(side, 0.) for side in (left, right)]
-        # A compressed far cheek is an image-space cue that only one ear is visible.
-        distances = np.linalg.norm(cheeks - points[6], axis=1)
-        if np.isfinite(ears).all() and np.linalg.norm(ears[0] - ears[1]) < .15 * height:
-            return
-        weights = [
-            weight if (np.isfinite(ear).all() and sign * ((ear - cheek) @ lateral) > 0
-                       and np.linalg.norm(ear - cheek) >= .04 * width) else 0.
-            for weight, ear, cheek, sign in zip(weights, ears, cheeks, (1, -1))
-        ]
-        if max(weights) < .60:
-            return
-        far = int(np.argmin(distances))
-        profile = min(distances) < .55 * max(distances)
-        camera = (self.calibration.cam0, self.calibration.cam1)[view]
-        mask = (confidence[:15] >= .48) & np.isfinite(points[:15]).all(axis=1)
-        if mask.sum() >= 8:
-            uv = points[:15][mask] * (np.asarray(camera.resolution) / size)
-            ok, rvec, _ = cv2.solvePnP(self.skull_template[:15][mask], uv, camera.K,
-                                       camera.dist_coeffs, flags=cv2.SOLVEPNP_EPNP)
-            if ok:
-                forward = cv2.Rodrigues(rvec)[0][:, 2]
-                yaw = np.degrees(np.arctan2(forward[0], -forward[2]))
-                if abs(yaw) >= 55.:
-                    profile = True
-                    far = 1 if yaw < 0 else 0
-        if profile:
-            if weights[1-far] < weights[far] + .15:
-                return
-            weights[far] = 0.
-        for i, (ear, weight) in enumerate(zip(ears, weights)):
-            if weight >= .60:
-                idx = 15 + 2*i
-                points[idx], confidence[idx] = ear, weight
-                # Pose contains a tragus cue. The helix is filled by the rigid template.
+        up = axis / height
+        for side, i, brow, rim in (("left", 15, 454, 356), ("right", 17, 234, 127)):
+            d_self = np.linalg.norm(face.points_px[brow] - points[6])
+            d_opp = np.linalg.norm(face.points_px[234 if i == 15 else 454] - points[6])
+            # Hide the occluded far-side sideburn during steep side turns.
+            if d_opp > 1.0 and d_self < 0.55 * d_opp:
+                continue
+            name = side + "_ear_tragus"
+            ear = pose.points_px.get(name)
+            w_ear = float(pose.confidence.get(name, 0.))
+            if ear is not None and np.isfinite(ear).all() and w_ear >= 0.90:
+                points[i] = 0.45 * np.asarray(ear, dtype=np.float64) + 0.55 * face.points_px[brow]
+                # Keep visual sideburn confidence < 0.48 so it renders cleanly without distorting
+                # the 15-point rigid facial skull Sim3 fit (core.c template-fills 3D ears when RMSE<=4px).
+                confidence[i] = 0.42
+            else:
+                points[i] = face.points_px[brow]
+                confidence[i] = 0.35
+            p_up = points[i] + 0.18 * height * up
+            points[i + 1] = 0.75 * p_up + 0.25 * face.points_px[rim]
+            confidence[i + 1] = 0.85 * confidence[i]
 
     def _measure_view(self, view, obs):
         """Return raw roll-normalized geometry and whether a failure is severe."""
@@ -515,7 +494,7 @@ class Nir25LiveTracker:
             return None, False, True
         ratios = np.array([np.linalg.norm(p[0] - p[1]), np.linalg.norm(p[2] - p[3]),
                            np.linalg.norm(eyes - mouth),
-                           *[np.linalg.norm(p[i] - eyes) if obs.confidence[i] else np.nan
+                           *[np.linalg.norm(p[i] - eyes) if obs.confidence[i] >= .48 else np.nan
                              for i in (15, 17)]]) / distance
         if not (ratios[:3] > .05).all():
             return None, False, True
@@ -578,60 +557,92 @@ class Nir25LiveTracker:
         return origin + (depth - origin[2]) / ray[2] * ray
 
     def _neck_observations(self, views):
-        if any(view.confidence[4] < .48 or view.confidence[12] < .48 for view in views):
-            return
-        chin = self._triangulate(*(view.points[12] for view in views))
-        nasion = self._triangulate(*(view.points[4] for view in views))
-        if chin is None or nasion is None:
-            return
-        up = nasion - chin
-        if np.linalg.norm(up) < 1.:
-            return
         neck = {}
-        for i, idx in enumerate((397, 172), 21):
-            if all(view.face.confidence[idx] >= .48 for view in views):
-                jaw = self._triangulate(*(view.face.points_px[idx] / view.size for view in views))
-                if jaw is not None:
-                    point = .78 * jaw + .22 * chin - .22 * up
-                    point[2] = np.clip(point[2], chin[2] - 60, chin[2] + 60)
-                    neck[i] = point
-        shoulders = []
-        for name in ("shoulder_left", "shoulder_right"):
-            pixels = [view.pose.points_px.get(name) for view in views]
-            uv = [np.asarray(point) / view.size if point is not None else None
-                  for view, point in zip(views, pixels)]
-            visible = [point is not None and np.isfinite(point).all()
-                       and 0 <= point[0] <= 1 and .02 <= point[1] <= .96
-                       and view.pose.confidence.get(name, 0.) >= .45 for point, view in zip(uv, views)]
-            xyz = None
-            if all(visible):
-                xyz = self._triangulate(*uv)
-            elif any(visible):
-                i = visible.index(True)
-                if uv[1-i] is None or uv[1-i][1] > .95:
-                    xyz = self._chest_plane_shoulder(i, uv[i], chin[2] + 25.)
-            if xyz is None or not 250 <= xyz[2] <= 1100 or abs(xyz[2] - chin[2]) > 180:
-                break
-            shoulders.append(xyz)
+        if all(view.confidence[4] >= .48 and view.confidence[12] >= .48 for view in views):
+            chin = self._triangulate(*(view.points[12] for view in views), max_error=18.)
+            nasion = self._triangulate(*(view.points[4] for view in views), max_error=18.)
+            if chin is not None and nasion is not None:
+                up = nasion - chin
+                if np.linalg.norm(up) >= 1.:
+                    for i, idx in enumerate((397, 172), 21):
+                        if all(view.face.confidence[idx] >= .48 for view in views):
+                            jaw = self._triangulate(
+                                *(view.face.points_px[idx] / view.size for view in views), max_error=18.
+                            )
+                            if jaw is not None:
+                                point = .78 * jaw + .22 * chin - .22 * up
+                                point[2] = np.clip(point[2], chin[2] - 60, chin[2] + 60)
+                                neck[i] = point
+                    shoulders = []
+                    for name in ("shoulder_left", "shoulder_right"):
+                        pixels = [view.pose.points_px.get(name) for view in views]
+                        uv = [np.asarray(point) / view.size if point is not None else None
+                              for view, point in zip(views, pixels)]
+                        visible = [point is not None and np.isfinite(point).all()
+                                   and 0 <= point[0] <= 1 and .02 <= point[1] <= .98
+                                   and view.pose.confidence.get(name, 0.) >= .45
+                                   for point, view in zip(uv, views)]
+                        xyz = None
+                        if all(visible):
+                            xyz = self._triangulate(*uv, max_error=28.)
+                            if xyz is None or not 250 <= xyz[2] <= 1100 or abs(xyz[2] - chin[2]) > 240:
+                                # Fallback to chest-plane projection from the higher-confidence / closer view
+                                best = 1 if views[1].pose.confidence.get(name, 0.) >= views[0].pose.confidence.get(name, 0.) else 0
+                                xyz = self._chest_plane_shoulder(best, uv[best], chin[2] + 25.)
+                        elif any(visible):
+                            i = visible.index(True)
+                            if uv[1-i] is None or uv[1-i][1] > .95 or views[1-i].pose.confidence.get(name, 0.) < .45:
+                                xyz = self._chest_plane_shoulder(i, uv[i], chin[2] + 25.)
+                        if xyz is None or not 250 <= xyz[2] <= 1100 or abs(xyz[2] - chin[2]) > 240:
+                            break
+                        shoulders.append(xyz)
 
-        if len(shoulders) == 2:
-            left, right = shoulders
-            width = np.linalg.norm(left - right)
-            if 220 <= width <= 560:
-                notch = (left + right) / 2 + min(.06 * width / np.linalg.norm(up), .25) * up
-                # Preserve an anatomical depth change along the neck surface.
-                midpoint = (chin + notch) / 2
-                derived = {19: notch, 20: midpoint}
-                for idx, shoulder in enumerate(shoulders, 23):
-                    upper = neck.get(idx - 2)
-                    if upper is not None:
-                        derived[idx] = .62 * notch + .38 * shoulder + .12 * (upper - midpoint)
-                neck.update({idx: point for idx, point in derived.items() if abs(point[2] - chin[2]) <= 160})
+                    if len(shoulders) == 2:
+                        left, right = shoulders
+                        width = np.linalg.norm(left - right)
+                        if 180 <= width <= 620:
+                            notch = (left + right) / 2 + min(.06 * width / np.linalg.norm(up), .25) * up
+                            midpoint = (chin + notch) / 2
+                            derived = {19: notch, 20: midpoint}
+                            for idx, shoulder in enumerate(shoulders, 23):
+                                upper = neck.get(idx - 2)
+                                if upper is not None:
+                                    derived[idx] = .62 * notch + .38 * shoulder + .12 * (upper - midpoint)
+                                else:
+                                    derived[idx] = .62 * notch + .38 * shoulder
+                            neck.update({idx: point for idx, point in derived.items()
+                                         if abs(point[2] - chin[2]) <= 220})
         for idx, point in neck.items():
             projections = [self._project(i, point) for i in range(2)]
             if all(uv is not None for uv in projections):
                 for view, uv in zip(views, projections):
                     view.points[idx], view.confidence[idx], view.glare[idx] = uv[0], .75, 1.
+
+        # Visual 2D neck fallback (confidence 0.35 < 0.48 so it never affects 3D/target safety gates)
+        # when stereo 3D chin/nasion/shoulder triangulation was unavailable for any neck point.
+        for view in views:
+            if not view.face.detected:
+                continue
+            p = view.points * view.size
+            axis = p[4] - p[12]
+            fh = float(np.linalg.norm(axis))
+            if fh < 1.:
+                continue
+            up2 = axis / fh
+            for idx, jaw_lm in ((21, 397), (22, 172)):
+                if view.confidence[idx] == 0 and view.face.confidence[jaw_lm] >= .48:
+                    pt = (0.78 * view.face.points_px[jaw_lm] + 0.22 * p[12]) - 0.22 * fh * up2
+                    if np.isfinite(pt).all() and np.all((pt >= 0) & (pt < view.size)):
+                        view.points[idx], view.confidence[idx], view.glare[idx] = pt / view.size, .35, 1.
+            sh_names = ("shoulder_left", "shoulder_right")
+            if all(n in view.pose.points_px and view.pose.confidence.get(n, 0.) >= .45 for n in sh_names):
+                left2, right2 = (np.asarray(view.pose.points_px[n], dtype=np.float64) for n in sh_names)
+                notch2 = 0.5 * (left2 + right2) + min(0.06 * float(np.linalg.norm(left2 - right2)), 0.25 * fh) * up2
+                mid2 = 0.5 * (p[12] + notch2)
+                cand = {19: notch2, 20: mid2, 23: 0.62 * notch2 + 0.38 * left2, 24: 0.62 * notch2 + 0.38 * right2}
+                for idx, pt in cand.items():
+                    if view.confidence[idx] == 0 and np.isfinite(pt).all() and np.all((pt >= 0) & (pt < view.size)):
+                        view.points[idx], view.confidence[idx], view.glare[idx] = pt / view.size, .35, 1.
 
     def _project(self, view, xyz):
         cam = (self.calibration.cam0, self.calibration.cam1)[view]
@@ -899,8 +910,6 @@ class Nir25LiveTracker:
                 if source == "TEMPLATE_FILLED":
                     projection = self._project(i, solved["xyz_cam0_mm"])
                     observed = projection[0] if projection else None
-                if not locked and 15 <= j < 19:
-                    observed = None
                 if clean:
                     observed = self.overlay_filters[i][j].update(observed, ts)
                 points.append(dict(u=float(observed[0]), v=float(observed[1]), conf=float(conf),

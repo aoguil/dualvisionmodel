@@ -2922,7 +2922,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="legend-items">
           <span class="lg"><i style="background:var(--cyan)"></i>眼鼻 P0–P8</span>
           <span class="lg"><i style="background:var(--green)"></i>口颊 P9–P14</span>
-          <span class="lg"><i style="background:var(--amber)"></i>双耳 P15–P18</span>
+          <span class="lg"><i style="background:var(--amber)"></i>鬓角 P15–P18</span>
           <span class="lg"><i style="background:var(--violet)"></i>颈部 P19–P24</span>
           <span class="lg"><i style="background:transparent;border:1.5px dashed var(--cyan)"></i>3D 遮挡回填</span>
         </div>
@@ -3075,8 +3075,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
               <g class="target-node" data-target="2"><circle class="halo" cx="90" cy="96" r="11"/><circle class="core" cx="90" cy="96" r="6"/><title>右法令纹</title></g>
               <g class="target-node" data-target="3"><circle class="halo" cx="121" cy="109" r="10"/><circle class="core" cx="121" cy="109" r="5.5"/><title>左嘴角</title></g>
               <g class="target-node" data-target="4"><circle class="halo" cx="89" cy="109" r="10"/><circle class="core" cx="89" cy="109" r="5.5"/><title>右嘴角</title></g>
-              <g class="target-node" data-target="5"><circle class="halo" cx="156" cy="80" r="11"/><circle class="core" cx="156" cy="80" r="6"/><title>左耳</title></g>
-              <g class="target-node" data-target="6"><circle class="halo" cx="54" cy="80" r="11"/><circle class="core" cx="54" cy="80" r="6"/><title>右耳</title></g>
+              <g class="target-node" data-target="5"><circle class="halo" cx="156" cy="80" r="11"/><circle class="core" cx="156" cy="80" r="6"/><title>左鬓角</title></g>
+              <g class="target-node" data-target="6"><circle class="halo" cx="54" cy="80" r="11"/><circle class="core" cx="54" cy="80" r="6"/><title>右鬓角</title></g>
               <g class="target-node" data-target="7"><circle class="halo" cx="105" cy="150" r="11"/><circle class="core" cx="105" cy="150" r="6"/><title>正颈</title></g>
               <g class="target-node" data-target="8"><circle class="halo" cx="128" cy="147" r="10"/><circle class="core" cx="128" cy="147" r="5.5"/><title>左颈</title></g>
               <g class="target-node" data-target="9"><circle class="halo" cx="82" cy="147" r="10"/><circle class="core" cx="82" cy="147" r="5.5"/><title>右颈</title></g>
@@ -3271,13 +3271,13 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   /* Constants & Anatomy */
   var TARGETS = [
     [0, "无靶区"], [1, "左法令纹"], [2, "右法令纹"],
-    [3, "左嘴角"], [4, "右嘴角"], [5, "左耳"], [6, "右耳"],
+    [3, "左嘴角"], [4, "右嘴角"], [5, "左鬓角"], [6, "右鬓角"],
     [7, "正颈"], [8, "左颈"], [9, "右颈"],
   ];
   var POINT_NAMES = [
     "左内眼角", "左外眼角", "右内眼角", "右外眼角", "鼻根", "鼻梁中点", "鼻尖", "左鼻翼", "右鼻翼",
     "左嘴角", "右嘴角", "上唇中点", "下巴尖", "左颧骨", "右颧骨",
-    "左耳屏", "左耳轮", "右耳屏", "右耳轮",
+    "左鬓角下", "左鬓角上", "右鬓角下", "右鬓角上",
     "锁骨窝", "前颈中点", "左颈上", "右颈上", "左颈肩", "右颈肩",
   ];
   var EDGES = [
@@ -3974,7 +3974,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } else if (hasReason("TARGET_UNAVAILABLE") || targetInvalid) {
       card.className = "notice warn";
       $("nir-gate").textContent = "当前靶区 3D 点未凑齐 · 暂不可瞄准";
-      $("nir-human-reason").textContent = "所选部位（如颈部/耳部）当前缺少足够的双目 3D 支撑点，已自动隐藏靶区准星并锁定出光。";
+      $("nir-human-reason").textContent = "所选部位（如颈部/鬓角）当前缺少足够的双目 3D 支撑点，已自动隐藏靶区准星并锁定出光。";
     } else if (s.eye_safe_radius_mm === null || s.eye_safe_radius_mm === undefined) {
       card.className = "notice warn";
       $("nir-gate").textContent = "眼部安全球未锁定 · 出光锁定";
