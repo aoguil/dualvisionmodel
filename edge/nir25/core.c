@@ -508,7 +508,8 @@ static bool neck_axes(const nir25_frame_result_t *r, vec3 *x, vec3 *z)
 
 static bool target_geometry(nir25_frame_result_t *r, bool fitted, const skull_fit *fit,
                             bool eye_centers, const vec3 eyes[2], const nir25_gate_input_t *g,
-                            bool motion_valid, double movement)
+                            bool motion_valid, double movement, double radius,
+                            const double eye_radius[2])
 {
     const unsigned id = r->target_id;
     /* Ordered triangle anchors from the v1 target table. */
@@ -550,7 +551,10 @@ static bool target_geometry(nir25_frame_result_t *r, bool fitted, const skull_fi
             if (!unit(reverse, 0, &toward_nose) ||
                 !(dot(up, toward_nose) > NIR25_GEOMETRY_EPS))
                 return false;
-            double y_max = fmin(dot(up, eyes[0]), dot(up, eyes[1])) -
+            /* The legacy clearance already accounts for the base radius,
+             * movement and the oblique spot footprint. Apply the margin per eye. */
+            double y_max = fmin(dot(up, eyes[0]) - (eye_radius[0] - radius),
+                                dot(up, eyes[1]) - (eye_radius[1] - radius)) -
                            NIR25_EYE_BASE_RADIUS_MM - movement -
                            g->spot_reff_mm/NIR25_COS_LIMIT - g->eyelid_clearance_mm;
             double offset = (dot(up, a) - y_max)/dot(up, reverse);
@@ -677,15 +681,25 @@ void nir25_evaluate(nir25_session_t *s, const nir25_frame_input_t *in, nir25_fra
 
     vec3 eyes[2] = {zero_vec, zero_vec};
     bool eye_valid[2] = {false, false};
+    bool eye_triangulated[2] = {false, false};
+    bool eye_model_filled[2] = {false, false};
+    double eye_radius[2] = {radius, radius};
     if (fitted) {
         vec3 recess = mul(fit.axes[2], NIR25_EYE_RECESS_DEPTH_MM);
         for (unsigned i = 0; i < 2; ++i) {
             unsigned j = 2*i;
+            eye_triangulated[i] = r->points[j].source == NIR25_SOURCE_TRIANGULATED &&
+                                  r->points[j + 1].source == NIR25_SOURCE_TRIANGULATED;
             if (have(r, j) && have(r, j + 1)) {
                 eyes[i] = sub(mid(point_at(r, j), point_at(r, j + 1)), recess);
                 eye_valid[i] = finite_vec(eyes[i]);
                 if (!eye_valid[i])
                     reasons |= NIR25_CUTOFF_INVALID_SKULL_FIT;
+            }
+            eye_model_filled[i] = eye_valid[i] && !eye_triangulated[i];
+            if (s->personal_template_loaded && eye_model_filled[i]) {
+                eye_radius[i] = radius + fmax(8.0, 2.5 * safe->reproj_rmse_px);
+                safe->guidance_flags |= NIR25_GUIDANCE_PROFILE_MODEL_EYE;
             }
         }
     }
@@ -694,10 +708,11 @@ void nir25_evaluate(nir25_session_t *s, const nir25_frame_input_t *in, nir25_fra
         safe->eye_spheres_valid = true;
         save_vec(safe->left_eye_center_cam0_mm, eyes[0]);
         save_vec(safe->right_eye_center_cam0_mm, eyes[1]);
-        safe->eye_safe_radius_mm = radius;
+        safe->eye_safe_radius_mm = fmax(eye_radius[0], eye_radius[1]);
     }
 
-    bool target_valid = target_geometry(r, fitted, &fit, eye_centers, eyes, g, motion_valid, movement);
+    bool target_valid = target_geometry(r, fitted, &fit, eye_centers, eyes, g,
+                                        motion_valid, movement, radius, eye_radius);
     vec3 origin = vec(g->beam_origin_cam0_mm), planned = zero_vec;
     bool origin_valid = s->beam_verified && timestamp_valid && finite_vec(origin);
     bool actual_valid = origin_valid && direction_valid;
@@ -708,8 +723,8 @@ void nir25_evaluate(nir25_session_t *s, const nir25_frame_input_t *in, nir25_fra
 
     if (motion_valid && origin_valid)
         for (unsigned i = 0; i < 2; ++i)
-            if (eye_valid[i] && ((actual_valid && ray_intrudes(origin, actual, eyes[i], radius)) ||
-                (planned_valid && ray_intrudes(origin, planned, eyes[i], radius))))
+            if (eye_valid[i] && ((actual_valid && ray_intrudes(origin, actual, eyes[i], eye_radius[i])) ||
+                (planned_valid && ray_intrudes(origin, planned, eyes[i], eye_radius[i]))))
                 reasons |= NIR25_CUTOFF_EYE_SPHERE_INTRUSION;
 
     if (planned_valid && actual_valid) {
