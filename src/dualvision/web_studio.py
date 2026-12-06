@@ -3959,10 +3959,14 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       card.className = "notice warn";
       $("nir-gate").textContent = "3D 拟合误差 " + num(s.reproj_rmse_px, 2) + " px（门限 4.0 px）· 出光锁定";
       $("nir-human-reason").textContent = "当前重投影误差超过安全门限，已禁止出光。建议保持正对镜头或在上方录入个人 3D 人脸档案。";
+    } else if (commonCount < 4 && state.cam0_face_ok && state.cam1_face_ok) {
+      card.className = "notice warn";
+      $("nir-gate").textContent = "2D 人脸追踪中 · 双目 3D 极线未对齐（" + commonCount + "/19）";
+      $("nir-human-reason").textContent = "两路镜头都已清晰识别人脸，但双目 3D 立体匹配失败（通常是两颗镜头相对位置有轻微偏移）。固定好镜头后到第 2 步重扫标定板即可恢复 3D 与安全球。";
     } else if (
       hasReason("INVALID_SKULL_FIT") || hasReason("INVALID_INPUT") ||
       hasReason("NONFINITE_INPUT") || hasReason("INVALID_TIMESTAMP") ||
-      hasReason("INVALID_CALIBRATION") || tState === "WAITING"
+      s.calibration_valid === false || tState === "WAITING"
     ) {
       card.className = "notice warn";
       $("nir-gate").textContent = "3D 位姿解算未就绪 · 出光锁定";

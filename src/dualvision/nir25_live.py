@@ -521,7 +521,7 @@ class Nir25LiveTracker:
             return None, False, True
         current = _FaceMetrics(distance, p[[0, 1, 2, 3, 4, 12]].mean(axis=0), ratios)
         previous = self.previous_metrics[view]
-        if previous is None or self.tracking_state == "OCCLUDED_SAFE_STOP":
+        if previous is None or self.ratio_baselines[view] is None or self.tracking_state == "OCCLUDED_SAFE_STOP":
             return current, True, False
         scale = distance / previous.eye_distance
         if not .80 <= scale <= 1.20:
@@ -985,6 +985,14 @@ class Nir25LiveTracker:
                     if source:
                         filtered = self.spatial_filters[i].update(xyz[i], ts)
                         solutions[i] = dict(xyz_cam0_mm=filtered.tolist(), source=PointSource(source).name)
+            elif count < 4 and not self._steep_profile(ts):
+                # Both 2D faces passed anti-jump/topology gates cleanly, but stereo triangulation
+                # found <4 common points (typically physical camera bump/epipolar drift).
+                # Keep 2D dots visible (LIVE) while staying 100% fail-closed on 3D/target/laser!
+                self.absent_since = None
+                self.rois = [view.roi for view in views]
+                self.previous_metrics = metrics
+                reason = None
             else:
                 reason = ("STEEP_PROFILE_TURN" if geometry is not None and self._steep_profile(ts)
                           else "TRACKING_JUMP_REJECTED")
@@ -992,15 +1000,21 @@ class Nir25LiveTracker:
 
         if (self.tracking_state == "TRANSIENT_HOLD" and ts - self.hold_time > .130):
             self.tracking_state = "OCCLUDED_SAFE_STOP"
-        if not clean and not (not any(blocked) and count >= 6 and reason is None):
+        stereo_only_unaligned = (not any(blocked) and count < 4 and reason is None)
+        if not clean and not (not any(blocked) and count >= 6 and reason is None) and not stereo_only_unaligned:
             head_evidence = any(any(name in view.pose.points_px for name in PROFILE_POINTS.values())
                                 for view in views)
             self._reject(ts, blocked, strong, all(lost), head_evidence)
+        if stereo_only_unaligned:
+            self.last_clean_skull_3d = None
+            self.clean_frames = 0
+            if self.tracking_state != "WAITING":
+                self.tracking_state = "WAITING"
         if self.tracking_state == "WAITING" and reason != "STEEP_PROFILE_TURN":
             reason = None
         valid = bool(valid and clean and self.tracking_state == "LOCKED")
         overlays = self._overlays(views, solutions, eyes, radius, valid, center, normal,
-                                  clean or (not any(blocked) and count >= 6), blocked, ts)
+                                  clean or (not any(blocked) and reason is None), blocked, ts)
         measured = self.calibration_mode == "measured"
         dimensions = self.calibration.cam0.resolution, self.calibration.cam1.resolution
         calibration_valid = measured and tuple(map(tuple, native_sizes or dimensions)) == dimensions
