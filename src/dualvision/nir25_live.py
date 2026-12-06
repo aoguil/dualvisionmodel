@@ -20,7 +20,7 @@ from .calibration import (
     load_calibration_bin, save_calibration_bin, undistort_pixels,
 )
 from .head_cues import ProfilePoseDetector
-from .landmarks import DualViewLandmarkDetector
+from .landmarks import DualViewLandmarkDetector, ViewLandmarks2D
 from .personal_skull import DEFAULT_SKULL_TEMPLATE, load_personal_skull
 from .spec_25pt import CutoffReason, PointSource, TargetId
 
@@ -383,6 +383,29 @@ class Nir25LiveTracker:
         face = face_det.detect_view(image, old_roi)
         if not face.detected and old_roi is not None:
             face = face_det.detect_view(image)
+        if not face.detected and self._own_face and h >= 300 and w >= 480:
+            # Wide-angle cam0 (720x404) under daylight backlighting can yield a small ~75px face
+            # that MediaPipe misses on full frame; retry once on a 2x-upscaled upper-center crop.
+            cx0, cy0 = int(w * 0.12), 0
+            cx1, cy1 = int(w * 0.88), int(h * 0.80)
+            crop = image[cy0:cy1, cx0:cx1]
+            if crop.size > 0:
+                up_crop = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LINEAR)
+                up_face = face_det.detect_view(up_crop)
+                if up_face.detected and up_face.bbox_xyxy is not None:
+                    mapped_pts = up_face.points_px * 0.5 + np.array([cx0, cy0], dtype=np.float64)
+                    bx0, by0, bx1, by1 = up_face.bbox_xyxy
+                    mapped_box = (
+                        bx0 * 0.5 + cx0, by0 * 0.5 + cy0,
+                        bx1 * 0.5 + cx0, by1 * 0.5 + cy0,
+                    )
+                    face = ViewLandmarks2D(
+                        detected=True,
+                        points_px=mapped_pts,
+                        confidence=up_face.confidence,
+                        detector_backend=up_face.detector_backend,
+                        bbox_xyxy=mapped_box,
+                    )
         need_pose = (
             not face.detected
             or int(target_id) >= int(TargetId.NECK_FRONT)
@@ -667,25 +690,31 @@ class Nir25LiveTracker:
          _, _, _) = safety
         hard_errors = (CutoffReason.INVALID_TIMESTAMP | CutoffReason.INVALID_INPUT
                        | CutoffReason.NONFINITE_INPUT | CutoffReason.INVALID_CALIBRATION)
-        if reasons & hard_errors or count < 4 or not reproj_valid or rmse > 4.:
+        # Generic ICT template on an un-enrolled real person yields ~8-18 px RMSE
+        # (while direct stereo reprojection is ~1.6 px). Allow diagnostic/enrollment
+        # tracking up to 30 px before personal enrollment (core.c still enforces
+        # REPROJ_RMSE_TOO_HIGH + cutoff_laser=True whenever rmse > 4.0 px!).
+        rmse_limit = 4.0 if self.personal_profile is not None else 30.0
+        if reasons & hard_errors or count < 4 or not reproj_valid or rmse > rmse_limit:
             return None, None, False
         mask = sources[:19] == PointSource.TRIANGULATED
         fit, rotation, scale = self._fit(xyz, mask)
-        if not .80 <= scale <= 1.20:
+        if not .75 <= scale <= 1.25:
             return None, None, False
         yaw = np.degrees(np.arctan2(rotation[2, 0], -rotation[2, 2]))
         current = _Geometry(xyz, sources, fit[:15].mean(axis=0), scale, normal, target_id, ts)
         anchors = TARGET_ANCHORS[target_id]
-        for i, view in enumerate(views):
-            camera = (self.calibration.cam0, self.calibration.cam1)[i]
-            facial = [idx for idx in anchors if idx < 19 and view.confidence[idx] >= .48
-                      and view.glare[idx] > 0]
-            if facial:
-                predicted = self._project(i, fit[facial])
-                if predicted is None or np.any(
-                    np.linalg.norm((predicted - view.points[facial]) * camera.resolution, axis=1) > 6.
-                ):
-                    return None, None, False
+        if rmse <= 4.0:
+            for i, view in enumerate(views):
+                camera = (self.calibration.cam0, self.calibration.cam1)[i]
+                facial = [idx for idx in anchors if idx < 19 and view.confidence[idx] >= .48
+                          and view.glare[idx] > 0]
+                if facial:
+                    predicted = self._project(i, fit[facial])
+                    if predicted is None or np.any(
+                        np.linalg.norm((predicted - view.points[facial]) * camera.resolution, axis=1) > 6.
+                    ):
+                        return None, None, False
         old = self.previous_geometry
         if old is not None and self.tracking_state != "OCCLUDED_SAFE_STOP":
             dt = ts - old.timestamp
@@ -700,7 +729,8 @@ class Nir25LiveTracker:
                     return None, None, False
         ipd = np.linalg.norm([lx-rx, ly-ry, lz-rz])
         eyes_observed = mask[:4].all()
-        eyes_ok = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and abs(lz-rz) <= 15.)
+        max_eye_dz = 15.0 if rmse <= 4.0 else 28.0
+        eyes_ok = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and abs(lz-rz) <= max_eye_dz)
         # A rigid side turn can fail only the eye-depth gate. Preserve its yaw
         # evidence for the diagnostic, while withholding target and eye geometry.
         profile_evidence = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and count >= 8)

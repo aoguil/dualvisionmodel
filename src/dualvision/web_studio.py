@@ -4125,22 +4125,24 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       var tState = nirState.tracking_state || "LOCKED";
       var safety = nirState.safety || {};
 
-      // BLANK mode: 0 dots, 0 lines, 0 target, 0 eye spheres + subtle occluded badge
+      // BLANK mode: 0 dots, 0 lines, 0 target, 0 eye spheres (+ badge only when actively occluded)
       if (renderMode === "BLANK") {
         nirDisplay[view] = [];
-        ctx.save();
-        ctx.font = '600 11px "PingFang SC", sans-serif';
-        var bTxt = "镜头被遮挡 · 已清空";
-        var bw = ctx.measureText(bTxt).width + 14;
-        var bx = Math.max(8, w - bw - 8), by = h - 30;
-        ctx.fillStyle = "rgba(251, 113, 133, 0.22)";
-        ctx.strokeStyle = "rgba(251, 113, 133, 0.65)";
-        ctx.lineWidth = 1;
-        ctx.fillRect(bx, by, bw, 22);
-        ctx.strokeRect(bx, by, bw, 22);
-        ctx.fillStyle = "#ffe4e6";
-        ctx.fillText(bTxt, bx + 7, by + 15);
-        ctx.restore();
+        if (tState === "OCCLUDED_SAFE_STOP") {
+          ctx.save();
+          ctx.font = '600 11px "PingFang SC", sans-serif';
+          var bTxt = "镜头被遮挡 · 已清空";
+          var bw = ctx.measureText(bTxt).width + 14;
+          var bx = Math.max(8, w - bw - 8), by = h - 30;
+          ctx.fillStyle = "rgba(251, 113, 133, 0.22)";
+          ctx.strokeStyle = "rgba(251, 113, 133, 0.65)";
+          ctx.lineWidth = 1;
+          ctx.fillRect(bx, by, bw, 22);
+          ctx.strokeRect(bx, by, bw, 22);
+          ctx.fillStyle = "#ffe4e6";
+          ctx.fillText(bTxt, bx + 7, by + 15);
+          ctx.restore();
+        }
         continue;
       }
 
