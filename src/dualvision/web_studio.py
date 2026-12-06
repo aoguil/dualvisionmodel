@@ -11,11 +11,12 @@ import math
 from pathlib import Path
 import re
 import struct
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 import threading
 import time
 import traceback
 from typing import Any, Callable
+import uuid
 import webbrowser
 
 import cv2
@@ -71,6 +72,26 @@ from .personal_skull import (
     enroll_personal_skull_stereo_ba,
     load_active_personal_skull,
 )
+
+try:
+    from .personal_skull import enroll_personal_skull_multiview_ba
+except ImportError:
+    enroll_personal_skull_multiview_ba = None  # type: ignore[assignment]
+
+try:
+    from .personal_skull import select_active_personal_skull
+except ImportError:
+    select_active_personal_skull = None  # type: ignore[assignment]
+
+try:
+    from .personal_skull import classify_pose_bin
+except ImportError:
+    classify_pose_bin = None  # type: ignore[assignment]
+
+try:
+    from . import face_identity as _face_identity_mod
+except ImportError:
+    _face_identity_mod = None
 from .spec_25pt import CutoffReason, TargetId
 from .triangulation import project_cam0_points, triangulate_landmarks
 from .web_viewer import VIEWER_HTML_NAME, export_web_viewer
@@ -104,6 +125,72 @@ STUDIO_POSE_PROMPTS: tuple[dict[str, Any], ...] = (
 )
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+
+_ENROLL_BIN_ORDER: tuple[str, ...] = ("front", "left", "right", "up", "down")
+_ENROLL_BIN_TARGETS: dict[str, int] = {
+    "front": 3,
+    "left": 3,
+    "right": 3,
+    "up": 2,
+    "down": 2,
+}
+_ENROLL_CORE_BINS: tuple[str, ...] = ("front", "left", "right")
+_ENROLL_BIN_HINTS: dict[str, str] = {
+    "front": "请正对双目镜头（正面 0°），保持自然平视",
+    "left": "请缓慢转头露出左侧脸（约 +45°）",
+    "right": "请缓慢转头露出右侧脸（约 -45°）",
+    "up": "请微微抬头（约 +15°~20°），露出下巴下方",
+    "down": "请微微低头（约 -15°~20°），露出额头上方",
+}
+_ENROLL_MIN_SAMPLE_INTERVAL_S: float = 0.12
+_MODERN_ENROLL_METHODS: tuple[str, ...] = ("stereo_2d_ba", "multiview_2d_ba", "multiview_stereo_2d_ba")
+
+
+def _validate_subject_id(raw: Any, default: str = "me_01") -> str:
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise ValueError("subject_id must be a string")
+    stripped = raw.strip()
+    if not stripped:
+        return default
+    if not _SAFE_ID_RE.match(stripped):
+        raise ValueError(f"Invalid subject_id: {raw!r} (allowed: A-Z, a-z, 0-9, _, -, max 48 chars)")
+    return stripped
+
+
+def _classify_pose_bin(yaw_deg: float | None, pitch_deg: float | None = None) -> str | None:
+    if yaw_deg is None or not math.isfinite(float(yaw_deg)):
+        return None
+    yaw = float(yaw_deg)
+    pitch = float(pitch_deg) if (pitch_deg is not None and math.isfinite(float(pitch_deg))) else 0.0
+    if classify_pose_bin is not None:
+        try:
+            res = classify_pose_bin(yaw, pitch)
+            if isinstance(res, str) and res in _ENROLL_BIN_TARGETS:
+                return res
+            if res is None:
+                return None
+        except TypeError:
+            try:
+                res = classify_pose_bin(yaw)
+                if isinstance(res, str) and res in _ENROLL_BIN_TARGETS:
+                    return res
+            except Exception:
+                pass
+        except Exception:
+            pass
+    if yaw >= 22.0:
+        return "left"
+    if yaw <= -22.0:
+        return "right"
+    if abs(yaw) <= 20.0 and pitch >= 12.0:
+        return "up"
+    if abs(yaw) <= 20.0 and pitch <= -12.0:
+        return "down"
+    if abs(yaw) <= 15.0 and abs(pitch) <= 12.0:
+        return "front"
+    return None
 
 
 def _pose_decimation_for_smoothing(smoothing: str) -> int:
@@ -217,6 +304,9 @@ class StudioSession:
         self._nir25_updated = 0.
         self._nir25_tracker: Nir25LiveTracker | None = None
         self._nir25_tracker_calib_sig: tuple[Any, ...] = (-1.0, -1.0, "", -1.0)
+        self._enroll_lock = threading.Lock()
+        self._enroll_session: dict[str, Any] | None = None
+        self._faceid_auto_recognize: bool = True
         self._gimbal_lock = threading.Lock()
         self._gimbal = GimbalSafetySupervisor(
             GimbalHandEyeCalibration(),
@@ -341,8 +431,20 @@ class StudioSession:
                 kwargs["pose_decimation"] = decimation
             self._nir25_tracker = Nir25LiveTracker(self.calib_path, **kwargs)
             self._nir25_tracker.pose_decimation = decimation
+            if hasattr(self._nir25_tracker, "set_faceid_auto"):
+                try:
+                    self._nir25_tracker.set_faceid_auto(self._faceid_auto_recognize)
+                except Exception:
+                    pass
             self._nir25_tracker_calib_sig = sig
         return self._nir25_tracker
+
+    def _invalidate_nir25_template(self) -> None:
+        with self._live_cond:
+            prev = self._nir25_tracker_calib_sig
+            self._nir25_tracker_calib_sig = (prev[0], prev[1], "", -1.0)
+            self._nir25_generation += 1
+            self._live_cond.notify_all()
 
     def _set_image_cache(self, key: str, data: bytes) -> None:
         self._image_cache[key] = data
@@ -790,6 +892,9 @@ class StudioSession:
                             *frames, seq=seq, timestamps_us=timestamps, received_at=received_at,
                             fps=fps, native_sizes=dimensions, **config)
                         self._step_gimbal(state, now_s=received_at)
+                        self._ingest_multiview_enrollment_tick(
+                            tracker, state, frames[0], now_s=received_at
+                        )
                         with self._live_cond:
                             if not finished and not self._live_stop.is_set() and revision == self._nir25_generation:
                                 self._nir25_state = state
@@ -1840,6 +1945,427 @@ class StudioSession:
             return f"/viewer/{subject_id}"
         return None
 
+    def _current_faceid_state(self) -> dict[str, Any]:
+        with self._live_cond:
+            auto = bool(self._faceid_auto_recognize)
+            raw = self._nir25_state.get("faceid") if isinstance(self._nir25_state, dict) else None
+        if isinstance(raw, dict):
+            return {"enabled": auto, **raw}
+        return {
+            "enabled": auto,
+            "status": "idle" if auto else "paused",
+            "matched_subject_id": None,
+            "confidence": None,
+        }
+
+    def _save_faceid_exemplars(self, subject_id: str, frames_bgr: list[np.ndarray]) -> bool:
+        if _face_identity_mod is None or not frames_bgr:
+            return False
+        root = self.profiles_dir.parent
+        for fn_name in ("enroll_face_identity", "save_face_exemplars", "enroll_subject"):
+            fn = getattr(_face_identity_mod, fn_name, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = inspect.signature(fn).parameters
+                kwargs: dict[str, Any] = {}
+                if "subject_id" in sig:
+                    kwargs["subject_id"] = subject_id
+                if "output_root" in sig:
+                    kwargs["output_root"] = root
+                elif "captures_dir" in sig:
+                    kwargs["captures_dir"] = root
+                elif "profiles_dir" in sig:
+                    kwargs["profiles_dir"] = self.profiles_dir
+                fn(frames_bgr, **kwargs)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def _select_active_profile_disk(self, subject_id: str | None) -> dict[str, Any] | None:
+        root = self.profiles_dir.parent
+        if select_active_personal_skull is not None:
+            return select_active_personal_skull(root, subject_id)
+        if subject_id is None:
+            clear_active_personal_skull(root)
+            return None
+        sid = _validate_subject_id(subject_id)
+        tpl_path = self.profiles_dir / sid / "skull_template.json"
+        if not tpl_path.is_file():
+            raise ValueError(f"Profile not found: {sid}")
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        active_path = self.profiles_dir / "active.json"
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.profiles_dir, delete=False) as stream:
+            tmp = Path(stream.name)
+            try:
+                json.dump({"subject_id": sid}, stream, ensure_ascii=False, allow_nan=False)
+                stream.flush()
+                tmp.replace(active_path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        return load_active_personal_skull(root)
+
+    @staticmethod
+    def _empty_enroll_bins() -> dict[str, dict[str, Any]]:
+        return {
+            b: {"count": 0, "target": _ENROLL_BIN_TARGETS[b], "filled": False}
+            for b in _ENROLL_BIN_ORDER
+        }
+
+    def _format_enroll_status(
+        self, sess: dict[str, Any] | None, *, now_s: float | None = None
+    ) -> dict[str, Any]:
+        if sess is None:
+            return {
+                "active": False,
+                "session_id": None,
+                "subject_id": None,
+                "status": "idle",
+                "elapsed_s": 0.0,
+                "timeout_s": 30.0,
+                "live_pose": {"yaw_deg": None, "pitch_deg": None},
+                "current_bin": None,
+                "next_hint": None,
+                "bins": self._empty_enroll_bins(),
+                "bins_filled": 0,
+                "can_finish_early": False,
+                "auto_ready": False,
+                "error": None,
+            }
+        now = time.monotonic() if now_s is None else float(now_s)
+        elapsed_s = round(max(0.0, now - float(sess["started_at"])), 2)
+        bins_pub: dict[str, dict[str, Any]] = {}
+        bins_filled = 0
+        for b in _ENROLL_BIN_ORDER:
+            bd = sess["bins"][b]
+            filled = bool(bd["filled"])
+            if filled:
+                bins_filled += 1
+            bins_pub[b] = {
+                "count": int(bd["count"]),
+                "target": int(bd["target"]),
+                "filled": filled,
+            }
+        can_finish_early = all(bins_pub[b]["filled"] for b in _ENROLL_CORE_BINS)
+        auto_ready = bins_filled == len(_ENROLL_BIN_ORDER)
+        if auto_ready:
+            next_hint = "5 个视角已全部采集完成，正在自动生成 3D 个人档案…"
+        else:
+            next_bin = next((b for b in _ENROLL_BIN_ORDER if not bins_pub[b]["filled"]), "front")
+            next_hint = _ENROLL_BIN_HINTS[next_bin]
+            if can_finish_early:
+                next_hint = f"{next_hint}（或点击下方按钮提前生成）"
+        status = str(sess.get("status", "collecting"))
+        active = status in ("collecting", "ready")
+        return {
+            "active": active,
+            "session_id": sess["session_id"],
+            "subject_id": sess["subject_id"],
+            "status": status,
+            "elapsed_s": elapsed_s,
+            "timeout_s": float(sess["timeout_s"]),
+            "live_pose": {
+                "yaw_deg": sess["live_pose"].get("yaw_deg"),
+                "pitch_deg": sess["live_pose"].get("pitch_deg"),
+            },
+            "current_bin": sess.get("current_bin"),
+            "next_hint": next_hint,
+            "bins": bins_pub,
+            "bins_filled": bins_filled,
+            "can_finish_early": can_finish_early,
+            "auto_ready": auto_ready,
+            "error": sess.get("error"),
+        }
+
+    def start_multiview_enrollment(
+        self,
+        subject_id: str | None = "me_01",
+        *,
+        timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
+        sid = _validate_subject_id(subject_id, default="me_01")
+        timeout_val = float(timeout_s)
+        if not math.isfinite(timeout_val) or timeout_val < 5.0 or timeout_val > 180.0:
+            raise ValueError("timeout_s must be between 5 and 180 seconds")
+        now = time.monotonic()
+        sess = {
+            "session_id": f"mv_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}",
+            "subject_id": sid,
+            "status": "collecting",
+            "started_at": now,
+            "timeout_s": timeout_val,
+            "bins": {
+                b: {
+                    "target": _ENROLL_BIN_TARGETS[b],
+                    "count": 0,
+                    "filled": False,
+                    "observations": [],
+                    "frames_bgr": [],
+                    "last_ts": 0.0,
+                }
+                for b in _ENROLL_BIN_ORDER
+            },
+            "seen_seqs": set(),
+            "last_sample_ts": 0.0,
+            "live_pose": {"yaw_deg": None, "pitch_deg": None},
+            "current_bin": None,
+            "error": None,
+        }
+        with self._enroll_lock:
+            self._enroll_session = sess
+            pub = self._format_enroll_status(sess, now_s=now)
+        return {"ok": True, **pub}
+
+    def get_enroll_status(self, *, now_s: float | None = None) -> dict[str, Any]:
+        now = time.monotonic() if now_s is None else float(now_s)
+        with self._enroll_lock:
+            sess = self._enroll_session
+            if sess is not None and sess.get("status") == "collecting":
+                if (now - float(sess["started_at"])) > float(sess["timeout_s"]):
+                    can_early = all(sess["bins"][b]["filled"] for b in _ENROLL_CORE_BINS)
+                    if not can_early:
+                        sess["status"] = "timeout"
+                        sess["error"] = "多视角采集超时，请重新开始或保持面部在双目画面中央"
+            return self._format_enroll_status(sess, now_s=now)
+
+    def ingest_enrollment_observation(
+        self,
+        obs: StereoSkullObservation,
+        *,
+        cam0_bgr: np.ndarray | None = None,
+        yaw_deg: float | None = None,
+        pitch_deg: float | None = None,
+        now_s: float | None = None,
+    ) -> bool:
+        now = time.monotonic() if now_s is None else float(now_s)
+        with self._enroll_lock:
+            sess = self._enroll_session
+            if sess is None or sess.get("status") not in ("collecting", "ready"):
+                return False
+            if (now - float(sess["started_at"])) > float(sess["timeout_s"]):
+                can_early = all(sess["bins"][b]["filled"] for b in _ENROLL_CORE_BINS)
+                if not can_early:
+                    sess["status"] = "timeout"
+                    sess["error"] = "多视角采集超时，请重新开始"
+                return False
+
+            yaw_val = yaw_deg if yaw_deg is not None else getattr(obs, "yaw_deg", None)
+            pitch_val = pitch_deg if pitch_deg is not None else getattr(obs, "pitch_deg", None)
+            yaw_f = round(float(yaw_val), 1) if (yaw_val is not None and math.isfinite(float(yaw_val))) else None
+            pitch_f = round(float(pitch_val), 1) if (pitch_val is not None and math.isfinite(float(pitch_val))) else None
+            sess["live_pose"] = {"yaw_deg": yaw_f, "pitch_deg": pitch_f}
+
+            bin_name = _classify_pose_bin(yaw_f, pitch_f)
+            sess["current_bin"] = bin_name
+            if bin_name is None or bin_name not in sess["bins"]:
+                return False
+            if obs.seq in sess["seen_seqs"]:
+                return False
+            if sess["last_sample_ts"] > 0.0 and (now - float(sess["last_sample_ts"])) < _ENROLL_MIN_SAMPLE_INTERVAL_S:
+                return False
+
+            bd = sess["bins"][bin_name]
+            if bd["count"] >= bd["target"]:
+                return False
+
+            bd["observations"].append(obs)
+            bd["count"] = len(bd["observations"])
+            bd["filled"] = bd["count"] >= bd["target"]
+            bd["last_ts"] = now
+            if cam0_bgr is not None and len(bd["frames_bgr"]) < 2:
+                bd["frames_bgr"].append(cam0_bgr.copy())
+            sess["seen_seqs"].add(obs.seq)
+            sess["last_sample_ts"] = now
+            if all(sess["bins"][b]["filled"] for b in _ENROLL_BIN_ORDER):
+                sess["status"] = "ready"
+            return True
+
+    def _ingest_multiview_enrollment_tick(
+        self,
+        tracker: Any,
+        state: dict[str, Any],
+        cam0_bgr: np.ndarray | None,
+        *,
+        now_s: float | None = None,
+    ) -> bool:
+        with self._enroll_lock:
+            sess = self._enroll_session
+            if sess is None or sess.get("status") not in ("collecting", "ready"):
+                return False
+            hp = state.get("head_pose") if isinstance(state, dict) else None
+            if isinstance(hp, dict):
+                y_raw = hp.get("yaw_deg")
+                p_raw = hp.get("pitch_deg")
+                yaw_live = round(float(y_raw), 1) if isinstance(y_raw, (int, float)) and math.isfinite(y_raw) else None
+                pitch_live = round(float(p_raw), 1) if isinstance(p_raw, (int, float)) and math.isfinite(p_raw) else None
+                sess["live_pose"] = {"yaw_deg": yaw_live, "pitch_deg": pitch_live}
+                sess["current_bin"] = _classify_pose_bin(yaw_live, pitch_live)
+            else:
+                yaw_live = None
+                pitch_live = None
+        if not isinstance(state, dict) or state.get("tracking_state") != "LOCKED":
+            return False
+        if tracker is None or not hasattr(tracker, "snapshot_skull_observation"):
+            return False
+        obs = tracker.snapshot_skull_observation()
+        if obs is None:
+            return False
+        return self.ingest_enrollment_observation(
+            obs,
+            cam0_bgr=cam0_bgr,
+            yaw_deg=yaw_live,
+            pitch_deg=pitch_live,
+            now_s=now_s,
+        )
+
+    def finish_multiview_enrollment(
+        self,
+        *,
+        session_id: str | None = None,
+        force_partial: bool = False,
+    ) -> dict[str, Any]:
+        with self._enroll_lock:
+            sess = self._enroll_session
+            if sess is None:
+                raise ValueError("当前没有进行中的多视角录入会话")
+            if session_id is not None and str(session_id) != str(sess["session_id"]):
+                raise ValueError("session_id 与当前录入会话不匹配")
+            sid = str(sess["subject_id"])
+            all_obs: list[StereoSkullObservation] = []
+            all_frames: list[np.ndarray] = []
+            bins_by_name: dict[str, list[StereoSkullObservation]] = {}
+            bins_filled = 0
+            for b in _ENROLL_BIN_ORDER:
+                bd = sess["bins"][b]
+                if bd["filled"]:
+                    bins_filled += 1
+                bins_by_name[b] = list(bd["observations"])
+                all_obs.extend(bd["observations"])
+                all_frames.extend(bd["frames_bgr"])
+            core_filled = all(sess["bins"][b]["filled"] for b in _ENROLL_CORE_BINS)
+
+        if not core_filled:
+            if not (force_partial and len(all_obs) >= 3):
+                raise ValueError("请先完成「正面 / 左侧脸 / 右侧脸」3 个核心视角采集（或开启 force_partial 且不少于 3 帧）")
+
+        calib, calib_sig_str = self._load_measured_calibration()
+        if calib is None:
+            raise ValueError("尚未完成双目标定，请先在第 2 步完成双目标定后再录入个人档案")
+
+        if enroll_personal_skull_multiview_ba is not None:
+            sig = inspect.signature(enroll_personal_skull_multiview_ba).parameters
+            mv_kwargs: dict[str, Any] = {
+                "subject_id": sid,
+                "output_root": self.profiles_dir.parent,
+                "calib_sig": calib_sig_str,
+            }
+            if "bins_by_name" in sig:
+                mv_kwargs["bins_by_name"] = bins_by_name
+            res = enroll_personal_skull_multiview_ba(all_obs, calib, **mv_kwargs)
+        else:
+            res = enroll_personal_skull_stereo_ba(
+                all_obs,
+                calib,
+                subject_id=sid,
+                output_root=self.profiles_dir.parent,
+                calib_sig=calib_sig_str,
+            )
+
+        yaws = [
+            abs(float(getattr(o, "yaw_deg", 0.0)))
+            for o in all_obs
+            if getattr(o, "yaw_deg", None) is not None and math.isfinite(float(getattr(o, "yaw_deg", 0.0)))
+        ]
+        max_yaw_deg = res.get("max_yaw_deg")
+        if max_yaw_deg is None:
+            max_yaw_deg = round(max(yaws), 1) if yaws else 0.0
+        else:
+            max_yaw_deg = round(float(max_yaw_deg), 1)
+        res_bins_filled = int(res.get("bins_filled", bins_filled))
+        side_calibrated = bool(res.get("side_anchors_calibrated", core_filled))
+
+        # Persist multiview summary metadata on skull_template.json if fallback path omitted them
+        tpl_path = self.profiles_dir / sid / "skull_template.json"
+        if tpl_path.is_file():
+            try:
+                tpl_data = json.loads(tpl_path.read_text(encoding="utf-8"))
+                changed = False
+                if "bins_filled" not in tpl_data:
+                    tpl_data["bins_filled"] = res_bins_filled
+                    changed = True
+                if "max_yaw_deg" not in tpl_data:
+                    tpl_data["max_yaw_deg"] = max_yaw_deg
+                    changed = True
+                if "side_anchors_calibrated" not in tpl_data:
+                    tpl_data["side_anchors_calibrated"] = side_calibrated
+                    changed = True
+                if changed:
+                    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=tpl_path.parent, delete=False) as stream:
+                        tmp = Path(stream.name)
+                        try:
+                            json.dump(tpl_data, stream, ensure_ascii=False, allow_nan=False)
+                            stream.flush()
+                            tmp.replace(tpl_path)
+                        finally:
+                            tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        self._save_faceid_exemplars(sid, all_frames)
+        self._invalidate_nir25_template()
+
+        with self._enroll_lock:
+            self._enroll_session = None
+
+        st_out = self.get_profile_status()
+        fit_rmse_px = res.get("fit_rmse_px")
+        rmse_str = f"{float(fit_rmse_px):.2f}" if isinstance(fit_rmse_px, (int, float)) else "—"
+        summary_text = f"已建档：{sid} · 视角 {res_bins_filled}/5 · 重投影 {rmse_str} px · 侧脸可用 ±{max_yaw_deg:.0f}°"
+        return {
+            "ok": True,
+            **st_out,
+            "bins_filled": res_bins_filled,
+            "fit_rmse_px": fit_rmse_px,
+            "max_yaw_deg": max_yaw_deg,
+            "summary_text": summary_text,
+        }
+
+    def cancel_multiview_enrollment(self) -> dict[str, Any]:
+        with self._enroll_lock:
+            prev_id = self._enroll_session["session_id"] if self._enroll_session is not None else None
+            self._enroll_session = None
+        return {
+            "ok": True,
+            "active": False,
+            "status": "cancelled",
+            "session_id": prev_id,
+        }
+
+    def set_faceid_auto(self, auto_recognize: bool) -> dict[str, Any]:
+        if type(auto_recognize) is not bool:
+            raise ValueError("auto_recognize must be a boolean")
+        with self._live_cond:
+            self._faceid_auto_recognize = auto_recognize
+            tracker = self._nir25_tracker
+        if tracker is not None and hasattr(tracker, "set_faceid_auto"):
+            try:
+                tracker.set_faceid_auto(auto_recognize)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "auto_recognize": auto_recognize,
+            "faceid": self._current_faceid_state(),
+        }
+
+    def select_personal_profile(self, subject_id: str | None) -> dict[str, Any]:
+        if subject_id is not None:
+            subject_id = _validate_subject_id(subject_id)
+        self._select_active_profile_disk(subject_id)
+        self._invalidate_nir25_template()
+        return {"ok": True, **self.get_profile_status()}
+
     def get_profile_status(self) -> dict[str, Any]:
         profiles: list[dict[str, Any]] = []
         if self.profiles_dir.is_dir():
@@ -1854,6 +2380,13 @@ class StudioSession:
                 except Exception:
                     meta = {}
                 created = meta.get("created_at") or meta.get("created_utc")
+                p_bins = meta.get("bins_filled")
+                if p_bins is None:
+                    covered = meta.get("bins_covered")
+                    p_bins = len(covered) if isinstance(covered, list) else 1
+                p_max_yaw = meta.get("max_yaw_deg")
+                if p_max_yaw is None and isinstance(meta.get("pose_span_deg"), (int, float)):
+                    p_max_yaw = round(float(meta["pose_span_deg"]) / 2.0, 1)
                 profiles.append(
                     {
                         "subject_id": child.name,
@@ -1861,6 +2394,8 @@ class StudioSession:
                         "frames_used": int(meta.get("frames_used", 0)),
                         "fit_rmse_px": meta.get("fit_rmse_px"),
                         "intra_spread_mm": meta.get("intra_spread_mm"),
+                        "bins_filled": int(p_bins),
+                        "max_yaw_deg": p_max_yaw,
                         "calib_sig": meta.get("calib_sig"),
                         "created_at": created,
                         "created_utc": created,
@@ -1886,12 +2421,30 @@ class StudioSession:
         needs_reenroll = False
         reenroll_reason: str | None = None
         if enrolled:
-            if method != "stereo_2d_ba":
+            if method not in _MODERN_ENROLL_METHODS:
                 needs_reenroll = True
                 reenroll_reason = "legacy_3d_profile"
             elif current_calib_sig and profile_calib_sig != current_calib_sig:
                 needs_reenroll = True
                 reenroll_reason = "calibration_changed"
+
+        if enrolled:
+            raw_bins = active_meta.get("bins_filled")
+            if raw_bins is None:
+                covered = active_meta.get("bins_covered")
+                bins_filled = len(covered) if isinstance(covered, list) else 1
+            else:
+                bins_filled = int(raw_bins)
+            max_yaw_deg = active_meta.get("max_yaw_deg")
+            if max_yaw_deg is None and isinstance(active_meta.get("pose_span_deg"), (int, float)):
+                max_yaw_deg = round(float(active_meta["pose_span_deg"]) / 2.0, 1)
+            side_anchors_calibrated = bool(
+                active_meta.get("side_anchors_calibrated", bins_filled >= 3)
+            )
+        else:
+            bins_filled = 0
+            max_yaw_deg = None
+            side_anchors_calibrated = False
 
         created_active = (active_meta.get("created_at") or active_meta.get("created_utc")) if enrolled else None
         return {
@@ -1902,6 +2455,12 @@ class StudioSession:
             "frames_used": int(active_meta.get("frames_used", 0)) if enrolled else 0,
             "fit_rmse_px": fit_rmse_px,
             "intra_spread_mm": active_meta.get("intra_spread_mm") if enrolled else None,
+            "bins_filled": bins_filled,
+            "max_yaw_deg": max_yaw_deg,
+            "side_anchors_calibrated": side_anchors_calibrated,
+            "auto_recognize": bool(self._faceid_auto_recognize),
+            "faceid": self._current_faceid_state(),
+            "enroll_session": self.get_enroll_status(),
             "calib_sig": profile_calib_sig,
             "current_calib_sig": current_calib_sig,
             "needs_reenroll": needs_reenroll,
@@ -2009,11 +2568,7 @@ class StudioSession:
                 calib_sig=calib_sig_str,
             )
 
-        with self._live_cond:
-            prev = self._nir25_tracker_calib_sig
-            self._nir25_tracker_calib_sig = (prev[0], prev[1], "", -1.0)
-            self._nir25_generation += 1
-            self._live_cond.notify_all()
+        self._invalidate_nir25_template()
 
         st_out = self.get_profile_status()
         return {
@@ -2029,11 +2584,7 @@ class StudioSession:
 
     def clear_personal_profile(self) -> dict[str, Any]:
         clear_active_personal_skull(self.profiles_dir.parent)
-        with self._live_cond:
-            prev = self._nir25_tracker_calib_sig
-            self._nir25_tracker_calib_sig = (prev[0], prev[1], "", -1.0)
-            self._nir25_generation += 1
-            self._live_cond.notify_all()
+        self._invalidate_nir25_template()
         return {"ok": True, **self.get_profile_status()}
 
     def resolve_viewer_html(self, model_id: str) -> bytes | None:
@@ -2110,6 +2661,9 @@ def create_studio_server(
                 return
             if path_part == "/api/profile/status":
                 self._send_json(session.get_profile_status())
+                return
+            if path_part == "/api/profile/enroll/status":
+                self._send_json(session.get_enroll_status())
                 return
             if path_part == "/api/live/status":
                 self._send_json(session.get_live_status())
@@ -2237,6 +2791,33 @@ def create_studio_server(
                             frames=int(body.get("frames", 12)),
                         )
                     )
+                    return
+                if route == "/api/profile/enroll/start":
+                    self._send_json(
+                        session.start_multiview_enrollment(
+                            body.get("subject_id", "me_01"),
+                            timeout_s=float(body.get("timeout_s", 30.0)),
+                        )
+                    )
+                    return
+                if route == "/api/profile/enroll/finish":
+                    self._send_json(
+                        session.finish_multiview_enrollment(
+                            session_id=body.get("session_id"),
+                            force_partial=bool(body.get("force_partial", False)),
+                        )
+                    )
+                    return
+                if route == "/api/profile/enroll/cancel":
+                    self._send_json(session.cancel_multiview_enrollment())
+                    return
+                if route == "/api/profile/faceid":
+                    if "auto_recognize" not in body:
+                        raise ValueError("Missing required field: auto_recognize")
+                    self._send_json(session.set_faceid_auto(body["auto_recognize"]))
+                    return
+                if route == "/api/profile/select":
+                    self._send_json(session.select_personal_profile(body.get("subject_id")))
                     return
                 if route == "/api/profile/clear":
                     self._send_json(session.clear_personal_profile())
@@ -2677,6 +3258,79 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: rgba(251, 191, 36, 0.16); border-color: rgba(251, 191, 36, 0.55);
     color: #fef3c7;
   }
+  .hud-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 8px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--canvas);
+    color: var(--muted); font-size: 11px; font-weight: 600;
+  }
+  .hud-pill.cyan {
+    border-color: rgba(34, 211, 238, 0.45);
+    background: rgba(34, 211, 238, 0.10);
+    color: var(--cyan);
+  }
+  .hud-pill.amber {
+    border-color: rgba(251, 191, 36, 0.55);
+    background: rgba(251, 191, 36, 0.14);
+    color: var(--amber);
+  }
+  .faceid-bar {
+    display: flex; flex-direction: column; gap: 6px;
+    padding-bottom: 6px; border-bottom: 1px solid var(--border);
+  }
+  .faceid-badge {
+    font-size: 11.5px; color: var(--muted);
+    padding: 4px 8px; border-radius: var(--radius-sm);
+    background: var(--canvas); border: 1px solid var(--border);
+  }
+  .faceid-badge.ok {
+    border-color: rgba(52, 211, 153, 0.45);
+    background: rgba(52, 211, 153, 0.10);
+    color: #d1fae5;
+  }
+  .faceid-badge.warn {
+    border-color: rgba(251, 191, 36, 0.50);
+    background: rgba(251, 191, 36, 0.10);
+    color: #fef3c7;
+  }
+  .user-switcher {
+    display: flex; flex-wrap: wrap; gap: 5px;
+  }
+  .user-pill {
+    padding: 3px 8px; border-radius: 999px;
+    border: 1px solid var(--border-strong); background: var(--canvas);
+    color: var(--muted); font-size: 11px; cursor: pointer;
+    font-family: var(--font-mono);
+    transition: all 140ms var(--ease);
+  }
+  .user-pill:hover { border-color: var(--cyan); color: var(--ink); }
+  .user-pill.active {
+    border-color: var(--green); background: rgba(52, 211, 153, 0.16);
+    color: #d1fae5; font-weight: 600;
+  }
+  .user-pill.add-new {
+    border-style: dashed; color: var(--cyan); font-family: var(--font-sans);
+  }
+  .enroll-bins {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px;
+  }
+  .enroll-bin-pill {
+    padding: 5px 6px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border); background: var(--canvas);
+    font-size: 11px; color: var(--muted);
+    display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  }
+  .enroll-bin-pill.active {
+    border-color: var(--cyan); background: rgba(34, 211, 238, 0.12); color: var(--ink);
+  }
+  .enroll-bin-pill.filled {
+    border-color: rgba(52, 211, 153, 0.55); background: rgba(52, 211, 153, 0.14); color: #d1fae5;
+  }
+  .enroll-hint {
+    padding: 8px 10px; border-radius: var(--radius-sm);
+    background: rgba(34, 211, 238, 0.08); border: 1px solid rgba(34, 211, 238, 0.35);
+    font-size: 12px; color: var(--ink);
+  }
 
   .checklist { display: flex; flex-direction: column; gap: 8px; }
   .chk-row {
@@ -2870,6 +3524,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="stage-bar-left">
           <span class="live-badge"><i id="live-led" class="led"></i><span id="live-stage-text">双摄待机</span></span>
           <span class="live-badge" id="feed-stats">— fps · 同步 — ms</span>
+          <span class="hud-pill mono" id="hud-pose-badge">偏航 —° / 俯仰 —°</span>
+          <span class="hud-pill cyan" id="hud-track-mode">全脸 3D 锁头</span>
         </div>
         <div class="stage-bar-right">
           <div class="seg-group" role="group" aria-label="画面布局">
@@ -3018,15 +3674,43 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <strong>个人 3D 人脸档案</strong>
             <span id="profile-meta" class="mono" style="font-size:11px; color:var(--dim);">通用模板</span>
           </div>
+          <div class="faceid-bar">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+              <label class="toggle-pill" style="font-size:11.5px;">
+                <input type="checkbox" id="chk-faceid-auto" checked />
+                <span id="faceid-auto-label">自动刷脸认人：开启</span>
+              </label>
+            </div>
+            <div id="faceid-hud-badge" class="faceid-badge">等待刷脸识别</div>
+            <div id="profile-user-switcher" class="user-switcher"></div>
+          </div>
           <div id="profile-empty-view">
-            <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">当前使用通用模板 · 一键记住你的 3D 头骨降低误差</div>
+            <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">当前使用通用模板 · 5 视角多角度扫描建立个人 3D 头模</div>
             <div class="profile-row">
               <input type="text" id="profile-subject-input" value="me_01" aria-label="档案名称" />
               <button class="btn btn-cyan" id="btn-profile-enroll" style="flex:1; padding:7px 12px; font-size:12.5px;">一键记住我的脸</button>
             </div>
           </div>
+          <div id="profile-wizard-view" style="display:none; flex-direction:column; gap:8px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; font-size:11.5px;">
+              <strong id="enroll-wizard-title" style="color:var(--cyan);">多视角 3D 扫描向导</strong>
+              <span id="enroll-pose-readout" class="mono" style="color:var(--muted);">偏航 —° / 俯仰 —°</span>
+            </div>
+            <div class="enroll-bins" id="enroll-bins">
+              <div class="enroll-bin-pill" data-bin="front"><span>正面 0°</span><span class="mono" id="bin-cnt-front">0/3</span></div>
+              <div class="enroll-bin-pill" data-bin="left"><span>左侧脸 +45°</span><span class="mono" id="bin-cnt-left">0/3</span></div>
+              <div class="enroll-bin-pill" data-bin="right"><span>右侧脸 -45°</span><span class="mono" id="bin-cnt-right">0/3</span></div>
+              <div class="enroll-bin-pill" data-bin="up"><span>微抬头</span><span class="mono" id="bin-cnt-up">0/2</span></div>
+              <div class="enroll-bin-pill" data-bin="down"><span>微低头</span><span class="mono" id="bin-cnt-down">0/2</span></div>
+            </div>
+            <div id="enroll-hint" class="enroll-hint">请正对双目镜头（正面 0°），保持自然平视</div>
+            <div class="btn-row" style="gap:6px;">
+              <button class="btn btn-green" id="btn-enroll-early-finish" disabled style="flex:1; padding:6px 10px; font-size:12px;">仅用当前已采集视角提前生成</button>
+              <button class="btn-ghost" id="btn-enroll-cancel">取消录入</button>
+            </div>
+          </div>
           <div id="profile-enrolled-view" style="display:none; flex-direction:column; gap:8px;">
-            <span id="profile-chip" class="profile-chip">已记住：me_01 ✓（个人模板生效中）</span>
+            <span id="profile-chip" class="profile-chip">已建档：me_01 · 视角 5/5 · 重投影 — px · 侧脸可用 ±45°</span>
             <div class="btn-row" style="gap:6px;">
               <button class="btn-ghost" id="btn-profile-reenroll" style="flex:1;">重新录入</button>
               <button class="btn-ghost" id="btn-profile-clear" style="flex:1;">切回通用模板</button>
@@ -3720,15 +4404,138 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   };
 
-  /* Wave 3: Step 3 Personal 3D Face Profile ("一键记住我的脸") */
+  /* Wave 3 & V2: Step 3 Guided Multi-View 3D Profile + FaceID Auto-Recognition */
+  var enrollPollTimer = null;
+  var enrollActive = false;
+  var enrollFinishing = false;
+  var lastProfileStatus = null;
+  var faceidAutoEnabled = true;
+
+  function renderFaceIdBadge(faceid, autoOn) {
+    var badge = $("faceid-hud-badge");
+    var lbl = $("faceid-auto-label");
+    var chk = $("chk-faceid-auto");
+    if (typeof autoOn === "boolean") {
+      faceidAutoEnabled = autoOn;
+      chk.checked = autoOn;
+      lbl.textContent = autoOn ? "自动刷脸认人：开启" : "自动刷脸认人：已暂停";
+    }
+    var fi = faceid || {};
+    var matchedId = fi.matched_subject_id || fi.subject_id || null;
+    if (matchedId && (fi.status === "matched" || fi.recognized === true || fi.confidence !== undefined && fi.confidence !== null)) {
+      var rawConf = Number(fi.confidence);
+      var pct = Number.isFinite(rawConf) ? Math.round(rawConf <= 1 ? rawConf * 100 : rawConf) : 0;
+      badge.className = "faceid-badge ok";
+      badge.textContent = "刷脸已识别：" + matchedId + "（置信 " + pct + "% · 3D 头模已生效）";
+    } else if (fi.status === "unknown" || fi.status === "new_face" || fi.unknown_face === true) {
+      badge.className = "faceid-badge warn";
+      badge.textContent = "检测到新面孔 · 已切回通用安全锁（可新建档案）";
+    } else if (!faceidAutoEnabled) {
+      badge.className = "faceid-badge";
+      badge.textContent = "自动刷脸认人：已暂停";
+    } else {
+      badge.className = "faceid-badge";
+      badge.textContent = "等待刷脸识别";
+    }
+  }
+
+  function renderUserSwitcher(profiles, activeId) {
+    var wrap = $("profile-user-switcher");
+    var list = Array.isArray(profiles) ? profiles : [];
+    var html = list.map(function (p) {
+      var sid = p.subject_id || "";
+      var activeCls = sid && sid === activeId ? " active" : "";
+      return '<button class="user-pill' + activeCls + '" data-select-user="' + esc(sid) + '">' + esc(sid) + "</button>";
+    }).join("");
+    html += '<button class="user-pill add-new" id="btn-profile-add-new">+ 新建用户档案</button>';
+    wrap.innerHTML = html;
+    wrap.querySelectorAll("[data-select-user]").forEach(function (btn) {
+      btn.onclick = async function () {
+        var targetSid = btn.getAttribute("data-select-user");
+        if (!targetSid) return;
+        var msg = $("profile-msg");
+        try {
+          var res = await apiPost("/api/profile/select", { subject_id: targetSid });
+          renderProfileCard(res);
+          msg.style.display = "block";
+          msg.style.color = "var(--green)";
+          msg.textContent = "已切换档案：" + targetSid + "（3D 头模已热加载）";
+        } catch (e) {
+          msg.style.display = "block";
+          msg.style.color = "var(--rose)";
+          msg.textContent = "切换档案失败：" + e.message;
+        }
+      };
+    });
+    var addBtn = $("btn-profile-add-new");
+    if (addBtn) {
+      addBtn.onclick = function () {
+        stopEnrollPolling();
+        enrollActive = false;
+        var nextNum = list.length + 1;
+        var suggested = "user_" + (nextNum < 10 ? "0" + nextNum : String(nextNum));
+        $("profile-subject-input").value = suggested;
+        $("profile-empty-view").style.display = "block";
+        $("profile-wizard-view").style.display = "none";
+        $("profile-enrolled-view").style.display = "none";
+        $("profile-subject-input").focus();
+      };
+    }
+  }
+
+  function renderEnrollWizard(es) {
+    var bins = (es && es.bins) || {};
+    var curBin = es ? es.current_bin : null;
+    ["front", "left", "right", "up", "down"].forEach(function (b) {
+      var info = bins[b] || { count: 0, target: (b === "up" || b === "down" ? 2 : 3), filled: false };
+      var cntEl = $("bin-cnt-" + b);
+      if (cntEl) cntEl.textContent = info.filled ? (info.count + "/" + info.target + " ✓") : (info.count + "/" + info.target);
+      var pill = document.querySelector('#enroll-bins .enroll-bin-pill[data-bin="' + b + '"]');
+      if (pill) {
+        pill.classList.toggle("filled", !!info.filled);
+        pill.classList.toggle("active", !info.filled && curBin === b);
+      }
+    });
+    var lp = (es && es.live_pose) || {};
+    var yawTxt = typeof lp.yaw_deg === "number" ? num(lp.yaw_deg, 1) : "—";
+    var pitchTxt = typeof lp.pitch_deg === "number" ? num(lp.pitch_deg, 1) : "—";
+    $("enroll-pose-readout").textContent = "偏航 " + yawTxt + "° / 俯仰 " + pitchTxt + "°";
+    if (es && es.next_hint) {
+      $("enroll-hint").textContent = es.next_hint;
+    }
+    $("btn-enroll-early-finish").disabled = !(es && es.can_finish_early) || enrollFinishing;
+  }
+
   function renderProfileCard(st) {
+    if (st) lastProfileStatus = st;
     var card = $("profile-card");
     var emptyView = $("profile-empty-view");
+    var wizardView = $("profile-wizard-view");
     var enrolledView = $("profile-enrolled-view");
     var meta = $("profile-meta");
     var chip = $("profile-chip");
     var btnReenroll = $("btn-profile-reenroll");
     var viewerLink = $("btn-profile-viewer");
+
+    if (st) {
+      renderFaceIdBadge(st.faceid, typeof st.auto_recognize === "boolean" ? st.auto_recognize : undefined);
+      renderUserSwitcher(st.profiles || [], st.subject_id || null);
+    }
+
+    if (enrollActive) {
+      card.classList.remove("enrolled");
+      card.classList.remove("warn");
+      emptyView.style.display = "none";
+      enrolledView.style.display = "none";
+      wizardView.style.display = "flex";
+      meta.textContent = "多视角扫描中";
+      if (st && st.enroll_session && st.enroll_session.active) {
+        renderEnrollWizard(st.enroll_session);
+      }
+      return;
+    }
+
+    wizardView.style.display = "none";
     if (st && st.enrolled && st.subject_id) {
       var needsReenroll = !!st.needs_reenroll;
       card.classList.toggle("enrolled", !needsReenroll);
@@ -3736,6 +4543,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       chip.classList.toggle("warn", needsReenroll);
       emptyView.style.display = "none";
       enrolledView.style.display = "flex";
+      var binsFilled = typeof st.bins_filled === "number" ? st.bins_filled : 1;
+      var rmseNum = typeof st.fit_rmse_px === "number" ? num(st.fit_rmse_px, 2) : "—";
+      var yawNum = typeof st.max_yaw_deg === "number" ? num(st.max_yaw_deg, 0) : "—";
       if (needsReenroll) {
         if (st.reenroll_reason === "calibration_changed") {
           chip.textContent = "已记住：" + st.subject_id + "（双目标定已更新，建议重录）";
@@ -3748,7 +4558,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         btnReenroll.style.fontSize = "12px";
         btnReenroll.textContent = "重新录入（新版 2D 精修）";
       } else {
-        chip.textContent = "已记住：" + st.subject_id + " ✓（个人模板生效中）";
+        chip.textContent = "已建档：" + st.subject_id + " · 视角 " + binsFilled + "/5 · 重投影 " + rmseNum + " px · 侧脸可用 ±" + yawNum + "°";
         btnReenroll.className = "btn-ghost";
         btnReenroll.style.flex = "1";
         btnReenroll.style.padding = "";
@@ -3758,7 +4568,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       $("profile-subject-input").value = st.subject_id;
       var rmseTxt = typeof st.fit_rmse_px === "number" ? (" · " + num(st.fit_rmse_px, 2) + " px") : "";
       var spreadTxt = typeof st.intra_spread_mm === "number" ? (" · 离散 " + num(st.intra_spread_mm, 2) + " mm") : "";
-      meta.textContent = (st.method === "stereo_2d_ba" ? "2D 精修" : "旧版 3D") + rmseTxt + spreadTxt;
+      meta.textContent = (st.method === "legacy_3d_median" ? "旧版 3D" : "多视角 2D 精修") + rmseTxt + spreadTxt;
       if (st.viewer_url) {
         viewerLink.href = st.viewer_url;
         viewerLink.style.display = "inline-block";
@@ -3775,43 +4585,119 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       viewerLink.style.display = "none";
     }
   }
-  async function refreshProfileStatus() {
-    try {
-      var st = await apiGet("/api/profile/status");
-      renderProfileCard(st);
-    } catch (e) {}
+
+  function stopEnrollPolling() {
+    if (enrollPollTimer) {
+      clearInterval(enrollPollTimer);
+      enrollPollTimer = null;
+    }
   }
-  async function doEnrollProfile() {
+
+  async function finishEnrollWizard(forcePartial) {
+    if (enrollFinishing) return;
+    enrollFinishing = true;
+    stopEnrollPolling();
+    var msg = $("profile-msg");
+    msg.style.display = "block";
+    msg.style.color = "var(--cyan)";
+    msg.textContent = "正在运行多视角 2D-BA 联合优化与热加载…";
+    $("btn-enroll-early-finish").disabled = true;
+    try {
+      var res = await apiPost("/api/profile/enroll/finish", { force_partial: !!forcePartial });
+      enrollActive = false;
+      renderProfileCard(res);
+      msg.style.color = "var(--green)";
+      msg.textContent = res.summary_text || ("已建档：" + res.subject_id + " ✓（已热加载生效）");
+    } catch (e) {
+      enrollActive = false;
+      renderProfileCard(lastProfileStatus);
+      msg.style.color = "var(--rose)";
+      msg.textContent = "生成档案失败：" + e.message;
+    } finally {
+      enrollFinishing = false;
+    }
+  }
+
+  async function cancelEnrollWizard() {
+    stopEnrollPolling();
+    enrollActive = false;
+    enrollFinishing = false;
+    try {
+      await apiPost("/api/profile/enroll/cancel", {});
+    } catch (e) {}
+    var msg = $("profile-msg");
+    msg.style.display = "block";
+    msg.style.color = "var(--muted)";
+    msg.textContent = "已取消多视角录入。";
+    await refreshProfileStatus();
+  }
+
+  async function startEnrollWizard() {
     var sid = ($("profile-subject-input").value || "").trim() || "me_01";
     var msg = $("profile-msg");
     msg.style.display = "block";
     msg.style.color = "var(--cyan)";
-    msg.textContent = "正对镜头微幅左右点头 1.5 秒，正在 2D 精修建模…";
-    $("btn-profile-enroll").disabled = true;
-    $("btn-profile-reenroll").disabled = true;
+    msg.textContent = "正在启动多视角 3D 扫描向导…";
     try {
-      var res = await apiPost("/api/profile/enroll", { subject_id: sid, frames: 12 });
-      renderProfileCard(res);
-      msg.style.color = "var(--green)";
-      if (typeof res.fit_rmse_px === "number") {
-        msg.textContent = "已记住：" + res.subject_id + " ✓ · 重投影 " + num(res.fit_rmse_px, 2) + " px · 离散 " + num(res.intra_spread_mm, 2) + " mm（已热加载生效）";
-      } else {
-        msg.textContent = "已记住：" + res.subject_id + " ✓（采集 " + (res.frames_used || 0) + " 帧，已热加载生效）";
-      }
+      var res = await apiPost("/api/profile/enroll/start", { subject_id: sid, timeout_s: 30.0 });
+      enrollActive = true;
+      enrollFinishing = false;
+      $("enroll-wizard-title").textContent = "多视角 3D 扫描：" + res.subject_id;
+      renderProfileCard(lastProfileStatus);
+      renderEnrollWizard(res);
+      msg.textContent = "请按提示缓慢转动头部，系统会自动采集 5 个视角。";
+      stopEnrollPolling();
+      enrollPollTimer = setInterval(async function () {
+        if (!enrollActive || enrollFinishing) return;
+        try {
+          var es = await apiGet("/api/profile/enroll/status", 2000);
+          renderEnrollWizard(es);
+          if (es.auto_ready) {
+            await finishEnrollWizard(false);
+          } else if (es.status === "timeout" || es.status === "error") {
+            stopEnrollPolling();
+            enrollActive = false;
+            msg.style.color = "var(--rose)";
+            msg.textContent = es.error || "采集超时，请重试。";
+            renderProfileCard(lastProfileStatus);
+          }
+        } catch (e) {}
+      }, 200);
     } catch (e) {
       msg.style.color = "var(--rose)";
-      msg.textContent = "录入失败：" + e.message;
-    } finally {
-      $("btn-profile-enroll").disabled = false;
-      $("btn-profile-reenroll").disabled = false;
+      msg.textContent = "启动录入失败：" + e.message;
     }
   }
-  $("btn-profile-enroll").onclick = doEnrollProfile;
-  $("btn-profile-reenroll").onclick = doEnrollProfile;
+
+  async function refreshProfileStatus() {
+    try {
+      var st = await apiGet("/api/profile/status");
+      if (st && st.enroll_session && st.enroll_session.active) {
+        enrollActive = true;
+      }
+      renderProfileCard(st);
+    } catch (e) {}
+  }
+
+  $("btn-profile-enroll").onclick = startEnrollWizard;
+  $("btn-profile-reenroll").onclick = startEnrollWizard;
+  $("btn-enroll-early-finish").onclick = function () { finishEnrollWizard(false); };
+  $("btn-enroll-cancel").onclick = cancelEnrollWizard;
+  $("chk-faceid-auto").onchange = async function () {
+    var on = !!$("chk-faceid-auto").checked;
+    try {
+      var res = await apiPost("/api/profile/faceid", { auto_recognize: on });
+      renderFaceIdBadge(res.faceid, res.auto_recognize);
+    } catch (e) {
+      $("chk-faceid-auto").checked = !on;
+    }
+  };
   $("btn-profile-clear").onclick = async function () {
     var msg = $("profile-msg");
     try {
       var res = await apiPost("/api/profile/clear", {});
+      enrollActive = false;
+      stopEnrollPolling();
       renderProfileCard(res);
       msg.style.display = "block";
       msg.style.color = "var(--muted)";
@@ -3892,8 +4778,36 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   /* Step 3: Live NIR25 Telemetry & PRD v1.0 10-Priority Honest Status Card */
+  function updatePoseHud(state) {
+    var poseEl = $("hud-pose-badge");
+    var modeEl = $("hud-track-mode");
+    if (!state || !state.seq || state._telemetry_lost) {
+      poseEl.textContent = "偏航 —° / 俯仰 —°";
+      modeEl.className = "hud-pill";
+      modeEl.textContent = "全脸 3D 锁头";
+      return;
+    }
+    var hp = state.head_pose || {};
+    var s = state.safety || {};
+    var yTxt = typeof hp.yaw_deg === "number" && Number.isFinite(hp.yaw_deg) ? num(hp.yaw_deg, 1) : "—";
+    var pTxt = typeof hp.pitch_deg === "number" && Number.isFinite(hp.pitch_deg) ? num(hp.pitch_deg, 1) : "—";
+    poseEl.textContent = "偏航 " + yTxt + "° / 俯仰 " + pTxt + "°";
+    var isProfileWide = (hp.pose_mode === "PROFILE_WIDE_YAW") || (((s.guidance_flags || 0) & 2) !== 0);
+    if (isProfileWide) {
+      modeEl.className = "hud-pill amber";
+      modeEl.textContent = "侧脸半脸 3D 锁头 · 安全球已扩大裕量";
+    } else {
+      modeEl.className = "hud-pill cyan";
+      modeEl.textContent = "全脸 3D 锁头";
+    }
+  }
+
   function updateNirUi(state) {
     var card = $("nir-status-card");
+    updatePoseHud(state);
+    if (state && state.faceid) {
+      renderFaceIdBadge(state.faceid);
+    }
     if (state && state._telemetry_lost) {
       card.className = "notice danger";
       $("nir-gate").textContent = "遥测中断 · 状态未知";
