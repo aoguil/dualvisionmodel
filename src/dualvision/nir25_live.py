@@ -521,7 +521,8 @@ class Nir25LiveTracker:
             return None, False, True
         current = _FaceMetrics(distance, p[[0, 1, 2, 3, 4, 12]].mean(axis=0), ratios)
         previous = self.previous_metrics[view]
-        if previous is None or self.ratio_baselines[view] is None or self.tracking_state == "OCCLUDED_SAFE_STOP":
+        if (previous is None or self.ratio_baselines[view] is None
+                or self.tracking_state in ("WAITING", "OCCLUDED_SAFE_STOP")):
             return current, True, False
         scale = distance / previous.eye_distance
         if not .80 <= scale <= 1.20:
@@ -534,10 +535,17 @@ class Nir25LiveTracker:
             focal = np.min(cam.K.diagonal()[:2] * obs.size / cam.resolution)
             if z > 0:
                 limit = min(limit, 15. * focal / z)
-        ratio = ratios / self.ratio_baselines[view]
-        known = np.isfinite(ratio)
-        ok = (abs(scale - 1.) <= .12 and np.linalg.norm(current.centroid - previous.centroid) <= limit
-              and np.all((.75 <= ratio[known]) & (ratio[known] <= 1.25)))
+        # During a confirmed 3D head turn (|yaw| >= 25 deg), horizontal eye span foreshortens
+        # by cos(yaw) relative to the frontal baseline; skip the frontal ratio check while
+        # still enforcing per-frame scale and centroid jump caps.
+        turning_head = bool(self.profile_geometry is not None and self.yaws and abs(self.yaws[-1]) >= 25.)
+        ratio_ok = True
+        if not turning_head:
+            ratio = ratios / self.ratio_baselines[view]
+            known = np.isfinite(ratio)
+            ratio_ok = bool(np.all((.55 <= ratio[known]) & (ratio[known] <= 1.65)))
+        ok = (abs(scale - 1.) <= .18 and np.linalg.norm(current.centroid - previous.centroid) <= limit
+              and ratio_ok)
         return current, bool(ok), False
 
     def _triangulate(self, uv0, uv1, *, max_error=4.):
@@ -690,17 +698,23 @@ class Nir25LiveTracker:
          _, _, _) = safety
         hard_errors = (CutoffReason.INVALID_TIMESTAMP | CutoffReason.INVALID_INPUT
                        | CutoffReason.NONFINITE_INPUT | CutoffReason.INVALID_CALIBRATION)
-        # Generic ICT template on an un-enrolled real person yields ~8-18 px RMSE
-        # (while direct stereo reprojection is ~1.6 px). Allow diagnostic/enrollment
-        # tracking up to 30 px before personal enrollment (core.c still enforces
+        if reasons & hard_errors:
+            return None, None, False, "HARD"
+        if count < 4 or not reproj_valid:
+            return None, None, False, "SOFT_3D"
+        # Generic ICT template on an un-enrolled real person yields ~8-40 px RMSE
+        # (while direct stereo reprojection is ~1.4 px). Allow diagnostic/enrollment
+        # tracking up to 60 px before personal enrollment (core.c still enforces
         # REPROJ_RMSE_TOO_HIGH + cutoff_laser=True whenever rmse > 4.0 px!).
-        rmse_limit = 4.0 if self.personal_profile is not None else 30.0
-        if reasons & hard_errors or count < 4 or not reproj_valid or rmse > rmse_limit:
-            return None, None, False
+        enrolled = self.personal_profile is not None
+        rmse_limit = 4.0 if enrolled else 60.0
+        if rmse > rmse_limit:
+            return None, None, False, "SOFT_3D"
         mask = sources[:19] == PointSource.TRIANGULATED
         fit, rotation, scale = self._fit(xyz, mask)
-        if not .75 <= scale <= 1.25:
-            return None, None, False
+        scale_lo, scale_hi = (.75, 1.25) if enrolled else (.65, 1.40)
+        if not scale_lo <= scale <= scale_hi:
+            return None, None, False, ("JUMP" if enrolled else "SOFT_3D")
         yaw = np.degrees(np.arctan2(rotation[2, 0], -rotation[2, 2]))
         current = _Geometry(xyz, sources, fit[:15].mean(axis=0), scale, normal, target_id, ts)
         anchors = TARGET_ANCHORS[target_id]
@@ -714,12 +728,12 @@ class Nir25LiveTracker:
                     if predicted is None or np.any(
                         np.linalg.norm((predicted - view.points[facial]) * camera.resolution, axis=1) > 6.
                     ):
-                        return None, None, False
+                        return None, None, False, "JUMP"
         old = self.previous_geometry
         if old is not None and self.tracking_state != "OCCLUDED_SAFE_STOP":
             dt = ts - old.timestamp
             if dt <= 0:
-                return None, None, False
+                return None, None, False, "HARD"
             # Separate transverse (XY, ~0.29 mm/px) from noisy stereo depth (Z, ~3.87 mm/px at B=44 mm)
             d_cent = current.centroid - old.centroid
             xy_jump = float(np.hypot(d_cent[0], d_cent[1]))
@@ -727,18 +741,19 @@ class Nir25LiveTracker:
             xy_limit = min(230. * dt, 15.)
             z_limit = max(45.0, xy_limit * 3.0)
             scale_limit = .05 if rmse <= 4.0 else .14
+            jump_kind = "JUMP" if rmse <= 4.0 else "SOFT_3D"
             if xy_jump > xy_limit or z_jump > z_limit or abs(scale / old.scale - 1.) > scale_limit:
-                return None, None, False
+                return None, None, False, jump_kind
             common = [i for i in anchors if sources[i] and old.sources[i]]
             if common:
                 d_anc = xyz[common] - old.xyz[common]
                 anc_xy = np.hypot(d_anc[:, 0], d_anc[:, 1])
                 anc_z = np.abs(d_anc[:, 2])
                 if np.any(anc_xy > 12.) or np.any(anc_z > (25. if rmse <= 4.0 else 48.)):
-                    return None, None, False
+                    return None, None, False, jump_kind
             if rmse <= 4.0 and old.target_id == target_id and np.any(old.normal) and np.any(normal):
                 if old.normal @ normal < np.cos(np.deg2rad(15.)):
-                    return None, None, False
+                    return None, None, False, "JUMP"
         ipd = np.linalg.norm([lx-rx, ly-ry, lz-rz])
         eyes_observed = mask[:4].all()
         max_eye_dz = 28.0 if rmse <= 4.0 else 42.0
@@ -746,7 +761,7 @@ class Nir25LiveTracker:
         # A rigid side turn can fail only the eye-depth gate. Preserve its yaw
         # evidence for the diagnostic, while withholding target and eye geometry.
         profile_evidence = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and count >= 8)
-        return current, float(yaw) if profile_evidence else None, eyes_ok
+        return current, float(yaw) if profile_evidence else None, eyes_ok, None
 
     def _clear_profile_evidence(self):
         self.yaws.clear()
@@ -921,6 +936,7 @@ class Nir25LiveTracker:
         reason = None
         strong = any(severe) or any(lost)
         clean = False
+        soft_3d = False
         count = flags = reasons = 0
         rmse = radius = incidence = None
         eyes = []
@@ -949,16 +965,14 @@ class Nir25LiveTracker:
                 views, seq, timestamps_us, received_at, native_sizes or dimensions, target_id, spot_reff_mm)
             (_, reasons, flags, count, reproj_valid, reproj, eye_valid, lx, ly, lz, rx, ry, rz,
              radius, incidence_valid, incidence_angle) = safety
-            geometry, yaw, eyes_ok = self._geometry_gate(
+            geometry, yaw, eyes_ok, reject_kind = self._geometry_gate(
                 xyz, sources, target[1] if valid else np.zeros(3), target_id, views, ts, safety)
             rmse = reproj if reproj_valid else None
             incidence = incidence_angle if incidence_valid else None
             self._record_profile_evidence(geometry, yaw, metrics, ts)
             clean = geometry is not None and eyes_ok
-            soft_eye_gap = (
-                geometry is not None and not eyes_ok and not self._steep_profile(ts)
-                and count >= 6
-            )
+            steep_turn = geometry is not None and self._steep_profile(ts)
+            soft_3d = (not clean) and (not steep_turn) and (reject_kind in (None, "SOFT_3D"))
             if clean:
                 self.absent_since = None
                 self._accept(views, metrics, geometry)
@@ -970,51 +984,51 @@ class Nir25LiveTracker:
                             solutions[i] = dict(xyz_cam0_mm=filtered.tolist(), source=PointSource(source).name)
                     eyes = [self.spatial_filters[25+i].update(eye, ts)
                             for i, eye in enumerate(((lx, ly, lz), (rx, ry, rz)))]
-            elif soft_eye_gap:
-                # Tier-1 visual continuity: both 2D faces & 3D skull are steady; only 1 eye canthus
-                # dropped for a frame (e.g. glasses/glare). Keep LIVE 25-pt dots & enrollment snapshot
-                # without blanking or thrashing filter_reset_epoch, while keeping laser/target cut off!
+            elif soft_3d:
+                # Tier-1 visual continuity: BOTH 2D faces cleanly passed anti-jump/topology gates!
+                # Never blank 2D dots or flash red occlusion on 3D-only gaps (missing eye canthus,
+                # un-enrolled generic-template RMSE/scale mismatch, or <4 stereo common points),
+                # while keeping Tier-2 laser/target/eye-sphere 100% fail-closed!
                 self.absent_since = None
                 self.rois = [view.roi for view in views]
                 self.previous_metrics = metrics
-                if count >= 8:
+                if geometry is not None:
+                    self.previous_geometry = geometry
+                if geometry is not None and count >= 8:
                     self.last_clean_skull_3d = (
                         geometry.xyz[:19].copy(), geometry.sources[:19] == PointSource.TRIANGULATED
                     )
+                else:
+                    self.last_clean_skull_3d = None
                 for i, source in enumerate(sources):
                     if source:
                         filtered = self.spatial_filters[i].update(xyz[i], ts)
                         solutions[i] = dict(xyz_cam0_mm=filtered.tolist(), source=PointSource(source).name)
-            elif count < 4 and not self._steep_profile(ts):
-                # Both 2D faces passed anti-jump/topology gates cleanly, but stereo triangulation
-                # found <4 common points (typically physical camera bump/epipolar drift).
-                # Keep 2D dots visible (LIVE) while staying 100% fail-closed on 3D/target/laser!
-                self.absent_since = None
-                self.rois = [view.roi for view in views]
-                self.previous_metrics = metrics
+                if self.tracking_state == "OCCLUDED_SAFE_STOP":
+                    self.clean_frames = 0
+                    self.tracking_state = "WAITING"
+                    self.previous_metrics = [None, None]
+                    self.ratio_baselines = [None, None]
+                    self.previous_geometry = None
+                elif self.tracking_state in ("LOCKED", "REACQUIRING"):
+                    self.clean_frames = 0
+                    self.tracking_state = "REACQUIRING"
                 reason = None
             else:
-                reason = ("STEEP_PROFILE_TURN" if geometry is not None and self._steep_profile(ts)
-                          else "TRACKING_JUMP_REJECTED")
+                reason = ("STEEP_PROFILE_TURN" if steep_turn else "TRACKING_JUMP_REJECTED")
                 blocked = [True, True]
 
         if (self.tracking_state == "TRANSIENT_HOLD" and ts - self.hold_time > .130):
             self.tracking_state = "OCCLUDED_SAFE_STOP"
-        stereo_only_unaligned = (not any(blocked) and count < 4 and reason is None)
-        if not clean and not (not any(blocked) and count >= 6 and reason is None) and not stereo_only_unaligned:
+        if not clean and not soft_3d:
             head_evidence = any(any(name in view.pose.points_px for name in PROFILE_POINTS.values())
                                 for view in views)
             self._reject(ts, blocked, strong, all(lost), head_evidence)
-        if stereo_only_unaligned:
-            self.last_clean_skull_3d = None
-            self.clean_frames = 0
-            if self.tracking_state != "WAITING":
-                self.tracking_state = "WAITING"
         if self.tracking_state == "WAITING" and reason != "STEEP_PROFILE_TURN":
             reason = None
         valid = bool(valid and clean and self.tracking_state == "LOCKED")
         overlays = self._overlays(views, solutions, eyes, radius, valid, center, normal,
-                                  clean or (not any(blocked) and reason is None), blocked, ts)
+                                  clean or soft_3d, blocked, ts)
         measured = self.calibration_mode == "measured"
         dimensions = self.calibration.cam0.resolution, self.calibration.cam1.resolution
         calibration_valid = measured and tuple(map(tuple, native_sizes or dimensions)) == dimensions

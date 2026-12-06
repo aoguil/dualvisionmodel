@@ -105,6 +105,22 @@ def test_raw_2d_jump_does_not_mutate_filters(live, scale, offset):
     np.testing.assert_equal(tracker.ratio_baselines, baselines)
 
 
+def test_waiting_state_never_deadlocks_after_scale_shift(live):
+    tracker, frame, face, _, _ = live
+    _lock(frame)
+    # Simulate entering WAITING with stale close-up previous_metrics, then sitting back (0.65x scale)
+    tracker.tracking_state = "WAITING"
+    for i, view in enumerate(face.views):
+        center = view.points_px[FACE_INDICES[4]]
+        face.views[i] = replace(view, points_px=center + 0.65 * (view.points_px - center))
+    state = frame()
+    assert state["cam0_face_ok"] and state["cam1_face_ok"]
+    assert state["cam0_overlay"]["render_mode"] == "LIVE"
+    assert state["cam1_overlay"]["render_mode"] == "LIVE"
+    assert sum(p is not None for p in state["cam0_overlay"]["points"]) >= 15
+    assert sum(p is not None for p in state["cam1_overlay"]["points"]) >= 15
+
+
 def test_small_global_rmse_does_not_hide_target_residuals(live):
     _, frame, face, _, _ = live
     _lock(frame)

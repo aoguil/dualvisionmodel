@@ -3943,10 +3943,10 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       card.className = "notice warn";
       $("nir-gate").textContent = "信号波动 · 已暂停出光保护";
       $("nir-human-reason").textContent = "检测到画面瞬时异常，已暂停出光并冻结位姿，正在确认画面稳定性…";
-    } else if (tState === "REACQUIRING") {
+    } else if (tState === "REACQUIRING" && (reacq.clean_frames || 0) > 0) {
       card.className = "notice info";
-      $("nir-gate").textContent = "遮挡已解除，正在稳定重锁（" + (reacq.clean_frames || 0) + "/" + (reacq.required_frames || 5) + "）";
-      $("nir-human-reason").textContent = "请保持头部微稳，连续确认稳定后将自动恢复追踪。";
+      $("nir-gate").textContent = "正在稳定锁定 3D（" + (reacq.clean_frames || 0) + "/" + (reacq.required_frames || 5) + "）";
+      $("nir-human-reason").textContent = "2D 人脸追踪正常，保持头部微稳，连续确认后将自动解锁 3D 靶点与眼部安全球。";
     } else if (occReason === "STEEP_PROFILE_TURN" || (tState === "LOCKED" && (s.guidance_flags & 1))) {
       card.className = "notice warn";
       $("nir-gate").textContent = "请回正头部（侧脸角度过大）";
@@ -3961,8 +3961,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       $("nir-human-reason").textContent = "当前重投影误差超过安全门限，已禁止出光。建议保持正对镜头或在上方录入个人 3D 人脸档案。";
     } else if (commonCount < 4 && state.cam0_face_ok && state.cam1_face_ok) {
       card.className = "notice warn";
-      $("nir-gate").textContent = "2D 人脸追踪中 · 双目 3D 极线未对齐（" + commonCount + "/19）";
-      $("nir-human-reason").textContent = "两路镜头都已清晰识别人脸，但双目 3D 立体匹配失败（通常是两颗镜头相对位置有轻微偏移）。固定好镜头后到第 2 步重扫标定板即可恢复 3D 与安全球。";
+      $("nir-gate").textContent = "2D 人脸追踪中 · 等待双目 3D 对齐（" + commonCount + "/19）";
+      $("nir-human-reason").textContent = "两路镜头均已清晰识别 2D 人脸，但当前区域双目 3D 共视点不足。请微微后坐让整张脸（含额头与双眼）完整位于两路画面中央。";
     } else if (
       hasReason("INVALID_SKULL_FIT") || hasReason("INVALID_INPUT") ||
       hasReason("NONFINITE_INPUT") || hasReason("INVALID_TIMESTAMP") ||

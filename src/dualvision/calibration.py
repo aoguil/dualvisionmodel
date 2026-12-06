@@ -207,23 +207,33 @@ def _refine_stereo(objects, pixels0, pixels1, cameras, R, T, board_poses):
 
 
 def _calibrate_mono_safe(objects, pixels, resolution):
-    """Calibrate single camera with k3=0 & zero tangent; clamp principal point if planar board drifts it."""
+    """Calibrate single camera with k3=0 & zero tangent; clamp drifted PP or exploding k2."""
     w, h = resolution
     base_flags = cv2.CALIB_ZERO_TANGENT_DIST | cv2.CALIB_FIX_K3
     rms, K, D, rvs, tvs = cv2.calibrateCamera(objects, pixels, resolution, None, None, flags=base_flags)
     cx_err = abs(float(K[0, 2]) - (w - 1) * 0.5) / max(w, 1)
     cy_err = abs(float(K[1, 2]) - (h - 1) * 0.5) / max(h, 1)
-    if cx_err > 0.05 or cy_err > 0.05:
+    k2_blown = abs(float(D.ravel()[1])) > 0.35
+    if cx_err > 0.05 or cy_err > 0.05 or k2_blown:
         k_init = np.array(
             [[float(K[0, 0]), 0.0, (w - 1) * 0.5],
              [0.0, float(K[1, 1]), (h - 1) * 0.5],
              [0.0, 0.0, 1.0]],
             dtype=np.float64,
         )
+        safe_flags = cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_PRINCIPAL_POINT | base_flags
+        if k2_blown:
+            safe_flags |= cv2.CALIB_FIX_K2
         rms, K, D, rvs, tvs = cv2.calibrateCamera(
             objects, pixels, resolution, k_init, np.zeros(5, dtype=np.float64),
-            flags=cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_PRINCIPAL_POINT | base_flags,
+            flags=safe_flags,
         )
+        # Re-check k2 after clamping principal point (fixing PP can itself cause k2 to absorb radial bias)
+        if not k2_blown and abs(float(D.ravel()[1])) > 0.35:
+            rms, K, D, rvs, tvs = cv2.calibrateCamera(
+                objects, pixels, resolution, k_init, np.zeros(5, dtype=np.float64),
+                flags=safe_flags | cv2.CALIB_FIX_K2,
+            )
     return rms, K, D, rvs, tvs
 
 
@@ -258,18 +268,34 @@ def _joint_stereo(objects, pixels0, pixels1, resolution, K0, D0, K1, D1, R, T, r
     fixed = K0, D0, K1, D1, R, T, rms
     flags = (cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_PRINCIPAL_POINT
              | cv2.CALIB_ZERO_TANGENT_DIST | cv2.CALIB_FIX_K3)
+    k2_locked = (abs(float(D0.ravel()[1])) < 1e-9 and abs(float(D1.ravel()[1])) < 1e-9)
     try:
         refined_rms, A, da, B, db, rotation, translation, _, _ = cv2.stereoCalibrate(
             objects, pixels0, pixels1, K0.copy(), D0.copy(), K1.copy(), D1.copy(), resolution,
-            flags=flags, criteria=(cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-8),
+            flags=flags | (cv2.CALIB_FIX_K2 if k2_locked else 0),
+            criteria=(cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-8),
         )
     except cv2.error:
         return fixed
+    if not k2_locked and (abs(float(da.ravel()[1])) > 0.35 or abs(float(db.ravel()[1])) > 0.35):
+        # Free k2 overfit small central planar board (warps outer frame edges); retry with k1-only.
+        d0_k1, d1_k1 = D0.copy(), D1.copy()
+        d0_k1.ravel()[1] = 0.0
+        d1_k1.ravel()[1] = 0.0
+        try:
+            refined_rms, A, da, B, db, rotation, translation, _, _ = cv2.stereoCalibrate(
+                objects, pixels0, pixels1, K0.copy(), d0_k1, K1.copy(), d1_k1, resolution,
+                flags=flags | cv2.CALIB_FIX_K2,
+                criteria=(cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-8),
+            )
+        except cv2.error:
+            return fixed
     focal_ratios = np.concatenate((A.diagonal()[:2] / K0.diagonal()[:2],
                                   B.diagonal()[:2] / K1.diagonal()[:2]))
     baseline = np.linalg.norm(T)
     refined_baseline = np.linalg.norm(translation)
     if (0 <= refined_rms < rms and np.all((focal_ratios >= .5) & (focal_ratios <= 2.))
+            and abs(float(da.ravel()[1])) <= 0.35 and abs(float(db.ravel()[1])) <= 0.35
             and refined_baseline > 1e-6 and .5 * baseline <= refined_baseline <= 2. * baseline
             and translation.ravel() @ T > 0
             and all(np.isfinite(item).all() for item in (A, da, B, db, rotation, translation))
