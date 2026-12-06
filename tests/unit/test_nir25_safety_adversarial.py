@@ -308,9 +308,12 @@ def decode(record: bytes) -> spec.FrameResult:
     return spec.FrameResult(frame_id, Target(target_id), tuple(points), target, safety)
 
 
-def evaluate(cli: Path, stereo: StereoFixture, *frames) -> spec.FrameResult | list:
+def evaluate(cli: Path, stereo: StereoFixture, *frames, template=None) -> spec.FrameResult | list:
+    args = [str(cli), "--calib", str(stereo.path)]
+    if template is not None:
+        args.extend(["--template", str(template)])
     output = subprocess.check_output(
-        [str(cli), "--calib", str(stereo.path)], input=b"".join(map(encode, frames)),
+        args, input=b"".join(map(encode, frames)),
     )
     size = spec.WIRE_HEADER_BYTES + spec.WIRE_RESULT_BYTES
     assert len(output) == len(frames) * size
@@ -467,6 +470,126 @@ def axes_from_result(result: spec.FrameResult, template: np.ndarray):
     assert len(used) >= 4
     observed = np.array([result.points[i].xyz_cam0_mm for i in used])
     return umeyama_fit(template[used], observed)
+
+
+@pytest.fixture
+def personal_template(tmp_path, skull):
+    path = tmp_path / "personal.json"
+    path.write_text(json.dumps({"points_mm": skull.tolist()}))
+    return path
+
+
+def test_metric_narrow_baseline_disparity_jitter(cli, skull, personal_template, tmp_path):
+    stereo = StereoFixture(tmp_path / "rectified.dvsc")
+    stereo.R, stereo.T = np.eye(3), np.array([-44.9, 0, 0])
+    stereo.K = (stereo.K[0], stereo.K[0])
+    stereo.dist = (np.zeros(5), np.zeros(5))
+    stereo.crc = stereo.write_calibration()
+    rotation_true = yaw(12) @ np.diag([1, -1, -1])
+    xyz = np.vstack((skull @ rotation_true.T + [10, 0, 600], NECK))
+    hidden = [12, 15, 17, 18]
+    frame = hide(stereo.frame(xyz), "cam0", hidden)
+    # Opposite shifts leave the average pixel unchanged and corrupt disparity.
+    for cam, sign in (("cam0", 1), ("cam1", -1)):
+        for indices, jitter in (([0, 1, 2, 9, 10, 11, 13, 14, 16], 1.95),
+                                (range(3, 9), -1.95)):
+            frame = edit_obs(frame, cam, indices,
+                             lambda obs: replace(obs, u_px=obs.u_px + sign*jitter))
+
+    legacy = evaluate(cli, stereo, frame)
+    metric = evaluate(cli, stereo, frame, template=personal_template)
+    assert legacy.safety.reproj_valid and legacy.safety.reproj_rmse_px > 6
+    assert metric.safety.reproj_valid and metric.safety.reproj_rmse_px < 3
+    assert metric.safety.skull_common_count == spec.SKULL_COUNT - len(hidden)
+    assert metric.safety.eye_spheres_valid
+    assert all(metric.points[i].source == Source.TEMPLATE_FILLED for i in hidden)
+    for i in set(range(spec.POINT_COUNT)) - set(hidden):
+        assert metric.points[i].source == legacy.points[i].source == Source.TRIANGULATED
+        assert point_bits(metric, i) == point_bits(legacy, i)
+
+    filled = np.array([metric.points[i].xyz_cam0_mm for i in hidden])
+    scale, recovered_rotation, _ = umeyama_fit(skull[hidden], filled)
+    angle = math.degrees(math.acos(np.clip((np.trace(rotation_true.T @ recovered_rotation)
+                                          - 1) / 2, -1, 1)))
+    assert scale == pytest.approx(1, abs=1e-12)
+    assert angle < 0.5
+
+
+@pytest.mark.parametrize("case", ["clean", "degenerate", "scale_mismatch_with_noise"])
+def test_metric_keeps_legacy_record_when_refinement_cannot_improve(
+        cli, stereo, skull, personal_template, case):
+    rotation_true = np.diag([1, -1, -1])
+    scale = 1.8 if case == "scale_mismatch_with_noise" else 1
+    xyz = np.vstack((scale * skull @ rotation_true.T + [0, 0, 750], NECK))
+    if case == "degenerate":
+        xyz[:spec.SKULL_COUNT] = np.column_stack((
+            np.linspace(-40, 40, spec.SKULL_COUNT), np.zeros(spec.SKULL_COUNT),
+            np.full(spec.SKULL_COUNT, 750)))
+    frame = stereo.frame(xyz)
+    if case == "scale_mismatch_with_noise":
+        frame = hide(frame, "cam0", [12, 15, 17, 18])
+        frame = edit_obs(frame, "cam1", [4, 5, 6],
+                         lambda obs: replace(obs, v_px=obs.v_px + 1.5))
+    legacy = run_raw(cli, stereo, encode(frame))
+    metric = subprocess.check_output(
+        [str(cli), "--calib", str(stereo.path), "--template", str(personal_template)],
+        input=encode(frame),
+    )
+    result = decode(metric)
+    assert legacy.returncode == 0 and metric == legacy.stdout
+    if case == "degenerate":
+        assert has_reason(result, Reason.INVALID_SKULL_FIT)
+    else:
+        assert result.safety.reproj_valid
+        assert result.safety.eye_spheres_valid
+        if case == "scale_mismatch_with_noise":
+            assert result.safety.reproj_rmse_px > 1e-6
+            assert result.points[12].source == Source.TEMPLATE_FILLED
+
+
+def test_native_stereo_projection_jacobian(tmp_path):
+    exe = tmp_path / "projection-probe"
+    source = r"""
+#include "geometry.h"
+#include <assert.h>
+
+int main(void) {
+    const nir25_calibration_t c = {
+        .K0 = {822, 2, 642, 0, 800, 370, 0, 0, 1},
+        .K1 = {1194, -3, 944, 0, 1220, 532, 0, 0, 1},
+        .dist0 = {0.04, -0.018, 0.001, -0.002, 0.003},
+        .dist1 = {-0.08, 0.03, -0.002, 0.001, -0.001},
+        .R = {0.96, 0, 0.28, 0, 1, 0, -0.28, 0, 0.96},
+        .T_mm = {-44.9, 2, 1},
+    };
+    const double point[] = {68, -125, 500}, h = 1e-6;
+    for (unsigned cam = 0; cam < 2; ++cam) {
+        double uv[2], ref[2], jac[2][3];
+        assert(nir25_project_jac(&c, cam, vec(point), uv, jac));
+        assert(nir25_project(&c, cam, vec(point), ref));
+        assert(uv[0] == ref[0] && uv[1] == ref[1]);
+        for (unsigned col = 0; col < 3; ++col) {
+            double perturbed[3], plus[2], minus[2];
+            memcpy(perturbed, point, sizeof(point));
+            perturbed[col] = point[col] + h;
+            assert(nir25_project(&c, cam, vec(perturbed), plus));
+            perturbed[col] = point[col] - h;
+            assert(nir25_project(&c, cam, vec(perturbed), minus));
+            for (unsigned row = 0; row < 2; ++row)
+                assert(fabs(jac[row][col] - (plus[row] - minus[row])/(2*h)) < 2e-7);
+        }
+        const vec3 behind = {0, 0, -100};
+        assert(!nir25_project_jac(&c, cam, behind, uv, jac));
+    }
+}
+"""
+    subprocess.run(
+        ["cc", "-std=c99", "-O3", "-Wall", "-Wextra", "-Werror",
+         "-I", str(EDGE), "-I", str(CORE), "-x", "c", "-",
+         str(CORE / "stereo.c"), "-lm", "-o", str(exe)],
+        input=source, text=True, check=True,
+    )
+    subprocess.run([str(exe)], check=True)
 
 
 # ===========================================================================

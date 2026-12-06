@@ -19,6 +19,7 @@ void nir25_init(nir25_session_t *s, nir25_cutoff_fn cutoff, void *user_ctx)
 {
     memset(s, 0, sizeof(*s));
     memcpy(s->skull_template_mm, nir25_skull_template, sizeof(s->skull_template_mm));
+    s->personal_template_loaded = false;
     s->cutoff = cutoff;
     s->user_ctx = user_ctx;
     nir25_fault(s, NIR25_CUTOFF_INVALID_CALIBRATION, 0);
@@ -53,6 +54,7 @@ bool nir25_session_set_template(nir25_session_t *s,
     if (!(isfinite(off_axis) && off_axis > NIR25_GEOMETRY_EPS*span))
         return false;
     memmove(s->skull_template_mm, points_mm, sizeof(s->skull_template_mm));
+    s->personal_template_loaded = true;
     return true;
 }
 
@@ -152,9 +154,9 @@ static vec3 col(double m[4][4], unsigned i)
     return v;
 }
 
-static vec3 rotate(const skull_fit *fit, vec3 p)
+static vec3 rotate(const vec3 axes[3], vec3 p)
 {
-    return add(add(mul(fit->axes[0], p.x), mul(fit->axes[1], p.y)), mul(fit->axes[2], p.z));
+    return add(add(mul(axes[0], p.x), mul(axes[1], p.y)), mul(axes[2], p.z));
 }
 
 static bool fit_skull(const nir25_session_t *session, const nir25_frame_result_t *r,
@@ -224,9 +226,9 @@ static bool fit_skull(const nir25_session_t *session, const nir25_frame_result_t
     save_vec(last, v2);
     for (unsigned j = 0; j < 3; ++j)
         fit->axes[j] = add(add(mul(u0, v[j][a]), mul(u1, v[j][b])), mul(u2, last[j]));
-    vec3 translation = sub(mean_p, mul(rotate(fit, mean_s), scale));
+    vec3 translation = sub(mean_p, mul(rotate(fit->axes, mean_s), scale));
     for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
-        fit->points[i] = add(translation, mul(rotate(fit, vec(session->skull_template_mm[i])), scale));
+        fit->points[i] = add(translation, mul(rotate(fit->axes, vec(session->skull_template_mm[i])), scale));
         if (!finite_vec(fit->points[i]))
             return false;
     }
@@ -254,6 +256,216 @@ static bool skull_rmse(const nir25_calibration_t *c, const nir25_frame_input_t *
         return false;
     *rmse = value;
     return true;
+}
+
+typedef struct metric_pose {
+    vec3 axes[3];
+    vec3 center;
+} metric_pose;
+
+typedef struct metric_problem {
+    vec3 centered[NIR25_SKULL_COUNT];
+    unsigned observed[NIR25_SKULL_COUNT];
+    unsigned count;
+    double radius;
+} metric_problem;
+
+typedef struct normal_equations {
+    double h[6][6]; /* Lower triangle of J^T J. */
+    double g[6];
+} normal_equations;
+
+static bool metric_sse(const nir25_calibration_t *c, const nir25_frame_input_t *in,
+                       const metric_problem *problem, const metric_pose *pose,
+                       double *sse, normal_equations *eq)
+{
+    const nir25_view_observation_t *views[] = {&in->cam0, &in->cam1};
+    double sum = 0;
+    for (unsigned k = 0; k < problem->count; ++k) {
+        unsigned i = problem->observed[k];
+        vec3 v = rotate(pose->axes, problem->centered[i]);
+        vec3 point = add(pose->center, v);
+        for (unsigned cam = 0; cam < 2; ++cam) {
+            double uv[2], jac[2][3];
+            if (!(eq ? nir25_project_jac(c, cam, point, uv, jac)
+                     : nir25_project(c, cam, point, uv)))
+                return false;
+            double du = uv[0] - views[cam]->points[i].u_px;
+            double dv = uv[1] - views[cam]->points[i].v_px;
+            sum += du*du + dv*dv;
+            if (!eq)
+                continue;
+            const double residual[] = {du, dv};
+            for (unsigned row = 0; row < 2; ++row) {
+                vec3 grad = vec(jac[row]);
+                double j[6];
+                save_vec(j, cross(v, grad));
+                save_vec(j + 3, mul(grad, problem->radius));
+                for (unsigned a = 0; a < 6; ++a) {
+                    eq->g[a] += j[a]*residual[row];
+                    for (unsigned b = 0; b <= a; ++b)
+                        eq->h[a][b] += j[a]*j[b];
+                }
+            }
+        }
+    }
+    *sse = sum;
+    return isfinite(sum);
+}
+
+static bool equilibrate(normal_equations *eq, double diag[6], double *max_gradient)
+{
+    *max_gradient = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        diag[i] = sqrt(eq->h[i][i]);
+        if (!isfinite(diag[i]) || diag[i] <= 1e-12)
+            return false;
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+        eq->g[i] /= diag[i];
+        if (!isfinite(eq->g[i]))
+            return false;
+        *max_gradient = fmax(*max_gradient, fabs(eq->g[i]));
+        for (unsigned j = 0; j <= i; ++j)
+            eq->h[i][j] = eq->h[i][j]/diag[i]/diag[j];
+    }
+    return true;
+}
+
+static bool metric_step(const normal_equations *eq, const double diag[6],
+                        double lambda, double delta[6])
+{
+    double lower[6][6], y[6];
+    for (unsigned i = 0; i < 6; ++i) {
+        for (unsigned j = 0; j <= i; ++j) {
+            double value = eq->h[i][j];
+            for (unsigned k = 0; k < j; ++k)
+                value -= lower[i][k]*lower[j][k];
+            if (i == j) {
+                value += lambda;
+                if (!isfinite(value) || value <= 0)
+                    return false;
+                lower[i][j] = sqrt(value);
+            } else {
+                lower[i][j] = value/lower[j][j];
+            }
+        }
+        double rhs = -eq->g[i];
+        for (unsigned j = 0; j < i; ++j)
+            rhs -= lower[i][j]*y[j];
+        y[i] = rhs/lower[i][i];
+    }
+    for (int i = 5; i >= 0; --i) {
+        for (unsigned j = (unsigned)i + 1; j < 6; ++j)
+            y[i] -= lower[j][i]*y[j];
+        y[i] /= lower[i][i];
+        delta[i] = y[i]/diag[i];
+        if (!isfinite(delta[i]))
+            return false;
+    }
+    return true;
+}
+
+static metric_pose update_pose(const metric_pose *pose, double radius, const double delta[6])
+{
+    vec3 w = vec(delta);
+    double theta = length(w), theta2 = theta*theta;
+    double a = 1 - theta2/6, b = 0.5 - theta2/24;
+    if (theta >= 1e-6) {
+        a = sin(theta)/theta;
+        double half_sinc = sin(0.5*theta)/(0.5*theta);
+        b = 0.5*half_sinc*half_sinc;
+    }
+    metric_pose trial;
+    for (unsigned i = 0; i < 3; ++i) {
+        vec3 tangent = cross(w, pose->axes[i]);
+        trial.axes[i] = add(pose->axes[i], add(mul(tangent, a), mul(cross(w, tangent), b)));
+    }
+    trial.center = add(pose->center, mul(vec(delta + 3), radius));
+    return trial;
+}
+
+static void refine_metric_skull(const nir25_session_t *s, const nir25_frame_input_t *in,
+                                const nir25_frame_result_t *r, skull_fit *fit, double *rmse)
+{
+    if (*rmse <= 1e-6)
+        return;
+    metric_pose pose = {{fit->axes[0], fit->axes[1], fit->axes[2]}, zero_vec};
+    metric_problem problem;
+    problem.count = 0;
+    vec3 mean_s = zero_vec;
+    double inv_count = 1.0/r->safety.skull_common_count;
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+        if (r->points[i].source == NIR25_SOURCE_TRIANGULATED) {
+            problem.observed[problem.count++] = i;
+            mean_s = add(mean_s, mul(vec(s->skull_template_mm[i]), inv_count));
+            pose.center = add(pose.center, mul(vec(r->points[i].xyz_cam0_mm), inv_count));
+        }
+    }
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i)
+        problem.centered[i] = sub(vec(s->skull_template_mm[i]), mean_s);
+    double variance = 0;
+    for (unsigned k = 0; k < problem.count; ++k) {
+        vec3 point = problem.centered[problem.observed[k]];
+        variance += dot(point, point)*inv_count;
+    }
+    problem.radius = sqrt(variance);
+    if (!isfinite(problem.radius) || problem.radius <= 1e-3)
+        return;
+
+    const nir25_calibration_t *c = &s->calibration;
+    double cur_sse, lambda = 1e-3;
+    unsigned trials = 0;
+    if (!metric_sse(c, in, &problem, &pose, &cur_sse, NULL))
+        return;
+    for (unsigned iter = 0; iter < 10 && trials < 20; ++iter) {
+        normal_equations eq = {{{0}}, {0}};
+        double diag[6], max_gradient;
+        if (sqrt(cur_sse/(2*problem.count)) <= 1e-6)
+            break;
+        if (!metric_sse(c, in, &problem, &pose, &cur_sse, &eq) ||
+            !equilibrate(&eq, diag, &max_gradient))
+            return;
+        if (max_gradient <= 1e-6)
+            break;
+
+        while (trials < 20) {
+            ++trials;
+            double delta[6];
+            if (metric_step(&eq, diag, lambda, delta)) {
+                metric_pose trial = update_pose(&pose, problem.radius, delta);
+                double trial_sse;
+                if (metric_sse(c, in, &problem, &trial, &trial_sse, NULL) && trial_sse < cur_sse) {
+                    pose = trial;
+                    cur_sse = trial_sse;
+                    lambda = fmax(lambda/3, 1e-12);
+                    break;
+                }
+            }
+            if (lambda >= 1e12)
+                break;
+            lambda = fmin(10*lambda, 1e12);
+        }
+        if (lambda >= 1e12)
+            break;
+    }
+
+    /* Keep the complete legacy result until the metric pose passes all gates. */
+    skull_fit candidate;
+    if (!unit(pose.axes[0], NIR25_GEOMETRY_EPS, &candidate.axes[0]) ||
+        !unit(cross(candidate.axes[0], pose.axes[1]), NIR25_GEOMETRY_EPS, &candidate.axes[2]))
+        return;
+    candidate.axes[1] = cross(candidate.axes[2], candidate.axes[0]);
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+        candidate.points[i] = add(pose.center, rotate(candidate.axes, problem.centered[i]));
+        if (!finite_vec(candidate.points[i]))
+            return;
+    }
+    double candidate_rmse;
+    if (skull_rmse(c, in, r, &candidate, &candidate_rmse) && candidate_rmse < *rmse) {
+        *fit = candidate;
+        *rmse = candidate_rmse;
+    }
 }
 
 static bool orient_normal(vec3 a, vec3 b, vec3 reference, vec3 *normal)
@@ -448,6 +660,8 @@ void nir25_evaluate(nir25_session_t *s, const nir25_frame_input_t *in, nir25_fra
                  !skull_rmse(&s->calibration, in, r, &fit, &safe->reproj_rmse_px))
             reasons |= NIR25_CUTOFF_INVALID_SKULL_FIT;
         else {
+            if (s->personal_template_loaded)
+                refine_metric_skull(s, in, r, &fit, &safe->reproj_rmse_px);
             fitted = true;
             safe->reproj_valid = true;
             if (safe->reproj_rmse_px > NIR25_MAX_REPROJ_RMSE_PX)

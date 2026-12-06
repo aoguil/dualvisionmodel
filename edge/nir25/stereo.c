@@ -114,7 +114,8 @@ static bool undistort(const double k[9], const double d[5],
     return true;
 }
 
-bool nir25_project(const nir25_calibration_t *c, unsigned cam, vec3 p, double uv[2])
+static bool project(const nir25_calibration_t *c, unsigned cam, vec3 p, double uv[2],
+                    double jac[2][3])
 {
     if (cam)
         p = add(transform(c->R, p), vec(c->T_mm));
@@ -127,7 +128,39 @@ bool nir25_project(const nir25_calibration_t *c, unsigned cam, vec3 p, double uv
     double xd = x*rad + dx, yd = y*rad + dy;
     uv[0] = k[0]*xd + k[1]*yd + k[2];
     uv[1] = k[4]*yd + k[5];
-    return isfinite(uv[0]) && isfinite(uv[1]);
+    if (!isfinite(uv[0]) || !isfinite(uv[1]))
+        return false;
+    if (!jac)
+        return true;
+
+    double r2 = x*x + y*y;
+    double b = d[0] + r2*(2*d[1] + 3*r2*d[4]);
+    double xx = rad + 2*x*x*b + 2*d[2]*y + 6*d[3]*x;
+    double xy = 2*x*y*b + 2*d[2]*x + 2*d[3]*y;
+    double yy = rad + 2*y*y*b + 6*d[2]*y + 2*d[3]*x;
+    const double du_dx[2] = {k[0]*xx + k[1]*xy, k[4]*xy};
+    const double du_dy[2] = {k[0]*xy + k[1]*yy, k[4]*yy};
+    for (unsigned row = 0; row < 2; ++row) {
+        vec3 gradient = {du_dx[row]/p.z, du_dy[row]/p.z,
+                         -(du_dx[row]*x + du_dy[row]*y)/p.z};
+        if (cam)
+            gradient = transform_transpose(c->R, gradient);
+        if (!finite_vec(gradient))
+            return false;
+        save_vec(jac[row], gradient);
+    }
+    return true;
+}
+
+bool nir25_project(const nir25_calibration_t *c, unsigned cam, vec3 p, double uv[2])
+{
+    return project(c, cam, p, uv, NULL);
+}
+
+bool nir25_project_jac(const nir25_calibration_t *c, unsigned view, vec3 p,
+                       double uv[2], double jac[2][3])
+{
+    return project(c, view, p, uv, jac);
 }
 
 bool nir25_jacobi(double a[4][4], double v[4][4], unsigned n, double sigma[4])

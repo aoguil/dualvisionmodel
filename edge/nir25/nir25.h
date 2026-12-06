@@ -30,7 +30,13 @@ typedef struct nir25_session {
     nir25_cutoff_fn cutoff;
     void *user_ctx;
     double skull_template_mm[NIR25_SKULL_COUNT][3];
+    bool personal_template_loaded;
 } nir25_session_t;
+
+struct vec3;
+/* Internal stereo projection derivative with respect to camera-0 coordinates. */
+bool nir25_project_jac(const nir25_calibration_t *c, unsigned view, struct vec3 p_cam0,
+                       double uv[2], double d_uv_d_pcam0[2][3]);
 
 uint32_t nir25_crc32(const uint8_t *data, size_t size);
 bool nir25_calibration_validate(const nir25_calibration_t *calibration);
