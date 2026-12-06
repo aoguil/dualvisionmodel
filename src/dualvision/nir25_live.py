@@ -374,7 +374,7 @@ class Nir25LiveTracker:
         R_mat = cv2.Rodrigues(rvec)[0]
         forward = R_mat[:, 2]
         yaw = float(np.degrees(np.arctan2(forward[0], -forward[2])))
-        pitch = float(np.degrees(np.arctan2(forward[1], np.hypot(forward[0], forward[2]))))
+        pitch = float(np.degrees(np.arctan2(-forward[1], np.hypot(forward[0], forward[2]))))
         roll = float(np.degrees(np.arctan2(R_mat[1, 0], R_mat[1, 1])))
         if not np.isfinite((yaw, pitch, roll)).all():
             return None
@@ -989,7 +989,7 @@ class Nir25LiveTracker:
         if not scale_lo <= scale <= scale_hi:
             return None, None, False, ("JUMP" if enrolled else "SOFT_3D")
         yaw = np.degrees(np.arctan2(rotation[2, 0], -rotation[2, 2]))
-        pitch = float(np.degrees(np.arctan2(rotation[2, 1], np.hypot(rotation[2, 0], rotation[2, 2]))))
+        pitch = float(np.degrees(np.arctan2(-rotation[2, 1], np.hypot(rotation[2, 0], rotation[2, 2]))))
         roll = float(np.degrees(np.arctan2(rotation[0, 1], rotation[1, 1])))
         self._last_head_pose_angles = (float(yaw), pitch, roll)
         current = _Geometry(xyz, sources, fit[:15].mean(axis=0), scale, normal, target_id, ts)

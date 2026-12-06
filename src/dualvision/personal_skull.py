@@ -637,13 +637,16 @@ def _multiview_bundle_adjust(training, initial, obs_counts, stereo):
         sparsity[row, pose_end + 3 * point] = True
         row += 1
 
+    sym_w = max(1.0, float(np.sqrt(len(training))))
+    sym_axis_w = np.array([sym_w / 3.0, sym_w / 3.0, (2.0 * sym_w) / 3.0], dtype=float)
+
     def residuals(x):
         points = DEFAULT_SKULL_TEMPLATE + x[pose_end:].reshape(19, 3)
         data = [_stereo_pixel_residual(points, pose, frame.pixels, frame.indices, *stereo)
                 for frame, pose in zip(training, x[:pose_end].reshape(-1, 6))]
         gauge = (weights[:, None] * (points - DEFAULT_SKULL_TEMPLATE)).ravel()
-        symmetry = ((points[left] - points[right] * mirror) / 3).ravel()
-        midline = points[list(_MIDLINE_INDICES), 0] / 3
+        symmetry = ((points[left] - points[right] * mirror) * sym_axis_w).ravel()
+        midline = points[list(_MIDLINE_INDICES), 0] * (sym_w / 3.0)
         return np.concatenate([*data, gauge, symmetry, midline])
 
     x0 = np.concatenate([*(frame.pose for frame in training),
@@ -796,8 +799,15 @@ def enroll_personal_skull_multiview_ba(
     up = points[4] - points[12]
     y = _unit(up - (up @ x) * x)
     points = (points - points[4]) @ np.column_stack((x, y, np.cross(x, y)))
-    missing_side_anchors = 15 + np.flatnonzero(obs_counts[15:] < 2)
-    points[missing_side_anchors] = np.nan
+    for l_ear, r_ear in ((15, 17), (16, 18)):
+        has_l, has_r = obs_counts[l_ear] >= 2, obs_counts[r_ear] >= 2
+        if has_l and not has_r:
+            points[r_ear] = points[l_ear] * np.array([-1.0, 1.0, 1.0])
+        elif has_r and not has_l:
+            points[l_ear] = points[r_ear] * np.array([-1.0, 1.0, 1.0])
+        elif not has_l and not has_r:
+            points[l_ear] = np.nan
+            points[r_ear] = np.nan
     points = _fill_missing(points, DEFAULT_SKULL_TEMPLATE)
     _validate_anatomy(points, multiview=True)
     fit_rmse, spread, yaws, report = _multiview_quality(points, frames, holdout, stereo)

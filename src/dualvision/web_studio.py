@@ -2125,6 +2125,7 @@ class StudioSession:
             },
             "seen_seqs": set(),
             "last_sample_ts": 0.0,
+            "pitch_zero": None,
             "live_pose": {"yaw_deg": None, "pitch_deg": None},
             "current_bin": None,
             "error": None,
@@ -2171,9 +2172,21 @@ class StudioSession:
             pitch_val = pitch_deg if pitch_deg is not None else getattr(obs, "pitch_deg", None)
             yaw_f = round(float(yaw_val), 1) if (yaw_val is not None and math.isfinite(float(yaw_val))) else None
             pitch_f = round(float(pitch_val), 1) if (pitch_val is not None and math.isfinite(float(pitch_val))) else None
-            sess["live_pose"] = {"yaw_deg": yaw_f, "pitch_deg": pitch_f}
+            if yaw_f is not None and abs(yaw_f) <= 15.0 and pitch_f is not None and sess.get("pitch_zero") is None:
+                sess["pitch_zero"] = float(np.clip(pitch_f, -35.0, 35.0))
+            pitch_rel = (
+                round(pitch_f - float(sess["pitch_zero"]), 1)
+                if (pitch_f is not None and sess.get("pitch_zero") is not None)
+                else pitch_f
+            )
+            sess["live_pose"] = {"yaw_deg": yaw_f, "pitch_deg": pitch_rel}
 
-            bin_name = _classify_pose_bin(yaw_f, pitch_f)
+            bin_name = _classify_pose_bin(yaw_f, pitch_rel)
+            if bin_name is None and yaw_f is not None and pitch_rel is not None and abs(yaw_f) <= 25.0:
+                if pitch_rel >= 10.0:
+                    bin_name = "up"
+                elif pitch_rel <= -10.0:
+                    bin_name = "down"
             sess["current_bin"] = bin_name
             if bin_name is None or bin_name not in sess["bins"]:
                 return False
