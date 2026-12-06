@@ -110,7 +110,8 @@ enum nir25_cutoff_reason {
 
 enum nir25_guidance_flag {
     NIR25_GUIDANCE_NONE = 0,
-    NIR25_GUIDANCE_TURN_HEAD = 1u << 0
+    NIR25_GUIDANCE_TURN_HEAD = 1u << 0,
+    NIR25_GUIDANCE_PROFILE_MODEL_EYE = 1u << 1
 };
 
 enum nir25_message_kind {

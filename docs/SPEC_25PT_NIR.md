@@ -239,7 +239,7 @@ UTF-8 对象 `{"contract_version":1,"message_kind":1,"payload":{…}}`。字段�
       "properties": {
         "cutoff_laser": {"type": "boolean"},
         "cutoff_reasons": {"type": "integer", "minimum": 0, "maximum": 1023},
-        "guidance_flags": {"type": "integer", "minimum": 0, "maximum": 1},
+        "guidance_flags": {"type": "integer", "minimum": 0, "maximum": 3},
         "skull_common_count": {"type": "integer", "minimum": 0, "maximum": 19},
         "reproj_valid": {"type": "boolean"},
         "reproj_rmse_px": {"type": "number", "minimum": 0},
