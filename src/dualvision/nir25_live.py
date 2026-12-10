@@ -1249,6 +1249,9 @@ class Nir25LiveTracker:
         else:
             self._neck_observations(views)
             dimensions = self.calibration.cam0.resolution, self.calibration.cam1.resolution
+            resolution_mismatch = bool(
+                native_sizes is not None and tuple(map(tuple, native_sizes)) != dimensions
+            )
             xyz, sources, valid, target, safety = self._evaluate(
                 views, seq, timestamps_us, received_at, native_sizes or dimensions, target_id, spot_reff_mm)
             (_, reasons, flags, count, reproj_valid, reproj, eye_valid, lx, ly, lz, rx, ry, rz,
@@ -1258,9 +1261,11 @@ class Nir25LiveTracker:
             rmse = reproj if reproj_valid else None
             incidence = incidence_angle if incidence_valid else None
             self._record_profile_evidence(geometry, yaw, metrics, ts)
-            clean = geometry is not None and eyes_ok
+            clean = geometry is not None and eyes_ok and not resolution_mismatch
             steep_turn = geometry is not None and self._steep_profile(ts)
-            soft_3d = (not clean) and (not steep_turn) and (reject_kind in (None, "SOFT_3D"))
+            soft_3d = (not clean) and (not steep_turn) and (
+                resolution_mismatch or reject_kind in (None, "SOFT_3D")
+            )
             hard_errors = (CutoffReason.INVALID_TIMESTAMP | CutoffReason.INVALID_INPUT
                            | CutoffReason.NONFINITE_INPUT | CutoffReason.INVALID_CALIBRATION)
             vis0 = (views[0].confidence[:19] >= .48) & (views[0].glare[:19] > 0)
@@ -1442,7 +1447,11 @@ class Nir25LiveTracker:
             safety=dict(cutoff_laser=True, cutoff_reasons=reasons, cutoff_reasons_list=reason_names,
                         calibration_valid=calibration_valid,
                         interlock_verified=False,
-                        message=("实时光轴与硬件互锁未验证" if measured else "未加载实测双目标定（预览模式）"),
+                        message=(
+                            "摄像头分辨率已变更，请在第 2 步重新标定双目"
+                            if (measured and not calibration_valid)
+                            else ("实时光轴与硬件互锁未验证" if measured else "未加载实测双目标定（预览模式）")
+                        ),
                         guidance_flags=flags, skull_common_count=count, reproj_rmse_px=rmse,
                         eye_safe_radius_mm=radius if eyes else None,
                         left_eye_center_cam0_mm=eyes[0].tolist() if eyes else None,

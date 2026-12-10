@@ -1446,7 +1446,10 @@ class StudioSession:
                                             dimensions = NATIVE_SIZES
                                         else:
                                             raise ValueError("Unknown live stream protocol")
-                                        if dimensions != NATIVE_SIZES or any(
+                                        if any(
+                                            limit < 320 or limit > 8192 or limit % 2
+                                            for limit in (*dimensions[0], *dimensions[1])
+                                        ) or any(
                                             d <= 0 or d > limit or d % 2
                                             for d, limit in zip((w0, h0, w1, h1), (*dimensions[0], *dimensions[1]))
                                         ):

@@ -39,7 +39,7 @@ typedef struct cam_dev {
     int width;
     int height;
     int stride;
-    int is_bg10;
+    int is_bg10; /* 0=RG10, 1=BG10, 2=GB10, 3=GR10 */
     int flip_180;
     int scale;
     int out_w;
@@ -61,17 +61,75 @@ static int xioctl(int fd, unsigned long req, void *arg) {
     return r;
 }
 
-static int cam_open(cam_dev_t *c, const char *dev_path, int w, int h, int stride, int is_bg10, int flip_180, int scale) {
+static int fourcc_to_bayer_phase(uint32_t pixfmt) {
+    if (pixfmt == v4l2_fourcc('R', 'G', '1', '0')) return 0;
+    if (pixfmt == v4l2_fourcc('B', 'G', '1', '0')) return 1;
+    if (pixfmt == v4l2_fourcc('G', 'B', '1', '0')) return 2;
+    if (pixfmt == v4l2_fourcc('G', 'R', '1', '0')) return 3;
+    return -1;
+}
+
+static uint32_t bayer_phase_to_fourcc(int phase) {
+    switch (phase) {
+        case 1: return v4l2_fourcc('B', 'G', '1', '0');
+        case 2: return v4l2_fourcc('G', 'B', '1', '0');
+        case 3: return v4l2_fourcc('G', 'R', '1', '0');
+        default: return v4l2_fourcc('R', 'G', '1', '0');
+    }
+}
+
+static int cam_open(cam_dev_t *c, const char *dev_path, int w, int h, int stride, int default_phase, int flip_180, int scale) {
     memset(c, 0, sizeof(*c));
     c->fd = open(dev_path, O_RDWR | O_NONBLOCK);
     if (c->fd < 0) {
         fprintf(stderr, "open(%s) failed: %s\n", dev_path, strerror(errno));
         return -1;
     }
+
+    int phase = default_phase;
+    struct v4l2_format gfmt;
+    memset(&gfmt, 0, sizeof(gfmt));
+    gfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (xioctl(c->fd, VIDIOC_G_FMT, &gfmt) == 0) {
+        int probed_phase = fourcc_to_bayer_phase(gfmt.fmt.pix_mp.pixelformat);
+        if (gfmt.fmt.pix_mp.width >= 320 && gfmt.fmt.pix_mp.width <= 8192 &&
+            (gfmt.fmt.pix_mp.width % 4) == 0 &&
+            gfmt.fmt.pix_mp.height >= 240 && gfmt.fmt.pix_mp.height <= 6144 &&
+            probed_phase >= 0) {
+            w = (int)gfmt.fmt.pix_mp.width;
+            h = (int)gfmt.fmt.pix_mp.height;
+            phase = probed_phase;
+            int min_bpl = (w * 5) / 4;
+            int bpl = (int)gfmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+            stride = (bpl >= min_bpl) ? bpl : ((min_bpl + 255) & ~255);
+        }
+    }
+
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    fmt.fmt.pix_mp.width = (uint32_t)w;
+    fmt.fmt.pix_mp.height = (uint32_t)h;
+    fmt.fmt.pix_mp.pixelformat = bayer_phase_to_fourcc(phase);
+    fmt.fmt.pix_mp.num_planes = 1;
+    if (xioctl(c->fd, VIDIOC_S_FMT, &fmt) < 0) {
+        fprintf(stderr, "VIDIOC_S_FMT(%s) failed: %s\n", dev_path, strerror(errno));
+        return -1;
+    }
+    if (fmt.fmt.pix_mp.width >= 320 && fmt.fmt.pix_mp.height >= 240 && (fmt.fmt.pix_mp.width % 4) == 0) {
+        w = (int)fmt.fmt.pix_mp.width;
+        h = (int)fmt.fmt.pix_mp.height;
+        int min_bpl = (w * 5) / 4;
+        int bpl = (int)fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+        if (bpl >= min_bpl) stride = bpl;
+        int confirmed_phase = fourcc_to_bayer_phase(fmt.fmt.pix_mp.pixelformat);
+        if (confirmed_phase >= 0) phase = confirmed_phase;
+    }
+
     c->width = w;
     c->height = h;
     c->stride = stride;
-    c->is_bg10 = is_bg10;
+    c->is_bg10 = phase;
     c->flip_180 = flip_180;
     c->scale = scale;
     c->out_w = (w / scale) & ~1;
@@ -79,18 +137,6 @@ static int cam_open(cam_dev_t *c, const char *dev_path, int w, int h, int stride
     c->raw_size = (size_t)h * (size_t)stride;
     c->latest_raw = (uint8_t *)malloc(c->raw_size);
     if (!c->latest_raw) return -1;
-
-    struct v4l2_format fmt;
-    memset(&fmt, 0, sizeof(fmt));
-    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    fmt.fmt.pix_mp.width = (uint32_t)w;
-    fmt.fmt.pix_mp.height = (uint32_t)h;
-    fmt.fmt.pix_mp.pixelformat = is_bg10 ? v4l2_fourcc('B', 'G', '1', '0') : v4l2_fourcc('R', 'G', '1', '0');
-    fmt.fmt.pix_mp.num_planes = 1;
-    if (xioctl(c->fd, VIDIOC_S_FMT, &fmt) < 0) {
-        fprintf(stderr, "VIDIOC_S_FMT(%s) failed: %s\n", dev_path, strerror(errno));
-        return -1;
-    }
 
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
@@ -178,9 +224,30 @@ static unsigned bayer_pair(const uint8_t *row, int sx) {
 static void bayer_rgb(const cam_dev_t *c, const uint8_t *r0, const uint8_t *r1,
                       int sx, unsigned rgb[3]) {
     unsigned top = bayer_pair(r0, sx), bottom = bayer_pair(r1, sx);
-    rgb[c->is_bg10 ? 2 : 0] = top & 1023;
-    rgb[1] = ((top >> 10) + (bottom & 1023)) >> 1;
-    rgb[c->is_bg10 ? 0 : 2] = bottom >> 10;
+    unsigned p00 = top & 1023, p01 = top >> 10;
+    unsigned p10 = bottom & 1023, p11 = bottom >> 10;
+    switch (c->is_bg10) {
+        case 1: /* BG10: B G / G R */
+            rgb[0] = p11;
+            rgb[1] = (p01 + p10) >> 1;
+            rgb[2] = p00;
+            break;
+        case 2: /* GB10: G B / R G */
+            rgb[0] = p10;
+            rgb[1] = (p00 + p11) >> 1;
+            rgb[2] = p01;
+            break;
+        case 3: /* GR10: G R / B G */
+            rgb[0] = p01;
+            rgb[1] = (p00 + p11) >> 1;
+            rgb[2] = p10;
+            break;
+        default: /* RG10: R G / G B */
+            rgb[0] = p00;
+            rgb[1] = (p01 + p10) >> 1;
+            rgb[2] = p11;
+            break;
+    }
 }
 
 /* Fast 4x4 LE40 Bayer -> I420 (YUV420p) downsample: 50% smaller than RGB24 */
