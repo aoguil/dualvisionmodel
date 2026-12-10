@@ -750,6 +750,12 @@ class StudioSession:
         self._skin_latest_report: dict[str, Any] | None = None
         self._skin_latest_capture_id: str | None = None
         self._skin_latest_bracket_summary: dict[str, Any] | None = None
+        self._camera_names_lock = threading.Lock()
+        self._cam_detected_names: dict[str, str | None] = {"cam0": None, "cam1": None}
+        self._cam_native_sizes: dict[str, list[int] | None] = {"cam0": None, "cam1": None}
+        self._cam_custom_names: dict[str, str | None] = {"cam0": None, "cam1": None}
+        self._cam_probed_once = False
+        self._load_camera_names_disk()
         self._discover_latest_skin_capture()
 
     def close(self) -> None:
@@ -1353,6 +1359,13 @@ class StudioSession:
                     self._live_seq += 1
                     latest = (self._live_seq, (bgr0, bgr1), timestamps, dimensions, t_now, fps)
                     self._live_latest_frames = (self._live_seq, bgr0, bgr1, float(sync_ms), dimensions[0], dimensions[1])
+                    nw0, nh0 = int(dimensions[0][0]), int(dimensions[0][1])
+                    nw1, nh1 = int(dimensions[1][0]), int(dimensions[1][1])
+                    self._update_detected_camera_info(
+                        cam0_size=[nw0, nh0],
+                        cam1_size=[nw1, nh1],
+                    )
+                    cam_info = self.get_camera_names(probe=False)
                     self._live_telemetry = {
                         "running": True, "seq": self._live_seq, "fps": fps,
                         "sync_delta_ms": round(float(sync_ms), 2),
@@ -1362,6 +1375,10 @@ class StudioSession:
                         "shared_corners": int(self._calib_live_corners["shared_corners"]),
                         "cam0_face_ok": any(self._nir25_state["cam0_overlay"]["points"]),
                         "cam1_face_ok": any(self._nir25_state["cam1_overlay"]["points"]),
+                        "cam0_sensor": cam_info["cam0_name"],
+                        "cam1_sensor": cam_info["cam1_name"],
+                        "cam0_native_size": [nw0, nh0],
+                        "cam1_native_size": [nw1, nh1],
                     }
                     self._live_cond.notify_all()
                 return t_now
@@ -3059,6 +3076,158 @@ class StudioSession:
     # ------------------------------------------------------------------
     # Full-Resolution Skin Detail Capture & Microscope Inspection
     # ------------------------------------------------------------------
+    def _camera_names_path(self) -> Path:
+        return self.captures_dir / "camera_names.json"
+
+    @staticmethod
+    def _parse_subdev_sensor_name(raw: str) -> str | None:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        first = text.split()[0]
+        m = re.match(r"^m\d+_[fb]_([A-Za-z0-9_-]+)$", first)
+        if m:
+            return m.group(1).upper()
+        if re.match(r"^[A-Za-z][A-Za-z0-9_-]{1,24}$", first):
+            return first.upper()
+        return None
+
+    @staticmethod
+    def _infer_sensor_name_from_size(cam_key: str, size: list[int] | tuple[int, int] | None) -> str:
+        if size and len(size) == 2:
+            wh = (int(size[0]), int(size[1]))
+            if wh == (3840, 2160):
+                return "GC8613"
+            if wh == (2880, 1616):
+                return "SC530AI"
+            if wh == (1920, 1080):
+                return "GC2093"
+            return f"{wh[0]}×{wh[1]}"
+        return "SC530AI" if cam_key == "cam0" else "GC2093"
+
+    def _load_camera_names_disk(self) -> None:
+        p = self._camera_names_path()
+        if not p.is_file():
+            return
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                with self._camera_names_lock:
+                    for key in ("cam0", "cam1"):
+                        val = data.get(f"{key}_custom")
+                        if isinstance(val, str) and val.strip():
+                            self._cam_custom_names[key] = val.strip()[:48]
+        except Exception:
+            pass
+
+    def _save_camera_names_disk(self) -> None:
+        p = self._camera_names_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with self._camera_names_lock:
+            payload = {
+                "cam0_custom": self._cam_custom_names.get("cam0"),
+                "cam1_custom": self._cam_custom_names.get("cam1"),
+            }
+        p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def _update_detected_camera_info(
+        self,
+        *,
+        cam0_detected: str | None = None,
+        cam1_detected: str | None = None,
+        cam0_size: list[int] | None = None,
+        cam1_size: list[int] | None = None,
+    ) -> None:
+        with self._camera_names_lock:
+            if cam0_detected:
+                self._cam_detected_names["cam0"] = str(cam0_detected).strip()[:48]
+            if cam1_detected:
+                self._cam_detected_names["cam1"] = str(cam1_detected).strip()[:48]
+            if cam0_size and len(cam0_size) == 2:
+                self._cam_native_sizes["cam0"] = [int(cam0_size[0]), int(cam0_size[1])]
+            if cam1_size and len(cam1_size) == 2:
+                self._cam_native_sizes["cam1"] = [int(cam1_size[0]), int(cam1_size[1])]
+
+    def probe_board_camera_names(self) -> None:
+        """Read-only subdev/format probe on RV1126B to learn active sensor model names."""
+        try:
+            with self.source_factory() as source:
+                shell_fn = getattr(source, "_run_adb_shell", None)
+                if not callable(shell_fn):
+                    return
+                cmd = (
+                    "cat /sys/class/video4linux/v4l-subdev10/name 2>/dev/null || true; "
+                    "printf '__SEP1__\\n'; "
+                    "cat /sys/class/video4linux/v4l-subdev5/name 2>/dev/null || true; "
+                    "printf '__SEP2__\\n'; "
+                    "v4l2-ctl -d /dev/video1 --get-fmt-video 2>/dev/null | grep 'Width/Height' || true; "
+                    "printf '__SEP3__\\n'; "
+                    "v4l2-ctl -d /dev/video12 --get-fmt-video 2>/dev/null | grep 'Width/Height' || true"
+                )
+                res = shell_fn(cmd, timeout=4.0, check=False)
+                out = getattr(res, "stdout", "") or ""
+                if "__SEP1__" not in out or "__SEP2__" not in out or "__SEP3__" not in out:
+                    return
+                p0, rest = out.split("__SEP1__", 1)
+                p1, rest = rest.split("__SEP2__", 1)
+                f0, f1 = rest.split("__SEP3__", 1)
+                d0 = self._parse_subdev_sensor_name(p0)
+                d1 = self._parse_subdev_sensor_name(p1)
+                m0 = re.search(r"(\d+)\s*/\s*(\d+)", f0)
+                m1 = re.search(r"(\d+)\s*/\s*(\d+)", f1)
+                s0 = [int(m0.group(1)), int(m0.group(2))] if m0 else None
+                s1 = [int(m1.group(1)), int(m1.group(2))] if m1 else None
+                self._update_detected_camera_info(
+                    cam0_detected=d0, cam1_detected=d1, cam0_size=s0, cam1_size=s1
+                )
+        except Exception:
+            pass
+
+    def get_camera_names(self, *, probe: bool = False) -> dict[str, Any]:
+        if probe and not self._cam_probed_once:
+            self._cam_probed_once = True
+            self.probe_board_camera_names()
+        with self._camera_names_lock:
+            s0 = list(self._cam_native_sizes["cam0"]) if self._cam_native_sizes["cam0"] else None
+            s1 = list(self._cam_native_sizes["cam1"]) if self._cam_native_sizes["cam1"] else None
+            d0 = self._cam_detected_names["cam0"] or self._infer_sensor_name_from_size("cam0", s0)
+            d1 = self._cam_detected_names["cam1"] or self._infer_sensor_name_from_size("cam1", s1)
+            c0 = self._cam_custom_names["cam0"]
+            c1 = self._cam_custom_names["cam1"]
+        return {
+            "cam0_name": c0 or d0,
+            "cam1_name": c1 or d1,
+            "cam0_detected": d0,
+            "cam1_detected": d1,
+            "cam0_custom": c0,
+            "cam1_custom": c1,
+            "cam0_native_size": s0,
+            "cam1_native_size": s1,
+        }
+
+    def set_camera_names(
+        self,
+        *,
+        cam0_name: str | None = None,
+        cam1_name: str | None = None,
+    ) -> dict[str, Any]:
+        with self._camera_names_lock:
+            if cam0_name is not None:
+                cleaned = str(cam0_name).strip()[:48]
+                self._cam_custom_names["cam0"] = cleaned if cleaned else None
+            if cam1_name is not None:
+                cleaned = str(cam1_name).strip()[:48]
+                self._cam_custom_names["cam1"] = cleaned if cleaned else None
+        self._save_camera_names_disk()
+        info = self.get_camera_names(probe=False)
+        with self._live_cond:
+            self._live_telemetry = {
+                **self._live_telemetry,
+                "cam0_sensor": info["cam0_name"],
+                "cam1_sensor": info["cam1_name"],
+            }
+        return info
+
     def _skin_tests_root(self) -> Path:
         return self.captures_dir / "skin_tests"
 
@@ -3440,6 +3609,9 @@ def create_studio_server(
             if path_part == "/api/profile/enroll/status":
                 self._send_json(session.get_enroll_status())
                 return
+            if path_part == "/api/cameras/names":
+                self._send_json(session.get_camera_names(probe=True))
+                return
             if path_part == "/api/skin/latest":
                 self._send_json(session.get_skin_latest())
                 return
@@ -3539,6 +3711,14 @@ def create_studio_server(
             route = self.path.split("?", 1)[0]
             try:
                 body = self._read_json_body()
+                if route == "/api/cameras/names":
+                    self._send_json(
+                        session.set_camera_names(
+                            cam0_name=body.get("cam0_name") if "cam0_name" in body else None,
+                            cam1_name=body.get("cam1_name") if "cam1_name" in body else None,
+                        )
+                    )
+                    return
                 if route == "/api/live/nir25/config":
                     self._send_json(session.configure_nir25(body))
                     return
@@ -3952,6 +4132,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: rgba(2, 6, 23, 0.78);
     border: 1px solid rgba(148, 163, 184, 0.22);
     font-family: var(--font-mono); font-size: 11px; color: var(--ink);
+  }
+  .cam-tag.editable {
+    cursor: pointer; transition: border-color 0.15s, background 0.15s;
+  }
+  .cam-tag.editable:hover {
+    border-color: var(--cyan); background: rgba(14, 116, 144, 0.35);
   }
   .cam-corner-tag {
     position: absolute; top: 8px; right: 8px; z-index: 2;
@@ -4462,7 +4648,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       <div id="cam-grid" class="cam-grid">
         <div class="cam-box" id="cam-box-0" data-cam="0">
-          <span class="cam-tag">CAM0 · SC530AI</span>
+          <span class="cam-tag editable" id="cam-tag-0" title="点击修改左目摄像头名称（留空恢复自动识别）">CAM0 · 自动识别中 ✎</span>
           <span class="cam-corner-tag" id="corner-tag-0">角点 0</span>
           <img id="preview-img-0" alt="cam0 live" />
           <canvas id="nir-canvas-0" aria-hidden="true"></canvas>
@@ -4472,7 +4658,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="cam-box" id="cam-box-1" data-cam="1">
-          <span class="cam-tag">CAM1 · GC2093</span>
+          <span class="cam-tag editable" id="cam-tag-1" title="点击修改右目摄像头名称（留空恢复自动识别）">CAM1 · GC2093 ✎</span>
           <span class="cam-corner-tag" id="corner-tag-1">角点 0</span>
           <img id="preview-img-1" alt="cam1 live" />
           <canvas id="nir-canvas-1" aria-hidden="true"></canvas>
@@ -4499,7 +4685,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div id="skin-detail-card" class="skin-card">
       <button type="button" class="skin-toggle-btn" id="btn-skin-panel-toggle" aria-expanded="false">
         <span class="skin-toggle-left">
-          <span>满分辨率皮肤细节测试 (2880×1616)</span>
+          <span id="skin-panel-title">满分辨率皮肤细节测试 (2880×1616)</span>
           <span id="skin-header-pill" class="skin-toggle-pill">点击展开</span>
         </span>
         <span id="skin-toggle-arrow" class="mono" style="font-size:11px; color:var(--muted);">展开 ▾</span>
@@ -4547,8 +4733,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <div class="skin-summary-grid">
             <div class="metric"><span>物距</span><strong id="skin-m-dist">— mm</strong></div>
-            <div class="metric"><span>CAM0 精度 (2880×1616)</span><strong id="skin-m-c0-um">— μm/px</strong></div>
-            <div class="metric"><span>CAM1 精度 (1920×1080)</span><strong id="skin-m-c1-um">— μm/px</strong></div>
+            <div class="metric"><span id="skin-m-c0-label">CAM0 精度 (2880×1616)</span><strong id="skin-m-c0-um">— μm/px</strong></div>
+            <div class="metric"><span id="skin-m-c1-label">CAM1 精度 (1920×1080)</span><strong id="skin-m-c1-um">— μm/px</strong></div>
             <div class="metric"><span>清晰度 / 锐度结论</span><strong id="skin-m-focus">—</strong></div>
             <div class="metric"><span>信噪比 SNR</span><strong id="skin-m-snr">— dB</strong></div>
             <div class="metric"><span>高光过曝占比</span><strong id="skin-m-clip">— %</strong></div>
@@ -5205,6 +5391,14 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
           applyCalibrationBadge(st.calibrated, st.calibration, boardPairs);
         }
         if (st.stage) $("live-stage-text").textContent = st.stage;
+        if (st.cam0_native_size && st.cam0_native_size.length === 2) {
+          applyCameraNamesUi({
+            cam0_name: st.cam0_sensor,
+            cam1_name: st.cam1_sensor,
+            cam0_native_size: st.cam0_native_size,
+            cam1_native_size: st.cam1_native_size,
+          });
+        }
         if (st.seq > 0) {
           if (!liveAttached) {
             attachMjpeg();
@@ -6461,6 +6655,17 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     var c1 = cams.cam1 || {};
     var cmp = rep.comparison || {};
     var ts = Date.now();
+    if (Array.isArray(c0.resolution) && c0.resolution.length === 2) {
+      var sr0 = c0.resolution[0] + "×" + c0.resolution[1];
+      if ($("skin-panel-title")) $("skin-panel-title").textContent = "满分辨率皮肤细节测试 (" + sr0 + ")";
+      if ($("skin-m-c0-label")) $("skin-m-c0-label").textContent = "CAM0 精度 (" + sr0 + ")";
+      if ($("skin-link-cam0")) $("skin-link-cam0").textContent = "查看 CAM0 无损原图 (" + sr0 + ")";
+    }
+    if (Array.isArray(c1.resolution) && c1.resolution.length === 2) {
+      var sr1 = c1.resolution[0] + "×" + c1.resolution[1];
+      if ($("skin-m-c1-label")) $("skin-m-c1-label").textContent = "CAM1 精度 (" + sr1 + ")";
+      if ($("skin-link-cam1")) $("skin-link-cam1").textContent = "查看 CAM1 无损原图 (" + sr1 + ")";
+    }
 
     $("skin-header-pill").textContent = "已有测试结果";
     $("skin-header-pill").classList.add("ready");
@@ -6531,7 +6736,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     msgEl.className = "notice warn";
     msgEl.textContent = isBracket
       ? "正在进行 3 档曝光包围满分辨率抓拍（0.6x / 1.0x / 1.8x）并自动优选，请保持面部稳定..."
-      : "正在抓拍原生 2880×1616 / 1920×1080 无损皮肤细节图，请稍候...";
+      : "正在抓拍原生满分辨率无损皮肤细节图，请稍候...";
     var wasLiveUi = liveRunning;
     try {
       var payload = {
@@ -6575,6 +6780,59 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     else if (e.key === "3") setStep(3);
   });
 
+  var cameraNamesState = { cam0_name: "GC8613", cam1_name: "GC2093", cam0_native_size: null, cam1_native_size: null };
+
+  function applyCameraNamesUi(info) {
+    if (!info) return;
+    if (info.cam0_name) cameraNamesState.cam0_name = info.cam0_name;
+    if (info.cam1_name) cameraNamesState.cam1_name = info.cam1_name;
+    if (Array.isArray(info.cam0_native_size) && info.cam0_native_size.length === 2) {
+      cameraNamesState.cam0_native_size = info.cam0_native_size;
+    }
+    if (Array.isArray(info.cam1_native_size) && info.cam1_native_size.length === 2) {
+      cameraNamesState.cam1_native_size = info.cam1_native_size;
+    }
+    var r0 = cameraNamesState.cam0_native_size ? (cameraNamesState.cam0_native_size[0] + "×" + cameraNamesState.cam0_native_size[1]) : "";
+    var r1 = cameraNamesState.cam1_native_size ? (cameraNamesState.cam1_native_size[0] + "×" + cameraNamesState.cam1_native_size[1]) : "";
+    if ($("cam-tag-0")) $("cam-tag-0").textContent = "CAM0 · " + cameraNamesState.cam0_name + (r0 ? (" (" + r0 + ")") : "") + " ✎";
+    if ($("cam-tag-1")) $("cam-tag-1").textContent = "CAM1 · " + cameraNamesState.cam1_name + (r1 ? (" (" + r1 + ")") : "") + " ✎";
+    if (r0) {
+      if ($("skin-panel-title")) $("skin-panel-title").textContent = "满分辨率皮肤细节测试 (" + r0 + ")";
+      if ($("skin-m-c0-label")) $("skin-m-c0-label").textContent = cameraNamesState.cam0_name + " 精度 (" + r0 + ")";
+      if ($("skin-link-cam0")) $("skin-link-cam0").textContent = "查看 " + cameraNamesState.cam0_name + " 无损原图 (" + r0 + ")";
+    }
+    if (r1) {
+      if ($("skin-m-c1-label")) $("skin-m-c1-label").textContent = cameraNamesState.cam1_name + " 精度 (" + r1 + ")";
+      if ($("skin-link-cam1")) $("skin-link-cam1").textContent = "查看 " + cameraNamesState.cam1_name + " 无损原图 (" + r1 + ")";
+    }
+  }
+
+  async function refreshCameraNames() {
+    try {
+      var info = await apiGet("/api/cameras/names", 5000);
+      applyCameraNamesUi(info);
+    } catch (e) {}
+  }
+
+  async function editCameraName(camIdx) {
+    var key = camIdx === 0 ? "cam0_name" : "cam1_name";
+    var cur = cameraNamesState[key] || "";
+    var label = camIdx === 0 ? "左目 CAM0" : "右目 CAM1";
+    var next = window.prompt("修改 " + label + " 摄像头显示名称（留空则恢复自动识别型号）：", cur);
+    if (next === null) return;
+    try {
+      var payload = {};
+      payload[key] = next.trim();
+      var info = await apiPost("/api/cameras/names", payload);
+      applyCameraNamesUi(info);
+    } catch (e) {
+      alert("修改名称失败：" + e.message);
+    }
+  }
+
+  if ($("cam-tag-0")) $("cam-tag-0").onclick = function () { editCameraName(0); };
+  if ($("cam-tag-1")) $("cam-tag-1").onclick = function () { editCameraName(1); };
+
   /* Initial Status Hydration */
   async function refreshStatus() {
     var sid = $("input-subject").value.trim() || "me_01";
@@ -6584,6 +6842,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     applyCalibrationBadge(!!st.calibrated, st.calibration, st.board_pairs_count || 0);
     updateCalibrationProgress(st.board_pairs_count || 0);
     renderPoseCards(st.slots || []);
+    refreshCameraNames();
     refreshProfileStatus();
     refreshSkinLatest();
 
