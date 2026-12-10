@@ -10,12 +10,14 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import struct
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import threading
 import time
 import traceback
 from typing import Any, Callable
+from urllib.parse import unquote
 import uuid
 import webbrowser
 
@@ -37,6 +39,7 @@ from .capture import (
     CameraFrame,
     FixtureFrameSource,
     StereoFramePair,
+    load_exposure_config,
 )
 from .edge_bridge import (
     deploy_edge_bundle_ssh,
@@ -95,6 +98,11 @@ except ImportError:
 from .spec_25pt import CutoffReason, TargetId
 from .triangulation import project_cam0_points, triangulate_landmarks
 from .web_viewer import VIEWER_HTML_NAME, export_web_viewer
+
+try:
+    from . import skin_detail  # type: ignore[attr-defined]
+except ImportError:
+    skin_detail = None
 
 STUDIO_POSE_PROMPTS: tuple[dict[str, Any], ...] = (
     {
@@ -247,6 +255,419 @@ def _draw_overlays(
     return vis
 
 
+_SKIN_PNG_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
+_SKIN_BRACKET_MULTIPLIERS: tuple[float, ...] = (0.6, 1.0, 1.8)
+_SKIN_EXPOSURE_LIMITS: dict[str, tuple[int, int, int]] = {
+    "cam0_exposure": (16, 3300, 1200),
+    "cam0_gain": (32, 1024, 192),
+    "cam1_exposure": (16, 2200, 900),
+    "cam1_gain": (32, 1024, 96),
+}
+_SKIN_FEATURES_UM: tuple[tuple[str, float], ...] = (
+    ("粗大毛孔", 250.0),
+    ("细小毛孔", 100.0),
+    ("干纹细纹", 150.0),
+    ("色斑痘印", 400.0),
+)
+
+
+def _sanitize_skin_filename(raw_name: str | None) -> str | None:
+    if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name or "\x00" in raw_name:
+        return None
+    if Path(raw_name).name != raw_name:
+        return None
+    if not _SKIN_PNG_NAME_RE.match(raw_name):
+        return None
+    return raw_name
+
+
+def _clamp_exposure_param(name: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    lo, hi, _ = _SKIN_EXPOSURE_LIMITS[name]
+    return int(max(lo, min(hi, int(value))))
+
+
+def _apply_source_exposure_overrides(
+    source: Any,
+    *,
+    cam0_exposure: int | None = None,
+    cam0_gain: int | None = None,
+    cam1_exposure: int | None = None,
+    cam1_gain: int | None = None,
+    demosaic: str = "ea",
+) -> None:
+    """Safely apply sensor exposure/gain/demosaic overrides if supported by source."""
+    overrides = {
+        "cam0_exposure": _clamp_exposure_param("cam0_exposure", cam0_exposure),
+        "cam0_gain": _clamp_exposure_param("cam0_gain", cam0_gain),
+        "cam1_exposure": _clamp_exposure_param("cam1_exposure", cam1_exposure),
+        "cam1_gain": _clamp_exposure_param("cam1_gain", cam1_gain),
+    }
+    apply_fn = getattr(source, "apply_sensor_exposure", None)
+    if callable(apply_fn):
+        try:
+            apply_fn(**overrides)
+        except TypeError:
+            params = inspect.signature(apply_fn).parameters
+            filtered = {k: v for k, v in overrides.items() if k in params}
+            apply_fn(**filtered)
+    else:
+        for attr, val in overrides.items():
+            if val is not None and hasattr(source, attr):
+                setattr(source, attr, val)
+    if hasattr(source, "demosaic_method"):
+        setattr(source, "demosaic_method", demosaic)
+
+
+def _build_skin_images_map(report: dict[str, Any], capture_dir: Path | None) -> dict[str, Any]:
+    """Convert artifact paths/basenames in a skin detail report into safe /api/skin/image/ URLs."""
+    artifacts = report.get("artifacts") if isinstance(report, dict) else None
+    artifacts = artifacts if isinstance(artifacts, dict) else {}
+
+    def _to_url(raw_val: Any, fallback_name: str | None = None) -> str | None:
+        cand = str(raw_val).strip() if raw_val else (fallback_name or "")
+        if not cand:
+            return None
+        fname = _sanitize_skin_filename(Path(cand).name)
+        if fname is None:
+            return None
+        if capture_dir is not None and not (capture_dir / fname).is_file():
+            if fallback_name:
+                fb = _sanitize_skin_filename(fallback_name)
+                if fb and (capture_dir / fb).is_file():
+                    return f"/api/skin/image/{fb}"
+            return None
+        return f"/api/skin/image/{fname}"
+
+    def _map_crops(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            mapped: dict[str, Any] = {}
+            for k, v in obj.items():
+                if isinstance(v, (dict, list)):
+                    mapped[str(k)] = _map_crops(v)
+                else:
+                    url = _to_url(v)
+                    if url is not None:
+                        mapped[str(k)] = url
+            return mapped
+        if isinstance(obj, list):
+            out_list: list[Any] = []
+            for v in obj:
+                if isinstance(v, (dict, list)):
+                    out_list.append(_map_crops(v))
+                else:
+                    url = _to_url(v)
+                    if url is not None:
+                        out_list.append(url)
+            return out_list
+        return {}
+
+    return {
+        "cam0_full": _to_url(artifacts.get("cam0_full"), "cam0_full.png"),
+        "cam1_full": _to_url(artifacts.get("cam1_full"), "cam1_full.png"),
+        "comparison_sheet": _to_url(artifacts.get("comparison_sheet"), "skin_microscope_sheet.png"),
+        "roi_crops": _map_crops(artifacts.get("roi_crops", {})),
+    }
+
+
+def _fallback_analyze_skin_pair(
+    cam0_bgr: np.ndarray,
+    cam1_bgr: np.ndarray,
+    *,
+    calib: Any = None,
+    cam0_meta: dict[str, Any] | None = None,
+    cam1_meta: dict[str, Any] | None = None,
+    output_dir: str | Path,
+    label: str = "skin_test",
+    demosaic_method: str = "ea",
+) -> dict[str, Any]:
+    """Compact offline fallback matching dualvision_skin_detail_v1 when skin_detail.py is absent."""
+    del cam0_meta, cam1_meta
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    distance_mm: float | None = 500.0 if calib is not None else None
+    fx_map: dict[str, float | None] = {"cam0": None, "cam1": None}
+    if calib is not None:
+        try:
+            fx_map["cam0"] = float(calib.cam0.K[0, 0])
+            fx_map["cam1"] = float(calib.cam1.K[0, 0])
+        except Exception:
+            fx_map = {"cam0": None, "cam1": None}
+
+    def _analyze_one(cam_key: str, img_bgr: np.ndarray) -> tuple[dict[str, Any], np.ndarray]:
+        h, w = img_bgr.shape[:2]
+        full_name = f"{cam_key}_full.png"
+        if not cv2.imwrite(str(out_path / full_name), img_bgr):
+            raise RuntimeError(f"Failed writing {full_name}")
+
+        # Central ROI (~25% width/height, clamped to at least 64 px)
+        rw = max(min(w, 64), min(w, int(round(w * 0.25))))
+        rh = max(min(h, 64), min(h, int(round(h * 0.25))))
+        x0 = max(0, (w - rw) // 2)
+        y0 = max(0, (h - rh) // 2)
+        x1 = min(w, x0 + rw)
+        y1 = min(h, y0 + rh)
+        roi_bgr = img_bgr[y0:y1, x0:x1]
+        roi_name = f"{cam_key}_roi_center.png"
+        cv2.imwrite(str(out_path / roi_name), roi_bgr)
+
+        # Exposure stats on downsampled full frame for speed
+        sub = img_bgr[::2, ::2] if (h >= 512 and w >= 512) else img_bgr
+        luma = (
+            0.114 * sub[:, :, 0].astype(np.float32)
+            + 0.587 * sub[:, :, 1].astype(np.float32)
+            + 0.299 * sub[:, :, 2].astype(np.float32)
+        )
+        clip_pct = float(np.mean(np.max(sub, axis=2) >= 252) * 100.0)
+        exposure_stats = {
+            "luma_mean": round(float(np.mean(luma)), 2),
+            "luma_p50": round(float(np.percentile(luma, 50)), 2),
+            "luma_p99": round(float(np.percentile(luma, 99)), 2),
+            "clip_pct": round(clip_pct, 3),
+        }
+
+        # Focus sharpness & texture on ROI
+        gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        tenengrad = float(np.mean(gx * gx + gy * gy))
+        lap = cv2.Laplacian(gray, cv2.CV_32F)
+        lap_var = float(lap.var())
+        if lap_var >= 180.0:
+            verdict = "锐利"
+        elif lap_var >= 60.0:
+            verdict = "良好"
+        elif lap_var >= 20.0:
+            verdict = "偏软"
+        else:
+            verdict = "失焦/平滑"
+
+        blur = cv2.GaussianBlur(gray, (9, 9), 2.0)
+        hp = gray - blur
+        mean_gray = float(np.mean(gray))
+        pore_contrast = float(np.std(hp) / max(mean_gray, 1.0) * 100.0)
+        roi_clip_pct = float(np.mean(np.max(roi_bgr, axis=2) >= 252) * 100.0)
+        noise_est = float(np.std(lap) / np.sqrt(6.0))
+        snr_db = float(20.0 * np.log10(max(mean_gray, 1.0) / max(noise_est, 0.5)))
+
+        fx = fx_map.get(cam_key)
+        if fx is not None and fx > 1.0 and distance_mm is not None:
+            um_per_px: float | None = round(float(distance_mm * 1000.0 / fx), 1)
+            px_per_mm: float | None = round(float(fx / distance_mm), 2)
+        else:
+            um_per_px = None
+            px_per_mm = None
+
+        cam_report = {
+            "resolution": [int(w), int(h)],
+            "face_detected": False,
+            "um_per_px": um_per_px,
+            "px_per_mm": px_per_mm,
+            "focus_score": {
+                "tenengrad": round(tenengrad, 2),
+                "laplacian_var": round(lap_var, 2),
+                "verdict": verdict,
+            },
+            "skin_texture": {
+                "pore_contrast": round(pore_contrast, 2),
+                "highlight_clip_pct": round(roi_clip_pct, 3),
+                "snr_db": round(snr_db, 2),
+            },
+            "exposure_stats": exposure_stats,
+            "rois": {
+                "center": {
+                    "bbox": [int(x0), int(y0), int(x1), int(y1)],
+                    "crop": roi_name,
+                }
+            },
+        }
+        return cam_report, roi_bgr
+
+    cam0_rep, roi0 = _analyze_one("cam0", cam0_bgr)
+    cam1_rep, roi1 = _analyze_one("cam1", cam1_bgr)
+
+    # Render side-by-side microscope comparison sheet (preview top + zoomed ROI bottom)
+    panel_w, top_h, bot_h, pad = 640, 360, 320, 12
+    sheet_w = panel_w * 2 + pad * 3
+    sheet_h = top_h + bot_h + pad * 3 + 36
+    sheet = np.full((sheet_h, sheet_w, 3), 18, dtype=np.uint8)
+
+    def _fit_panel(img: np.ndarray, tw: int, th: int, interp: int) -> np.ndarray:
+        ih, iw = img.shape[:2]
+        scale = min(tw / float(max(1, iw)), th / float(max(1, ih)))
+        nw, nh = max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))
+        resized = cv2.resize(img, (nw, nh), interpolation=interp)
+        box = np.full((th, tw, 3), 8, dtype=np.uint8)
+        ox, oy = (tw - nw) // 2, (th - nh) // 2
+        box[oy : oy + nh, ox : ox + nw] = resized
+        return box
+
+    for idx, (cam_key, full_img, roi_img, rep) in enumerate(
+        (("cam0", cam0_bgr, roi0, cam0_rep), ("cam1", cam1_bgr, roi1, cam1_rep))
+    ):
+        px = pad + idx * (panel_w + pad)
+        py_top = pad + 28
+        py_bot = py_top + top_h + pad
+        sheet[py_top : py_top + top_h, px : px + panel_w] = _fit_panel(full_img, panel_w, top_h, cv2.INTER_AREA)
+        sheet[py_bot : py_bot + bot_h, px : px + panel_w] = _fit_panel(roi_img, panel_w, bot_h, cv2.INTER_NEAREST)
+        u_txt = f"{rep['um_per_px']} um/px" if rep["um_per_px"] is not None else "uncalibrated"
+        hdr = f"{cam_key.upper()} {rep['resolution'][0]}x{rep['resolution'][1]} | {u_txt} | Ten={rep['focus_score']['tenengrad']:.0f}"
+        cv2.putText(sheet, hdr, (px + 6, pad + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 240, 250), 1, cv2.LINE_AA)
+        cv2.putText(
+            sheet,
+            f"{cam_key.upper()} 1:1 Microscope Zoom | SNR={rep['skin_texture']['snr_db']:.1f}dB Clip={rep['exposure_stats']['clip_pct']:.1f}%",
+            (px + 6, py_bot + 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (56, 211, 238),
+            1,
+            cv2.LINE_AA,
+        )
+
+    sheet_name = "skin_microscope_sheet.png"
+    if not cv2.imwrite(str(out_path / sheet_name), sheet):
+        raise RuntimeError(f"Failed writing {sheet_name}")
+
+    u0, u1 = cam0_rep["um_per_px"], cam1_rep["um_per_px"]
+    if u0 is not None and u1 is not None:
+        finer_cam: str | None = "cam0" if u0 <= u1 else "cam1"
+        best_um: float | None = min(u0, u1)
+    elif u0 is not None:
+        finer_cam, best_um = "cam0", u0
+    elif u1 is not None:
+        finer_cam, best_um = "cam1", u1
+    else:
+        finer_cam, best_um = None, None
+
+    t0 = float(cam0_rep["focus_score"]["tenengrad"])
+    t1 = float(cam1_rep["focus_score"]["tenengrad"])
+    sharper_cam = "cam0" if t0 >= t1 else "cam1"
+
+    resolvable_features: list[dict[str, Any]] = []
+    for feat_name, feat_um in _SKIN_FEATURES_UM:
+        c0_ok = bool(u0 is not None and (u0 * 2.0) <= feat_um)
+        c1_ok = bool(u1 is not None and (u1 * 2.0) <= feat_um)
+        if best_um is not None and (best_um * 2.0) <= feat_um:
+            status = "resolvable"
+            ok_flag = True
+        elif best_um is not None and (best_um * 1.3) <= feat_um:
+            status = "marginal"
+            ok_flag = False
+        else:
+            status = "unresolvable"
+            ok_flag = False
+        resolvable_features.append(
+            {
+                "name": feat_name,
+                "feature": feat_name,
+                "size_um": feat_um,
+                "cam0": c0_ok,
+                "cam1": c1_ok,
+                "resolvable": ok_flag,
+                "status": status,
+            }
+        )
+
+    if best_um is not None and distance_mm is not None:
+        summary_cn = (
+            f"工作距约 {distance_mm:.0f} mm：CAM0={u0} μm/px，CAM1={u1} μm/px"
+            f"（{finer_cam.upper() if finer_cam else '—'} 空间精度更高，{sharper_cam.upper()} 锐度更佳）。"
+        )
+    else:
+        summary_cn = (
+            f"已完成满分辨率抓拍（未加载双目标定，暂不换算 μm/px）；"
+            f"{sharper_cam.upper()} 锐度更高（Tenengrad={max(t0, t1):.1f}）。"
+        )
+
+    return {
+        "schema": "dualvision_skin_detail_v1",
+        "label": label,
+        "captured_utc": datetime.now(timezone.utc).isoformat(),
+        "demosaic_method": demosaic_method,
+        "distance_mm": distance_mm,
+        "cameras": {"cam0": cam0_rep, "cam1": cam1_rep},
+        "comparison": {
+            "finer_um_per_px_cam": finer_cam,
+            "sharper_cam": sharper_cam,
+            "summary_cn": summary_cn,
+            "resolvable_features": resolvable_features,
+        },
+        "artifacts": {
+            "cam0_full": "cam0_full.png",
+            "cam1_full": "cam1_full.png",
+            "comparison_sheet": sheet_name,
+            "roi_crops": {
+                "cam0_center": "cam0_roi_center.png",
+                "cam1_center": "cam1_roi_center.png",
+            },
+        },
+    }
+
+
+def _extract_report_sharpness_and_clip(report: dict[str, Any]) -> tuple[float, float]:
+    cams = report.get("cameras") if isinstance(report, dict) else {}
+    cams = cams if isinstance(cams, dict) else {}
+    ten_vals: list[float] = []
+    clip_vals: list[float] = []
+    for k in ("cam0", "cam1"):
+        c = cams.get(k)
+        if not isinstance(c, dict):
+            continue
+        fs = c.get("focus_score") or {}
+        es = c.get("exposure_stats") or {}
+        if isinstance(fs, dict) and isinstance(fs.get("tenengrad"), (int, float)):
+            ten_vals.append(float(fs["tenengrad"]))
+        if isinstance(es, dict) and isinstance(es.get("clip_pct"), (int, float)):
+            clip_vals.append(float(es["clip_pct"]))
+    sharpness = float(sum(ten_vals) / len(ten_vals)) if ten_vals else 0.0
+    clip_pct = float(max(clip_vals)) if clip_vals else 0.0
+    return sharpness, clip_pct
+
+
+def _select_best_bracket_index(step_items: list[dict[str, Any]]) -> tuple[int, dict[str, Any] | None]:
+    """Select optimal bracket capture via skin_detail.compare_bracket_reports or sharpness/clip fallback."""
+    extra_cmp: dict[str, Any] | None = None
+    reports = [item["report"] for item in step_items]
+    cmp_fn = getattr(skin_detail, "compare_bracket_reports", None) if skin_detail is not None else None
+    if callable(cmp_fn):
+        try:
+            cmp_res = cmp_fn(reports)
+            if isinstance(cmp_res, int) and 0 <= cmp_res < len(step_items):
+                return cmp_res, {"source": "skin_detail.compare_bracket_reports", "best_index": cmp_res}
+            if isinstance(cmp_res, dict):
+                extra_cmp = dict(cmp_res)
+                for idx_key in ("best_index", "winner_index", "selected_index"):
+                    val = cmp_res.get(idx_key)
+                    if isinstance(val, int) and 0 <= val < len(step_items):
+                        return val, extra_cmp
+                best_lbl = cmp_res.get("best_label") or cmp_res.get("winner_label")
+                if best_lbl is not None:
+                    for i, rep in enumerate(reports):
+                        if rep.get("label") == best_lbl:
+                            return i, extra_cmp
+                best_rep = cmp_res.get("best_report")
+                if isinstance(best_rep, dict):
+                    for i, rep in enumerate(reports):
+                        if rep is best_rep or (best_rep.get("label") and rep.get("label") == best_rep.get("label")):
+                            return i, extra_cmp
+        except Exception:
+            extra_cmp = None
+
+    # Built-in fallback: highest sharpness with clip_pct < 5%, else lowest clip_pct
+    scored: list[tuple[int, float, float]] = []
+    for i, rep in enumerate(reports):
+        sharp, clip = _extract_report_sharpness_and_clip(rep)
+        scored.append((i, sharp, clip))
+    valid = [s for s in scored if s[2] < 5.0]
+    if valid:
+        best_idx = max(valid, key=lambda s: (s[1], -s[2]))[0]
+    else:
+        best_idx = min(scored, key=lambda s: (s[2], -s[1]))[0]
+    return best_idx, extra_cmp
+
+
 class StudioSession:
     """Thread-safe controller backing the RV1126B Dual-Camera Web Studio."""
 
@@ -263,6 +684,7 @@ class StudioSession:
         charuco_pdf_path: str | Path = "artifacts/acceptance/calibration_target/charuco_7x5_A4.pdf",
         demo_dir: str | Path = "artifacts/acceptance/head_neck_demo",
         profiles_dir: str | Path | None = None,
+        captures_dir: str | Path | None = None,
         max_sync_ms: float = 16.7,
     ) -> None:
         self.source_factory = source_factory
@@ -275,6 +697,7 @@ class StudioSession:
         self.board_config_path = Path(board_config_path)
         self.charuco_pdf_path = Path(charuco_pdf_path)
         self.demo_dir = Path(demo_dir)
+        self.captures_dir = Path(captures_dir) if captures_dir is not None else self.calib_path.parent
         self.profiles_dir = Path(profiles_dir) if profiles_dir is not None else (self.calib_path.parent / "profiles")
         self.max_sync_ms = float(max_sync_ms)
 
@@ -323,6 +746,11 @@ class StudioSession:
             self._gimbal_cmd, smoothing=str(self._nir25_config["smoothing"])
         )
         self.active_model_id: str | None = "demo" if self.demo_dir.is_dir() else None
+        self._skin_latest_dir: Path | None = None
+        self._skin_latest_report: dict[str, Any] | None = None
+        self._skin_latest_capture_id: str | None = None
+        self._skin_latest_bracket_summary: dict[str, Any] | None = None
+        self._discover_latest_skin_capture()
 
     def close(self) -> None:
         self.stop_live_stream()
@@ -2625,6 +3053,312 @@ class StudioSession:
         self._invalidate_nir25_template()
         return {"ok": True, **self.get_profile_status()}
 
+    # ------------------------------------------------------------------
+    # Full-Resolution Skin Detail Capture & Microscope Inspection
+    # ------------------------------------------------------------------
+    def _skin_tests_root(self) -> Path:
+        return self.captures_dir / "skin_tests"
+
+    def _discover_latest_skin_capture(self) -> None:
+        root = self._skin_tests_root()
+        if not root.is_dir():
+            return
+        candidates: list[tuple[float, str, Path]] = []
+        for child in root.iterdir():
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            if (child / "skin_report.json").is_file() or (child / "report.json").is_file():
+                try:
+                    mtime = child.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, child.name, child))
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, cap_id, cap_dir in candidates:
+            report_file = (
+                (cap_dir / "skin_report.json")
+                if (cap_dir / "skin_report.json").is_file()
+                else (cap_dir / "report.json")
+            )
+            try:
+                report = json.loads(report_file.read_text(encoding="utf-8"))
+                if not isinstance(report, dict):
+                    continue
+                bracket_summary = None
+                bs_file = cap_dir / "bracket_summary.json"
+                if bs_file.is_file():
+                    try:
+                        bracket_summary = json.loads(bs_file.read_text(encoding="utf-8"))
+                    except Exception:
+                        bracket_summary = None
+                with self._state_lock:
+                    self._skin_latest_dir = cap_dir
+                    self._skin_latest_report = report
+                    self._skin_latest_capture_id = cap_id
+                    self._skin_latest_bracket_summary = bracket_summary
+                return
+            except Exception:
+                continue
+
+    def get_skin_latest(self) -> dict[str, Any]:
+        with self._state_lock:
+            cap_dir = self._skin_latest_dir
+            report = self._skin_latest_report
+            cap_id = self._skin_latest_capture_id
+            bracket_summary = self._skin_latest_bracket_summary
+        if report is None or cap_dir is None or not cap_dir.is_dir():
+            return {
+                "available": False,
+                "capture_id": None,
+                "report": None,
+                "images": {},
+            }
+        payload: dict[str, Any] = {
+            "available": True,
+            "capture_id": cap_id,
+            "report": report,
+            "images": _build_skin_images_map(report, cap_dir),
+        }
+        if bracket_summary is not None:
+            payload["bracket_summary"] = bracket_summary
+        return payload
+
+    def get_skin_image_bytes(self, raw_filename: str) -> bytes | None:
+        fname = _sanitize_skin_filename(raw_filename)
+        if fname is None:
+            return None
+        with self._state_lock:
+            latest_dir = self._skin_latest_dir
+        if latest_dir is None or not latest_dir.is_dir():
+            return None
+        base = latest_dir.resolve()
+        target = (latest_dir / fname).resolve()
+        if target.parent != base or not target.is_file():
+            return None
+        return target.read_bytes()
+
+    def _run_skin_analysis(
+        self,
+        pair: StereoFramePair,
+        *,
+        calib: Any,
+        output_dir: Path,
+        label: str,
+        demosaic: str,
+    ) -> dict[str, Any]:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if skin_detail is not None and callable(getattr(skin_detail, "analyze_skin_pair", None)):
+            report = skin_detail.analyze_skin_pair(
+                pair.cam0.image_bgr,
+                pair.cam1.image_bgr,
+                calib=calib,
+                cam0_meta=pair.cam0.raw_metadata,
+                cam1_meta=pair.cam1.raw_metadata,
+                output_dir=output_dir,
+                label=label,
+                demosaic_method=demosaic,
+            )
+            if not isinstance(report, dict):
+                raise RuntimeError("skin_detail.analyze_skin_pair returned non-dict report")
+            return report
+        return _fallback_analyze_skin_pair(
+            pair.cam0.image_bgr,
+            pair.cam1.image_bgr,
+            calib=calib,
+            cam0_meta=pair.cam0.raw_metadata,
+            cam1_meta=pair.cam1.raw_metadata,
+            output_dir=output_dir,
+            label=label,
+            demosaic_method=demosaic,
+        )
+
+    def capture_skin_detail(
+        self,
+        *,
+        cam0_exposure: int | None = None,
+        cam0_gain: int | None = None,
+        cam1_exposure: int | None = None,
+        cam1_gain: int | None = None,
+        demosaic: str = "ea",
+        bracket: bool = False,
+        resume_live: bool = True,
+    ) -> dict[str, Any]:
+        demosaic_clean = str(demosaic or "ea").strip().lower()
+        if demosaic_clean not in ("ea", "bilinear"):
+            raise ValueError(f"Unsupported demosaic method: {demosaic!r} (expected 'ea' or 'bilinear')")
+
+        c0_exp = _clamp_exposure_param("cam0_exposure", cam0_exposure)
+        c0_gain = _clamp_exposure_param("cam0_gain", cam0_gain)
+        c1_exp = _clamp_exposure_param("cam1_exposure", cam1_exposure)
+        c1_gain = _clamp_exposure_param("cam1_gain", cam1_gain)
+
+        with self._live_cond:
+            was_live = bool(
+                self._live_telemetry.get("running")
+                or (self._live_thread is not None and self._live_thread.is_alive())
+            )
+        if was_live:
+            self.stop_live_stream()
+
+        calib = None
+        if self.calib_path.is_file():
+            try:
+                calib = load_calibration(self.calib_path)
+            except Exception:
+                calib = None
+
+        capture_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        out_dir = self._skin_tests_root() / capture_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        bracket_summary: dict[str, Any] | None = None
+        report: dict[str, Any]
+
+        try:
+            with self.capture_lock:
+                with self.source_factory() as source:
+                    if not bracket:
+                        _apply_source_exposure_overrides(
+                            source,
+                            cam0_exposure=c0_exp,
+                            cam0_gain=c0_gain,
+                            cam1_exposure=c1_exp,
+                            cam1_gain=c1_gain,
+                            demosaic=demosaic_clean,
+                        )
+                        pair = source.capture_pair(self.max_sync_ms)
+                        report = self._run_skin_analysis(
+                            pair,
+                            calib=calib,
+                            output_dir=out_dir,
+                            label=capture_id,
+                            demosaic=demosaic_clean,
+                        )
+                    else:
+                        saved_exp = load_exposure_config(self.captures_dir / "exposure.json")
+                        base_c0 = (
+                            c0_exp
+                            if c0_exp is not None
+                            else (
+                                getattr(source, "cam0_exposure", None)
+                                if getattr(source, "cam0_exposure", None) is not None
+                                else saved_exp.get("cam0_exposure", _SKIN_EXPOSURE_LIMITS["cam0_exposure"][2])
+                            )
+                        )
+                        base_c1 = (
+                            c1_exp
+                            if c1_exp is not None
+                            else (
+                                getattr(source, "cam1_exposure", None)
+                                if getattr(source, "cam1_exposure", None) is not None
+                                else saved_exp.get("cam1_exposure", _SKIN_EXPOSURE_LIMITS["cam1_exposure"][2])
+                            )
+                        )
+                        base_c0_val = int(base_c0 or _SKIN_EXPOSURE_LIMITS["cam0_exposure"][2])
+                        base_c1_val = int(base_c1 or _SKIN_EXPOSURE_LIMITS["cam1_exposure"][2])
+
+                        step_items: list[dict[str, Any]] = []
+                        for idx, mult in enumerate(_SKIN_BRACKET_MULTIPLIERS):
+                            step_c0 = _clamp_exposure_param("cam0_exposure", int(round(base_c0_val * mult)))
+                            step_c1 = _clamp_exposure_param("cam1_exposure", int(round(base_c1_val * mult)))
+                            _apply_source_exposure_overrides(
+                                source,
+                                cam0_exposure=step_c0,
+                                cam0_gain=c0_gain,
+                                cam1_exposure=step_c1,
+                                cam1_gain=c1_gain,
+                                demosaic=demosaic_clean,
+                            )
+                            pair = source.capture_pair(self.max_sync_ms)
+                            step_label = f"{capture_id}_b{idx}_{mult:.1f}x"
+                            step_dir = out_dir / f"bracket_{idx}_{mult:.1f}x"
+                            step_report = self._run_skin_analysis(
+                                pair,
+                                calib=calib,
+                                output_dir=step_dir,
+                                label=step_label,
+                                demosaic=demosaic_clean,
+                            )
+                            sharp, clip = _extract_report_sharpness_and_clip(step_report)
+                            step_items.append(
+                                {
+                                    "index": idx,
+                                    "multiplier": mult,
+                                    "cam0_exposure": step_c0,
+                                    "cam1_exposure": step_c1,
+                                    "sharpness": round(sharp, 2),
+                                    "clip_pct": round(clip, 3),
+                                    "label": step_report.get("label", step_label),
+                                    "dir": step_dir,
+                                    "report": step_report,
+                                }
+                            )
+
+                        best_idx, extra_cmp = _select_best_bracket_index(step_items)
+                        winner = step_items[best_idx]
+                        winner_dir: Path = winner["dir"]
+                        report = winner["report"]
+
+                        # Promote winning step PNG artifacts to top-level capture dir for /api/skin/image/<filename>
+                        for png_file in winner_dir.rglob("*.png"):
+                            if png_file.is_file():
+                                shutil.copy2(png_file, out_dir / png_file.name)
+
+                        bracket_summary = {
+                            "multipliers": list(_SKIN_BRACKET_MULTIPLIERS),
+                            "best_index": int(best_idx),
+                            "best_multiplier": float(winner["multiplier"]),
+                            "best_label": winner["label"],
+                            "steps": [
+                                {
+                                    "index": it["index"],
+                                    "multiplier": it["multiplier"],
+                                    "cam0_exposure": it["cam0_exposure"],
+                                    "cam1_exposure": it["cam1_exposure"],
+                                    "sharpness": it["sharpness"],
+                                    "clip_pct": it["clip_pct"],
+                                    "label": it["label"],
+                                    "selected": it["index"] == best_idx,
+                                }
+                                for it in step_items
+                            ],
+                        }
+                        if extra_cmp is not None:
+                            bracket_summary["analyzer_comparison"] = extra_cmp
+
+            (out_dir / "skin_report.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            if bracket_summary is not None:
+                (out_dir / "bracket_summary.json").write_text(
+                    json.dumps(bracket_summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            with self._state_lock:
+                self._skin_latest_dir = out_dir
+                self._skin_latest_report = report
+                self._skin_latest_capture_id = capture_id
+                self._skin_latest_bracket_summary = bracket_summary
+        finally:
+            if was_live and resume_live:
+                try:
+                    self.start_live_stream()
+                except Exception:
+                    pass
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "capture_id": capture_id,
+            "report": report,
+            "images": _build_skin_images_map(report, out_dir),
+            "resumed_live": bool(was_live and resume_live),
+        }
+        if bracket_summary is not None:
+            result["bracket_summary"] = bracket_summary
+        return result
+
     def resolve_viewer_html(self, model_id: str) -> bytes | None:
         if not _SAFE_ID_RE.match(model_id):
             return None
@@ -2702,6 +3436,22 @@ def create_studio_server(
                 return
             if path_part == "/api/profile/enroll/status":
                 self._send_json(session.get_enroll_status())
+                return
+            if path_part == "/api/skin/latest":
+                self._send_json(session.get_skin_latest())
+                return
+            if path_part.startswith("/api/skin/image/"):
+                raw_name = unquote(path_part[len("/api/skin/image/"):])
+                png_bytes = session.get_skin_image_bytes(raw_name)
+                if png_bytes is None:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Skin image not found")
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(png_bytes)
                 return
             if path_part == "/api/live/status":
                 self._send_json(session.get_live_status())
@@ -2859,6 +3609,24 @@ def create_studio_server(
                     return
                 if route == "/api/profile/clear":
                     self._send_json(session.clear_personal_profile())
+                    return
+                if route == "/api/skin/capture":
+                    def _opt_int(val: Any) -> int | None:
+                        if val is None or val == "":
+                            return None
+                        return int(val)
+
+                    self._send_json(
+                        session.capture_skin_detail(
+                            cam0_exposure=_opt_int(body.get("cam0_exposure")),
+                            cam0_gain=_opt_int(body.get("cam0_gain")),
+                            cam1_exposure=_opt_int(body.get("cam1_exposure")),
+                            cam1_gain=_opt_int(body.get("cam1_gain")),
+                            demosaic=str(body.get("demosaic", "ea")),
+                            bracket=bool(body.get("bracket", False)),
+                            resume_live=bool(body.get("resume_live", True)),
+                        )
+                    )
                     return
                 if route == "/api/scan/capture":
                     self._send_json(
@@ -3111,6 +3879,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   /* Left Video Stage */
+  .stage-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
   .stage {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -3521,6 +4290,116 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .dual-mini { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 
+  /* Collapsible Full-Resolution Skin Detail & Microscope Inspection Card */
+  .skin-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+  .skin-toggle-btn {
+    width: 100%;
+    padding: 12px 16px;
+    border: 0;
+    background: var(--panel);
+    color: var(--ink);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    cursor: pointer;
+    font-size: 13.5px; font-weight: 600;
+    transition: background 150ms var(--ease);
+  }
+  .skin-toggle-btn:hover { background: var(--elevated); }
+  .skin-toggle-left { display: flex; align-items: center; gap: 8px; }
+  .skin-toggle-pill {
+    padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--canvas);
+    color: var(--muted); font-size: 11px; font-family: var(--font-mono); font-weight: 500;
+  }
+  .skin-toggle-pill.ready {
+    border-color: rgba(52, 211, 153, 0.45);
+    background: rgba(52, 211, 153, 0.12);
+    color: var(--green);
+  }
+  .skin-panel-body {
+    display: none;
+    padding: 14px 16px 16px;
+    border-top: 1px solid var(--border);
+    flex-direction: column;
+    gap: 12px;
+  }
+  .skin-panel-body.open { display: flex; }
+  .skin-controls {
+    display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px;
+  }
+  .skin-field {
+    display: flex; flex-direction: column; gap: 3px;
+    font-size: 11px; color: var(--muted);
+  }
+  .skin-field input[type="number"], .skin-field select {
+    width: 92px;
+    background: var(--canvas); color: var(--ink);
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    padding: 5px 8px; font-size: 12px; font-family: var(--font-mono);
+  }
+  .skin-field select { width: 118px; font-family: var(--font-sans); }
+  .skin-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+  .skin-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px;
+  }
+  .skin-badges {
+    display: flex; flex-wrap: wrap; gap: 7px; align-items: center;
+  }
+  .skin-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 500;
+    border: 1px solid var(--border-strong);
+    background: var(--panel); color: var(--muted);
+  }
+  .skin-badge.ok {
+    border-color: rgba(52, 211, 153, 0.5);
+    background: rgba(52, 211, 153, 0.12);
+    color: #d1fae5;
+  }
+  .skin-badge.warn {
+    border-color: rgba(251, 191, 36, 0.5);
+    background: rgba(251, 191, 36, 0.12);
+    color: #fef3c7;
+  }
+  .skin-badge.no {
+    border-color: rgba(148, 163, 184, 0.25);
+    background: rgba(15, 23, 42, 0.7);
+    color: var(--dim);
+  }
+  .skin-sheet-wrap {
+    background: #030712;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+  .skin-sheet-wrap img {
+    display: block; width: 100%; height: auto;
+  }
+  .skin-links {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+  }
+  .skin-bracket-bar {
+    display: flex; flex-wrap: wrap; gap: 6px;
+    font-size: 11.5px; font-family: var(--font-mono);
+  }
+  .skin-bracket-chip {
+    padding: 4px 9px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border); background: var(--panel); color: var(--muted);
+  }
+  .skin-bracket-chip.selected {
+    border-color: rgba(34, 211, 238, 0.65);
+    background: rgba(34, 211, 238, 0.12);
+    color: var(--ink);
+  }
+
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; animation: none !important; }
   }
@@ -3556,7 +4435,8 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <main>
   <!-- Primary 3-Step Guided Wizard -->
   <section id="wizard-shell" class="wizard-shell">
-    <!-- Persistent Shared Dual-Camera Stage -->
+    <!-- Persistent Shared Dual-Camera Stage + Collapsible Skin Detail Inspection -->
+    <div class="stage-col">
     <div class="stage">
       <div class="stage-bar">
         <div class="stage-bar-left">
@@ -3610,6 +4490,94 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <span class="mono" style="font-size:11px; color:var(--dim);">Space 启停 · M 镜像 · L 点号</span>
       </div>
+    </div>
+
+    <!-- Collapsible Full-Resolution Skin Detail & Microscope Inspection Card -->
+    <div id="skin-detail-card" class="skin-card">
+      <button type="button" class="skin-toggle-btn" id="btn-skin-panel-toggle" aria-expanded="false">
+        <span class="skin-toggle-left">
+          <span>满分辨率皮肤细节测试 (2880×1616)</span>
+          <span id="skin-header-pill" class="skin-toggle-pill">点击展开</span>
+        </span>
+        <span id="skin-toggle-arrow" class="mono" style="font-size:11px; color:var(--muted);">展开 ▾</span>
+      </button>
+      <div id="skin-panel-body" class="skin-panel-body">
+        <div class="skin-controls">
+          <label class="skin-field">
+            <span>CAM0 曝光</span>
+            <input type="number" id="skin-cam0-exp" min="16" max="3300" step="10" placeholder="1200" />
+          </label>
+          <label class="skin-field">
+            <span>CAM0 增益</span>
+            <input type="number" id="skin-cam0-gain" min="32" max="1024" step="8" placeholder="192" />
+          </label>
+          <label class="skin-field">
+            <span>CAM1 曝光</span>
+            <input type="number" id="skin-cam1-exp" min="16" max="2200" step="10" placeholder="900" />
+          </label>
+          <label class="skin-field">
+            <span>CAM1 增益</span>
+            <input type="number" id="skin-cam1-gain" min="32" max="1024" step="8" placeholder="96" />
+          </label>
+          <label class="skin-field">
+            <span>去马赛克</span>
+            <select id="skin-demosaic">
+              <option value="ea">EA 边缘自适应</option>
+              <option value="bilinear">双线性插值</option>
+            </select>
+          </label>
+          <div class="skin-actions">
+            <button type="button" class="btn btn-cyan" id="btn-skin-capture">抓拍满分辨率皮肤图</button>
+            <button type="button" class="btn btn-sub" id="btn-skin-bracket">3档曝光包围测试</button>
+          </div>
+        </div>
+
+        <div id="skin-status-msg" class="notice">
+          抓拍时会自动暂离实时预览、以原生 2880×1616 / 1920×1080 无损 PNG 采集并自动恢复双摄流。
+        </div>
+
+        <div id="skin-result-area" style="display:none; flex-direction:column; gap:12px;">
+          <div id="skin-summary-banner" class="notice info">
+            <strong id="skin-summary-title">皮肤显微细节报告</strong>
+            <div id="skin-summary-cn">—</div>
+          </div>
+
+          <div class="skin-summary-grid">
+            <div class="metric"><span>物距</span><strong id="skin-m-dist">— mm</strong></div>
+            <div class="metric"><span>CAM0 精度 (2880×1616)</span><strong id="skin-m-c0-um">— μm/px</strong></div>
+            <div class="metric"><span>CAM1 精度 (1920×1080)</span><strong id="skin-m-c1-um">— μm/px</strong></div>
+            <div class="metric"><span>清晰度 / 锐度结论</span><strong id="skin-m-focus">—</strong></div>
+            <div class="metric"><span>信噪比 SNR</span><strong id="skin-m-snr">— dB</strong></div>
+            <div class="metric"><span>高光过曝占比</span><strong id="skin-m-clip">— %</strong></div>
+          </div>
+
+          <div id="skin-bracket-bar" class="skin-bracket-bar" style="display:none;"></div>
+
+          <div>
+            <div style="font-size:11.5px; color:var(--muted); margin-bottom:6px;">皮肤微结构可分辨能力</div>
+            <div id="skin-feature-badges" class="skin-badges">
+              <span class="skin-badge">粗大毛孔</span>
+              <span class="skin-badge">细小毛孔</span>
+              <span class="skin-badge">干纹细纹</span>
+              <span class="skin-badge">色斑痘印</span>
+            </div>
+          </div>
+
+          <div class="skin-sheet-wrap">
+            <img id="skin-sheet-img" alt="双目皮肤细节显微镜对比图" />
+          </div>
+
+          <div class="skin-links">
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <a id="skin-link-cam0" class="btn btn-sub" href="/api/skin/image/cam0_full.png" target="_blank" rel="noopener">查看 CAM0 无损原图 (2880×1616)</a>
+              <a id="skin-link-cam1" class="btn btn-sub" href="/api/skin/image/cam1_full.png" target="_blank" rel="noopener">查看 CAM1 无损原图 (1920×1080)</a>
+              <a id="skin-link-sheet" class="btn btn-ghost" href="/api/skin/image/skin_microscope_sheet.png" target="_blank" rel="noopener">新标签打开对比图</a>
+            </div>
+            <span id="skin-capture-meta" class="mono" style="font-size:11px; color:var(--dim);">—</span>
+          </div>
+        </div>
+      </div>
+    </div>
     </div>
 
     <!-- Right-hand Step-by-Step Guided Panel -->
@@ -5422,6 +6390,177 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     $("track-msg").textContent = "已部署到板端：" + (r.remote_dir || "ok");
   };
 
+  /* Full-Resolution Skin Detail Capture & Microscope Inspection */
+  var skinPanelOpen = false;
+  var skinBusy = false;
+  var CANONICAL_SKIN_FEATURES = ["粗大毛孔", "细小毛孔", "干纹细纹", "色斑痘印"];
+
+  function setSkinPanelOpen(open) {
+    skinPanelOpen = !!open;
+    $("skin-panel-body").classList.toggle("open", skinPanelOpen);
+    $("btn-skin-panel-toggle").setAttribute("aria-expanded", skinPanelOpen ? "true" : "false");
+    $("skin-toggle-arrow").textContent = skinPanelOpen ? "收起 ▴" : "展开 ▾";
+  }
+  $("btn-skin-panel-toggle").onclick = function () { setSkinPanelOpen(!skinPanelOpen); };
+
+  function readOptionalIntInput(id) {
+    var raw = ($(id).value || "").trim();
+    if (!raw) return null;
+    var n = Number(raw);
+    return Number.isFinite(n) ? Math.round(n) : null;
+  }
+
+  function renderSkinFeatureBadges(features) {
+    var container = $("skin-feature-badges");
+    var byName = {};
+    if (Array.isArray(features)) {
+      features.forEach(function (item) {
+        if (typeof item === "string") {
+          byName[item] = { name: item, resolvable: true, status: "resolvable" };
+        } else if (item && typeof item === "object") {
+          var nm = item.name || item.feature || item.label || "";
+          if (nm) byName[nm] = item;
+        }
+      });
+    }
+    var ordered = [];
+    CANONICAL_SKIN_FEATURES.forEach(function (nm) {
+      if (byName[nm]) {
+        ordered.push(byName[nm]);
+        delete byName[nm];
+      } else {
+        ordered.push({ name: nm, resolvable: false, status: "unresolvable" });
+      }
+    });
+    Object.keys(byName).forEach(function (k) { ordered.push(byName[k]); });
+
+    container.innerHTML = ordered.map(function (f) {
+      var nm = f.name || f.feature || f.label || "特征";
+      var st = String(f.status || f.verdict || "").toLowerCase();
+      var ok = f.resolvable === true || st === "resolvable" || st === "ok" || st === "pass" || st === "可分辨";
+      var marginal = !ok && (st === "marginal" || st === "borderline" || st === "临界");
+      var cls = ok ? "ok" : (marginal ? "warn" : "no");
+      var tag = ok ? "可分辨 ✓" : (marginal ? "临界 ~" : "受限");
+      var camHint = "";
+      if (f.cam0 === true && f.cam1 === true) camHint = " · 双目";
+      else if (f.cam0 === true) camHint = " · CAM0";
+      else if (f.cam1 === true) camHint = " · CAM1";
+      return '<span class="skin-badge ' + cls + '">' + esc(nm) + ' <span class="mono" style="font-size:11px;opacity:0.9;">' + tag + camHint + "</span></span>";
+    }).join("");
+  }
+
+  function renderSkinReport(data) {
+    if (!data || !data.report) return;
+    var rep = data.report;
+    var imgs = data.images || {};
+    var cams = rep.cameras || {};
+    var c0 = cams.cam0 || {};
+    var c1 = cams.cam1 || {};
+    var cmp = rep.comparison || {};
+    var ts = Date.now();
+
+    $("skin-header-pill").textContent = "已有测试结果";
+    $("skin-header-pill").classList.add("ready");
+    $("skin-result-area").style.display = "flex";
+
+    var distTxt = typeof rep.distance_mm === "number" ? (num(rep.distance_mm, 0) + " mm") : "未标定";
+    var c0Um = typeof c0.um_per_px === "number" ? (num(c0.um_per_px, 1) + " μm/px") : "— μm/px";
+    var c1Um = typeof c1.um_per_px === "number" ? (num(c1.um_per_px, 1) + " μm/px") : "— μm/px";
+    var f0 = c0.focus_score || {};
+    var f1 = c1.focus_score || {};
+    var t0 = c0.skin_texture || {};
+    var t1 = c1.skin_texture || {};
+    var e0 = c0.exposure_stats || {};
+    var e1 = c1.exposure_stats || {};
+
+    $("skin-m-dist").textContent = distTxt;
+    $("skin-m-c0-um").textContent = c0Um;
+    $("skin-m-c1-um").textContent = c1Um;
+    $("skin-m-focus").textContent = (f0.verdict || "—") + " / " + (f1.verdict || "—");
+    $("skin-m-snr").textContent = num(t0.snr_db, 1) + " / " + num(t1.snr_db, 1) + " dB";
+    $("skin-m-clip").textContent = num(e0.clip_pct, 2) + "% / " + num(e1.clip_pct, 2) + "%";
+
+    var sharperTxt = cmp.sharper_cam ? (" · 更锐利：" + String(cmp.sharper_cam).toUpperCase()) : "";
+    $("skin-summary-title").textContent = "皮肤显微细节报告（" + (data.capture_id || rep.label || "latest") + sharperTxt + "）";
+    $("skin-summary-cn").textContent = cmp.summary_cn || "已完成满分辨率皮肤细节分析。";
+
+    renderSkinFeatureBadges(cmp.resolvable_features);
+
+    var bracketEl = $("skin-bracket-bar");
+    if (data.bracket_summary && Array.isArray(data.bracket_summary.steps) && data.bracket_summary.steps.length) {
+      bracketEl.style.display = "flex";
+      bracketEl.innerHTML = data.bracket_summary.steps.map(function (st) {
+        return '<span class="skin-bracket-chip' + (st.selected ? " selected" : "") + '">' +
+          (st.selected ? "★ " : "") + st.multiplier + "x (C0=" + st.cam0_exposure + ", C1=" + st.cam1_exposure +
+          " · 锐度 " + num(st.sharpness, 0) + " · 过曝 " + num(st.clip_pct, 2) + "%)</span>";
+      }).join("");
+    } else {
+      bracketEl.style.display = "none";
+      bracketEl.innerHTML = "";
+    }
+
+    var sheetUrl = imgs.comparison_sheet || "/api/skin/image/skin_microscope_sheet.png";
+    var cam0Url = imgs.cam0_full || "/api/skin/image/cam0_full.png";
+    var cam1Url = imgs.cam1_full || "/api/skin/image/cam1_full.png";
+    $("skin-sheet-img").src = sheetUrl + "?t=" + ts;
+    $("skin-link-sheet").href = sheetUrl;
+    $("skin-link-cam0").href = cam0Url;
+    $("skin-link-cam1").href = cam1Url;
+    $("skin-capture-meta").textContent = "ID: " + (data.capture_id || rep.label || "—") + " · 去马赛克: " + (rep.demosaic_method || "ea");
+  }
+
+  async function refreshSkinLatest() {
+    try {
+      var st = await apiGet("/api/skin/latest", 4000);
+      if (st && st.available && st.report) {
+        renderSkinReport(st);
+      }
+    } catch (e) {}
+  }
+
+  async function runSkinCapture(isBracket) {
+    if (skinBusy) return;
+    skinBusy = true;
+    setSkinPanelOpen(true);
+    $("btn-skin-capture").disabled = true;
+    $("btn-skin-bracket").disabled = true;
+    var msgEl = $("skin-status-msg");
+    msgEl.className = "notice warn";
+    msgEl.textContent = isBracket
+      ? "正在进行 3 档曝光包围满分辨率抓拍（0.6x / 1.0x / 1.8x）并自动优选，请保持面部稳定..."
+      : "正在抓拍原生 2880×1616 / 1920×1080 无损皮肤细节图，请稍候...";
+    var wasLiveUi = liveRunning;
+    try {
+      var payload = {
+        cam0_exposure: readOptionalIntInput("skin-cam0-exp"),
+        cam0_gain: readOptionalIntInput("skin-cam0-gain"),
+        cam1_exposure: readOptionalIntInput("skin-cam1-exp"),
+        cam1_gain: readOptionalIntInput("skin-cam1-gain"),
+        demosaic: $("skin-demosaic").value || "ea",
+        bracket: !!isBracket,
+        resume_live: true,
+      };
+      var res = await apiPost("/api/skin/capture", payload);
+      renderSkinReport(res);
+      msgEl.className = "notice ok";
+      msgEl.textContent = isBracket
+        ? ("3 档曝光包围测试完成 ✓（优选倍率 " + (res.bracket_summary ? res.bracket_summary.best_multiplier : "1.0") + "x）")
+        : "满分辨率皮肤细节抓拍与分析完成 ✓";
+      if (wasLiveUi && res.resumed_live) {
+        attachMjpeg();
+      }
+    } catch (e) {
+      msgEl.className = "notice danger";
+      msgEl.textContent = "皮肤细节抓拍失败：" + e.message;
+    } finally {
+      skinBusy = false;
+      $("btn-skin-capture").disabled = false;
+      $("btn-skin-bracket").disabled = false;
+    }
+  }
+  $("btn-skin-capture").onclick = function () { runSkinCapture(false); };
+  $("btn-skin-bracket").onclick = function () { runSkinCapture(true); };
+
   /* Keyboard Shortcuts */
   document.addEventListener("keydown", function (e) {
     if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA")) return;
@@ -5443,6 +6582,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
     updateCalibrationProgress(st.board_pairs_count || 0);
     renderPoseCards(st.slots || []);
     refreshProfileStatus();
+    refreshSkinLatest();
 
     var models = st.models || [];
     ["model-select", "track-model"].forEach(function (selId) {
