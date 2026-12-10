@@ -343,6 +343,7 @@ def _write_report(output_dir, images, crops, report):
         _write_png(dest / filename, crop)
         artifacts["roi_crops"].setdefault(key, {})[name] = filename
     artifacts.update(microscope_sheet="skin_microscope_sheet.png",
+                     comparison_sheet="skin_microscope_sheet.png",
                      report_json="skin_detail_report.json", report_md="skin_detail_report.md")
     _write_png(dest / artifacts["microscope_sheet"], _microscope_sheet(crops, report["cameras"]))
     (dest / artifacts["report_json"]).write_text(
@@ -425,11 +426,36 @@ def analyze_skin_pair(
             crop = image[y0:y1, x0:x1]
             crops[key, name] = crop
             rois[name] = dict(bbox_xyxy=[x0, y0, x1, y1], **_roi_metrics(crop, pitch))
+        agg_metrics = _median_metrics(rois)
+        exp_stats = _luma_stats(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+        face_bbox = list(map(float, view.bbox_xyxy)) if view.detected else None
+        face_width = float(face_bbox[2] - face_bbox[0]) if face_bbox is not None else None
         cameras[key].update(
-            fx_px=fx, um_per_px=pitch, px_per_mm=fx / distance if fx else None, detected=bool(view.detected),
-            detector_backend=view.detector_backend, roi_source="central_heuristic" if "central" in rois else "landmarks",
-            rois=rois, metrics=_median_metrics(rois),
-            exposure=_luma_stats(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)),
+            fx_px=fx, um_per_px=pitch, px_per_mm=fx / distance if fx else None,
+            detected=bool(view.detected),
+            face_detected=bool(view.detected),
+            face_bbox_px=face_bbox,
+            face_width_px=face_width,
+            detector_backend=view.detector_backend,
+            roi_source="central_heuristic" if "central" in rois else "landmarks",
+            rois=rois,
+            metrics=agg_metrics,
+            exposure=exp_stats,
+            focus_score=dict(
+                tenengrad=agg_metrics["tenengrad"],
+                laplacian_var=agg_metrics["laplacian_var"],
+                hf_energy_ratio=agg_metrics["hf_energy_ratio"],
+                edge_width_px=agg_metrics["edge_width_px"],
+                verdict=agg_metrics["verdict"],
+            ),
+            skin_texture=dict(
+                pore_contrast=agg_metrics["pore_contrast"],
+                pore_density_per_cm2=agg_metrics["pore_density_per_cm2"],
+                micro_contrast_rms=agg_metrics["micro_contrast_rms"],
+                highlight_clip_pct=agg_metrics["highlight_clip_pct"],
+                snr_db=agg_metrics["snr_db"],
+            ),
+            exposure_stats=dict(**exp_stats, raw10_stats=stats),
         )
     report = dict(schema="dualvision_skin_detail_v1", label=label, captured_utc=captured,
                   demosaic_method=demosaic_method, distance_mm=distance, cameras=cameras,
@@ -460,4 +486,9 @@ def compare_bracket_reports(reports: list[dict]) -> dict:
                                    exposure=meta.get("exposure"), gain=meta.get("gain")))
         rankings[key] = sorted(candidates, key=lambda value: value["score"], reverse=True)
         best[key] = rankings[key][0]
-    return dict(rankings=rankings, best=best)
+    by_idx: dict[int, float] = {}
+    for key in _CAMERA_DEFAULTS:
+        for cand in rankings[key]:
+            by_idx[cand["index"]] = by_idx.get(cand["index"], 0.0) + float(cand["score"])
+    best_index = max(by_idx, key=lambda idx: by_idx[idx])
+    return dict(rankings=rankings, best=best, best_index=int(best_index), best_label=reports[best_index]["label"])
