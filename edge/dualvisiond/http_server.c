@@ -24,7 +24,11 @@
 
 #define DV_HTTP_PREVIEW_TTL_US UINT64_C(2000000)
 #define DV_HTTP_MAX_REQ_BYTES  (64u * 1024u)
-#define DV_HTTP_BACKLOG        16
+#define DV_HTTP_BACKLOG        32
+#define DV_HTTP_WORKERS        4
+#define DV_HTTP_QUEUE_CAP      32
+#define DV_HTTP_IO_TIMEOUT_MS  2000
+#define DV_HTTP_SNDBUF_BYTES   (512 * 1024)
 
 typedef struct dv_preview_slot {
     uint8_t *rgb;
@@ -42,7 +46,15 @@ struct dv_http_server {
     int wake_pipe[2];
     pthread_t thread;
     bool thread_started;
+    pthread_t workers[DV_HTTP_WORKERS];
+    int workers_started;
     pthread_mutex_t *mu;
+    pthread_cond_t queue_cv;
+    bool queue_cv_init;
+    int q_fds[DV_HTTP_QUEUE_CAP];
+    int q_head;
+    int q_tail;
+    int q_count;
     bool stop;
     dv_status_snapshot_t snapshot;
     uint64_t last_preview_req_us;
@@ -397,15 +409,38 @@ static int dv_send_all(int fd, const void *buf, size_t len) {
 #ifdef MSG_NOSIGNAL
     flags = MSG_NOSIGNAL;
 #endif
+    uint64_t deadline_us = dv_http_now_us() + (uint64_t)DV_HTTP_IO_TIMEOUT_MS * UINT64_C(1000);
     while (off < len) {
         ssize_t n = send(fd, p + off, len - off, flags);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) {
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            uint64_t now_us = dv_http_now_us();
+            if (now_us >= deadline_us) {
+                return -1;
+            }
+            int rem_ms = (int)((deadline_us - now_us + UINT64_C(999)) / UINT64_C(1000));
+            if (rem_ms < 1) {
+                rem_ms = 1;
+            }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, rem_ms);
+            if (pr < 0 && errno == EINTR) {
                 continue;
             }
-            return -1;
+            if (pr > 0 && (pfd.revents & POLLOUT)) {
+                continue;
+            }
         }
-        off += (size_t)n;
+        return -1;
     }
     return 0;
 }
@@ -487,12 +522,14 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd) {
         (void)fcntl(cfd, F_SETFL, cflags & ~O_NONBLOCK);
     }
     struct timeval tv;
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
+    tv.tv_sec = DV_HTTP_IO_TIMEOUT_MS / 1000;
+    tv.tv_usec = (DV_HTTP_IO_TIMEOUT_MS % 1000) * 1000;
     (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     int one = 1;
     (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int sndbuf = DV_HTTP_SNDBUF_BYTES;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 #ifdef SO_NOSIGPIPE
     (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
@@ -506,11 +543,41 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd) {
     const char *hdr_end = NULL;
     size_t content_len = 0;
     size_t hdr_len = 0;
+    uint64_t recv_deadline_us = dv_http_now_us() + (uint64_t)DV_HTTP_IO_TIMEOUT_MS * UINT64_C(1000);
 
     while (got < DV_HTTP_MAX_REQ_BYTES) {
+        uint64_t now_us = dv_http_now_us();
+        if (now_us >= recv_deadline_us) {
+            break;
+        }
+        int rem_ms = (int)((recv_deadline_us - now_us + UINT64_C(999)) / UINT64_C(1000));
+        int wait_ms = rem_ms < 200 ? rem_ms : 200;
+        if (wait_ms < 1) {
+            wait_ms = 1;
+        }
+        struct pollfd rpfd;
+        rpfd.fd = cfd;
+        rpfd.events = POLLIN;
+        rpfd.revents = 0;
+        int pr = poll(&rpfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pr == 0) {
+            pthread_mutex_lock(srv->mu);
+            bool stopping = srv->stop;
+            pthread_mutex_unlock(srv->mu);
+            if (stopping) {
+                break;
+            }
+            continue;
+        }
         ssize_t n = recv(cfd, req + got, DV_HTTP_MAX_REQ_BYTES - got, 0);
         if (n <= 0) {
-            if (n < 0 && errno == EINTR) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
                 continue;
             }
             break;
@@ -577,24 +644,26 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd) {
 
     if (strcmp(method, "OPTIONS") == 0) {
         dv_send_response(cfd, 204, "No Content", "text/plain",
-                         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                         "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
                          "Access-Control-Allow-Headers: Content-Type\r\n",
                          NULL, 0);
         free(req);
         return;
     }
 
-    if (strcmp(method, "GET") == 0 &&
+    bool is_head = (strcmp(method, "HEAD") == 0);
+    if ((strcmp(method, "GET") == 0 || is_head) &&
         (strcmp(raw_path, "/") == 0 || strcmp(raw_path, "/index.html") == 0)) {
         dv_send_response(cfd, 200, "OK", "text/html; charset=utf-8", NULL,
-                         DV_THIN_UI_HTML, strlen(DV_THIN_UI_HTML));
+                         is_head ? NULL : DV_THIN_UI_HTML, strlen(DV_THIN_UI_HTML));
         free(req);
         return;
     }
 
-    if (strcmp(method, "GET") == 0 && strcmp(raw_path, "/api/health") == 0) {
+    if ((strcmp(method, "GET") == 0 || is_head) && strcmp(raw_path, "/api/health") == 0) {
         const char *body = "{\"ok\":true,\"service\":\"dualvisiond\"}";
-        dv_send_response(cfd, 200, "OK", "application/json", NULL, body, strlen(body));
+        dv_send_response(cfd, 200, "OK", "application/json", NULL,
+                         is_head ? NULL : body, strlen(body));
         free(req);
         return;
     }
@@ -655,7 +724,10 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd) {
         bool has_frame = false;
 
         pthread_mutex_lock(srv->mu);
-        srv->last_preview_req_us = dv_http_now_us();
+        uint64_t req_now_us = dv_http_now_us();
+        if (req_now_us > srv->last_preview_req_us) {
+            srv->last_preview_req_us = req_now_us;
+        }
         dv_preview_slot_t *slot = &srv->preview[cam_idx];
         if (slot->valid && slot->rgb && slot->width > 0 && slot->height > 0) {
             size_t nbytes = (size_t)slot->width * (size_t)slot->height * 3u;
@@ -704,6 +776,28 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd) {
     free(req);
 }
 
+static void *dv_http_worker_main(void *arg) {
+    dv_http_server_t *srv = (dv_http_server_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(srv->mu);
+        while (!srv->stop && srv->q_count == 0) {
+            pthread_cond_wait(&srv->queue_cv, srv->mu);
+        }
+        if (srv->stop || srv->q_count == 0) {
+            pthread_mutex_unlock(srv->mu);
+            break;
+        }
+        int cfd = srv->q_fds[srv->q_head];
+        srv->q_head = (srv->q_head + 1) % DV_HTTP_QUEUE_CAP;
+        srv->q_count--;
+        pthread_mutex_unlock(srv->mu);
+
+        dv_handle_client(srv, cfd);
+        close(cfd);
+    }
+    return NULL;
+}
+
 static void *dv_http_thread_main(void *arg) {
     dv_http_server_t *srv = (dv_http_server_t *)arg;
     struct pollfd pfds[2];
@@ -742,8 +836,17 @@ static void *dv_http_thread_main(void *arg) {
                     }
                     break;
                 }
-                dv_handle_client(srv, cfd);
-                close(cfd);
+                pthread_mutex_lock(srv->mu);
+                if (!srv->stop && srv->q_count < DV_HTTP_QUEUE_CAP) {
+                    srv->q_fds[srv->q_tail] = cfd;
+                    srv->q_tail = (srv->q_tail + 1) % DV_HTTP_QUEUE_CAP;
+                    srv->q_count++;
+                    pthread_cond_signal(&srv->queue_cv);
+                    pthread_mutex_unlock(srv->mu);
+                } else {
+                    pthread_mutex_unlock(srv->mu);
+                    close(cfd);
+                }
             }
         }
     }
@@ -784,11 +887,16 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
         free(srv);
         return NULL;
     }
-
-    if (pipe(srv->wake_pipe) != 0) {
+    if (pthread_cond_init(&srv->queue_cv, NULL) != 0) {
         pthread_mutex_destroy(srv->mu);
         free(srv->mu);
         free(srv);
+        return NULL;
+    }
+    srv->queue_cv_init = true;
+
+    if (pipe(srv->wake_pipe) != 0) {
+        dv_http_stop(srv);
         return NULL;
     }
     dv_set_nonblock(srv->wake_pipe[0]);
@@ -828,6 +936,14 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
         srv->bound_port = srv->cfg.port;
     }
     dv_set_nonblock(srv->listen_fd);
+
+    for (int i = 0; i < DV_HTTP_WORKERS; ++i) {
+        if (pthread_create(&srv->workers[i], NULL, dv_http_worker_main, srv) != 0) {
+            dv_http_stop(srv);
+            return NULL;
+        }
+        srv->workers_started++;
+    }
 
     if (pthread_create(&srv->thread, NULL, dv_http_thread_main, srv) != 0) {
         dv_http_stop(srv);
@@ -911,6 +1027,9 @@ void dv_http_stop(dv_http_server_t *srv) {
     if (srv->mu) {
         pthread_mutex_lock(srv->mu);
         srv->stop = true;
+        if (srv->queue_cv_init) {
+            pthread_cond_broadcast(&srv->queue_cv);
+        }
         pthread_mutex_unlock(srv->mu);
     }
     if (srv->wake_pipe[1] >= 0) {
@@ -921,6 +1040,23 @@ void dv_http_stop(dv_http_server_t *srv) {
     if (srv->thread_started) {
         pthread_join(srv->thread, NULL);
         srv->thread_started = false;
+    }
+    if (srv->mu && srv->queue_cv_init) {
+        pthread_mutex_lock(srv->mu);
+        pthread_cond_broadcast(&srv->queue_cv);
+        pthread_mutex_unlock(srv->mu);
+    }
+    for (int i = 0; i < srv->workers_started; ++i) {
+        pthread_join(srv->workers[i], NULL);
+    }
+    srv->workers_started = 0;
+    while (srv->q_count > 0) {
+        int cfd = srv->q_fds[srv->q_head];
+        srv->q_head = (srv->q_head + 1) % DV_HTTP_QUEUE_CAP;
+        srv->q_count--;
+        if (cfd >= 0) {
+            close(cfd);
+        }
     }
     if (srv->listen_fd >= 0) {
         close(srv->listen_fd);
@@ -936,6 +1072,10 @@ void dv_http_stop(dv_http_server_t *srv) {
     }
     free(srv->preview[0].rgb);
     free(srv->preview[1].rgb);
+    if (srv->queue_cv_init) {
+        pthread_cond_destroy(&srv->queue_cv);
+        srv->queue_cv_init = false;
+    }
     if (srv->mu) {
         pthread_mutex_destroy(srv->mu);
         free(srv->mu);

@@ -22,6 +22,7 @@
 #define DV_V4L2_DEFAULT_CAM0_DEV "/dev/video1"
 #define DV_V4L2_DEFAULT_CAM1_DEV "/dev/video12"
 #define DV_V4L2_DEFAULT_MAX_SYNC_MS 25.0
+#define DV_V4L2_MAX_TS_DRIFT_US UINT64_C(500000)
 
 typedef struct dv_v4l2_dev {
     int fd;
@@ -40,6 +41,7 @@ typedef struct dv_v4l2_dev {
     uint64_t latest_ts_us;
     uint32_t latest_seq;
     bool has_fresh;
+    bool ts_fallback_warned;
 } dv_v4l2_dev_t;
 
 struct dv_stereo_cam {
@@ -311,6 +313,53 @@ static int dv_v4l2_dev_open(dv_v4l2_dev_t *dev, const dv_cam_cfg_t *cfg,
     return 0;
 }
 
+/* Validates V4L2 buffer timestamp against CLOCK_MONOTONIC (now_us).
+ * If the driver does not advertise V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC, or if
+ * buf->timestamp is non-positive, ahead of now_us, or drifted by >= 500 ms
+ * (e.g. CLOCK_REALTIME or CLOCK_BOOTTIME divergence), falls back to now_us
+ * captured immediately at VIDIOC_DQBUF so nir25 age/skew checks stay valid.
+ */
+static uint64_t dv_normalize_v4l2_ts_us(dv_v4l2_dev_t *dev,
+                                        const struct v4l2_buffer *buf,
+                                        uint64_t now_us) {
+    uint64_t ts_us = now_us;
+    uint32_t ts_type = buf->flags & V4L2_BUF_FLAG_TIMESTAMP_MASK;
+    bool used_v4l2 = false;
+
+    if (ts_type == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
+        buf->timestamp.tv_sec >= 0 &&
+        buf->timestamp.tv_usec >= 0 &&
+        buf->timestamp.tv_usec < 1000000) {
+        uint64_t buf_ts_us = (uint64_t)buf->timestamp.tv_sec * UINT64_C(1000000) +
+                             (uint64_t)buf->timestamp.tv_usec;
+        if (buf_ts_us > 0 &&
+            buf_ts_us <= now_us &&
+            (now_us - buf_ts_us) < DV_V4L2_MAX_TS_DRIFT_US) {
+            ts_us = buf_ts_us;
+            used_v4l2 = true;
+        }
+    }
+
+    if (!used_v4l2 && !dev->ts_fallback_warned) {
+        dev->ts_fallback_warned = true;
+        fprintf(stderr,
+                "[v4l2_stereo] warn: normalizing out-of-domain V4L2 timestamp "
+                "(ts_type=0x%x tv=%lld.%06lld now_us=%llu) to CLOCK_MONOTONIC\n",
+                (unsigned)ts_type,
+                (long long)buf->timestamp.tv_sec,
+                (long long)buf->timestamp.tv_usec,
+                (unsigned long long)now_us);
+    }
+
+    if (dev->latest_ts_us > 0 && ts_us <= dev->latest_ts_us) {
+        ts_us = (now_us > dev->latest_ts_us) ? now_us : dev->latest_ts_us;
+    }
+    if (ts_us > now_us) {
+        ts_us = now_us;
+    }
+    return ts_us;
+}
+
 /* Drains all queued buffers on dev so we never accumulate latency,
  * copying only the latest valid RAW10 frame into raw_bufs[write_idx].
  * Returns number of valid frames drained (>=0), or -1 on fatal error.
@@ -333,6 +382,7 @@ static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
             }
             return -1;
         }
+        uint64_t dq_now_us = dv_monotonic_us();
         if (buf.index >= dev->buf_count) {
             return -1;
         }
@@ -344,12 +394,7 @@ static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
             memcpy(dev->raw_bufs[dev->write_idx],
                    (const uint8_t *)dev->mmap_bufs[buf.index] + plane.data_offset,
                    dev->raw_size);
-            uint64_t ts_us = (uint64_t)buf.timestamp.tv_sec * UINT64_C(1000000) +
-                             (uint64_t)buf.timestamp.tv_usec;
-            if (ts_us == 0) {
-                ts_us = dv_monotonic_us();
-            }
-            dev->latest_ts_us = ts_us;
+            dev->latest_ts_us = dv_normalize_v4l2_ts_us(dev, &buf, dq_now_us);
             dev->latest_seq = buf.sequence;
             dev->has_fresh = true;
             ++drained;
@@ -461,6 +506,13 @@ int dv_stereo_poll_pair(dv_stereo_cam_t *cam, int timeout_ms, dv_stereo_pair_t *
         }
 
         if (cam->cam0.has_fresh && cam->cam1.has_fresh) {
+            uint64_t emit_now_us = dv_monotonic_us();
+            if (cam->cam0.latest_ts_us > emit_now_us) {
+                cam->cam0.latest_ts_us = emit_now_us;
+            }
+            if (cam->cam1.latest_ts_us > emit_now_us) {
+                cam->cam1.latest_ts_us = emit_now_us;
+            }
             uint64_t t0 = cam->cam0.latest_ts_us;
             uint64_t t1 = cam->cam1.latest_ts_us;
             uint64_t dt_us = (t0 >= t1) ? (t0 - t1) : (t1 - t0);

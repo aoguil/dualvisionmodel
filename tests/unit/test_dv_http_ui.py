@@ -1,11 +1,15 @@
 """Offline compilation, HTTP/JSON, BMP preview, and thin-UI tests for dualvisiond Lane C."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
+import socket
 import struct
 import subprocess
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -297,6 +301,15 @@ def _http_get(url: str):
         return exc.code, dict(exc.headers), exc.read()
 
 
+def _http_head(url: str):
+    req = urllib.request.Request(url, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
 def _http_post_json(url: str, payload: dict):
     raw = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -508,6 +521,114 @@ def test_not_found_and_macos_v4l2_stub(http_harness):
     status, _, _ = _http_get(f"{base_url}/api/nonexistent")
     assert status == 404
     assert cmd("TEST_V4L2_STUB") == "V4L2_STUB 1 -1 0"
+
+
+def test_thin_ui_atomic_double_buffering_layout_and_raf(http_harness):
+    """Verify atomic offscreen double-buffering, 60 Hz rAF interpolation, and anti-clip layout."""
+    base_url, _ = http_harness
+    status, _, body = _http_get(f"{base_url}/")
+    assert status == 200
+    html = body.decode("utf-8")
+
+    # Anti-clip right sidebar layout invariants
+    assert "minmax(0,1fr) 368px" in html
+    assert "overflow-x:hidden" in html
+    assert "min-width:0" in html
+
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.DOTALL | re.IGNORECASE)
+    assert len(scripts) == 1
+    js = scripts[0]
+
+    # Must NEVER mutate active display image .src in-place (root cause of black flash)
+    assert "imgs[idx].src" not in js
+    assert "displayImgs[idx].src" not in js
+    assert "const displayImgs = [null, null]" in js
+    assert "const nextImg = new Image()" in js
+    assert "nextImg.decode" in js
+    assert "nextImg.naturalWidth > 0" in js
+    assert "displayImgs[idx] = nextImg" in js
+
+    # drawCam must NOT wipe canvas to #06090f before drawImage when a valid frame exists
+    draw_match = re.search(r"function drawCam\(idx\)\{(.*?)\n  \}\n", js, flags=re.DOTALL)
+    assert draw_match is not None
+    draw_body = draw_match.group(1)
+    assert draw_body.index("ctx.drawImage(") < draw_body.index("ctx.fillRect(0, 0, w, h)")
+
+    # 60 Hz requestAnimationFrame landmark interpolation with snap threshold
+    assert "requestAnimationFrame(animLoop)" in js
+    assert "LERP_ALPHA" in js
+    assert "SNAP_JUMP_PX" in js
+
+
+def test_head_root_and_health_endpoints(http_harness):
+    """HEAD / and HEAD /api/health return 200 OK with full Content-Length and empty body."""
+    base_url, _ = http_harness
+
+    get_status, _, get_body = _http_get(f"{base_url}/")
+    assert get_status == 200
+
+    for path in ("/", "/index.html"):
+        h_status, h_headers, h_body = _http_head(f"{base_url}{path}")
+        assert h_status == 200
+        assert "text/html" in h_headers.get("Content-Type", "")
+        assert int(h_headers.get("Content-Length", "0")) == len(get_body)
+        assert h_body == b""
+
+    gh_status, _, gh_body = _http_get(f"{base_url}/api/health")
+    assert gh_status == 200
+    hh_status, hh_headers, hh_body = _http_head(f"{base_url}/api/health")
+    assert hh_status == 200
+    assert "application/json" in hh_headers.get("Content-Type", "")
+    assert int(hh_headers.get("Content-Length", "0")) == len(gh_body)
+    assert hh_body == b""
+
+
+def test_concurrent_full_bmp_preview_and_status_nonblocking(http_harness):
+    """Concurrent 480x270 BMP previews and /api/status succeed cleanly even with an idle preconnect socket."""
+    base_url, cmd = http_harness
+    assert cmd("PUBLISH_SAMPLE") == "OK"
+    assert cmd("PUBLISH_PREVIEW 0 480 270 501") == "OK"
+    assert cmd("PUBLISH_PREVIEW 1 480 270 502") == "OK"
+
+    parsed = urllib.parse.urlparse(base_url)
+    idle_sock = socket.create_connection((parsed.hostname, parsed.port), timeout=2)
+    try:
+        t0 = time.monotonic()
+
+        def fetch_cam(cam_idx: int):
+            st, hdrs, bmp = _http_get(f"{base_url}/api/preview/cam{cam_idx}?t={cam_idx}")
+            assert st == 200
+            assert "image/bmp" in hdrs.get("Content-Type", "")
+            assert bmp[:2] == b"BM"
+            expected_size = 54 + 480 * 3 * 270
+            file_size = struct.unpack("<I", bmp[2:6])[0]
+            assert file_size == len(bmp) == expected_size
+            return len(bmp)
+
+        def fetch_status():
+            st, _, raw = _http_get(f"{base_url}/api/status")
+            assert st == 200
+            return json.loads(raw.decode("utf-8"))["seq"]
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [
+                pool.submit(fetch_cam, 0),
+                pool.submit(fetch_cam, 1),
+                pool.submit(fetch_status),
+                pool.submit(fetch_cam, 0),
+                pool.submit(fetch_cam, 1),
+                pool.submit(fetch_status),
+            ]
+            results = [f.result(timeout=5) for f in futs]
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert results[0] == 54 + 480 * 3 * 270
+        assert results[1] == 54 + 480 * 3 * 270
+        assert results[2] == 42
+        # Must NOT block behind the idle preconnect socket's 2000 ms timeout
+        assert elapsed_ms < 1000.0, f"Concurrent requests stalled behind idle socket ({elapsed_ms:.1f} ms)"
+    finally:
+        idle_sock.close()
 
 
 def test_main_mock_mode_end_to_end(tmp_path):
