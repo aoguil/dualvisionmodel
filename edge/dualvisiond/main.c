@@ -552,6 +552,9 @@ int main(int argc, char **argv) {
     uint64_t win_det_skips = 0;
     double ema_fps = 0.0;
     uint8_t active_target_id = trk_cfg.initial_target_id;
+    dv_detect_timing_t last_dt0, last_dt1;
+    memset(&last_dt0, 0, sizeof(last_dt0));
+    memset(&last_dt1, 0, sizeof(last_dt1));
 
     while (!g_stop && (max_frames == 0 || frame_count < max_frames)) {
         uint64_t t_loop_start = dv_now_us();
@@ -661,6 +664,8 @@ int main(int argc, char **argv) {
             (void)det_ops->detect_raw10(det_ctx, &pair.cam1, &hint1, force1, &lm1, &dt1);
             uint64_t t_c1_end = dv_now_us();
             timing.cam1_infer_ms = (double)(t_c1_end - t_c1_start) / 1000.0;
+            last_dt0 = dt0;
+            last_dt1 = dt1;
 
             uint64_t t_n25_start = t_c1_end;
             dv_tracker_step(tracker, &lm0, &lm1, t_n25_start, pair.sync_delta_ms,
@@ -710,10 +715,11 @@ int main(int argc, char **argv) {
             double rmse = (snap.nir25.safety.reproj_valid && isfinite(snap.nir25.safety.reproj_rmse_px))
                           ? snap.nir25.safety.reproj_rmse_px : -1.0;
             printf("[dualvisiond] seq=%" PRIu64 " fps=%.1f sync_ms=%.2f state=%s rmse=%.2f cutoff=%s "
-                   "cam0_ms=%.2f cam1_ms=%.2f nir25_ms=%.2f det_skip=%.0f%%\n",
+                   "cam0_ms=%.2f(r=%.1f,d=%.1f,m=%.1f) cam1_ms=%.2f(r=%.1f,d=%.1f,m=%.1f) nir25_ms=%.2f det_skip=%.0f%%\n",
                    snap.seq, snap.fps, snap.sync_delta_ms, dv_state_str(snap.track_state),
                    rmse, snap.nir25.safety.cutoff_laser ? "YES" : "NO",
-                   snap.timing.cam0_infer_ms, snap.timing.cam1_infer_ms,
+                   snap.timing.cam0_infer_ms, last_dt0.raw_to_roi_ms, last_dt0.det_ms, last_dt0.mesh_ms,
+                   snap.timing.cam1_infer_ms, last_dt1.raw_to_roi_ms, last_dt1.det_ms, last_dt1.mesh_ms,
                    snap.timing.nir25_ms, det_skip_pct);
             fflush(stdout);
             last_log_us = now_us;

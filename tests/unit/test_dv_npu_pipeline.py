@@ -566,3 +566,40 @@ def test_mock_rknn_pipeline(pipeline, mock_runtime, input_mode, mock_mode):
         assert result.confidence[:] == [0]*25
     finally:
         ops.destroy(ctx)
+
+
+@pytest.mark.parametrize("phase", range(4), ids=PHASES)
+@pytest.mark.parametrize("flip", [0, 1])
+def test_fast_sensor_le40_tone_path(pipeline, phase, flip):
+    h, w = 480, 640
+    # Simulate indoor linear RAW10 frame (black level 64, signal ~180..320 in 10-bit).
+    mosaic = np.full((h, w), 60, dtype=np.uint8)
+    mosaic[120:360, 160:480] = 90
+    raw = pack(mosaic, phase, flip)
+
+    scale, dx, dy = C.c_float(), C.c_int(), C.c_int()
+    canvas = np.empty((320, 320, 3), dtype=np.uint8)
+    assert pipeline.dv_raw10_extract_gray_letterbox(
+        raw, 320, 114, canvas.ctypes.data_as(U8), C.byref(scale), C.byref(dx), C.byref(dy)
+    ) == 0
+    assert (dx.value, dy.value) == (0, 40)
+    assert np.all(canvas[:40] == 114)
+    # Center bright box should be lifted above border by auto-gain + gamma 1/2.2.
+    assert int(canvas[160, 160, 0]) > int(canvas[60, 20, 0]) + 15
+    np.testing.assert_array_equal(canvas[:, :, 0], canvas[:, :, 1])
+    np.testing.assert_array_equal(canvas[:, :, 0], canvas[:, :, 2])
+
+    roi = ROI(True, 320.0, 240.0, 200.0, 0.25)
+    crop = np.empty((192, 192, 3), dtype=np.uint8)
+    assert pipeline.dv_raw10_extract_roi_rgb(raw, roi, 192, crop.ctypes.data_as(U8)) == 0
+    assert int(crop[96, 96].mean()) > 100
+
+    oob_roi = ROI(True, -100.0, -100.0, 40.0, 0.0)
+    oob_crop = np.empty((32, 32, 3), dtype=np.uint8)
+    assert pipeline.dv_raw10_extract_roi_rgb(raw, oob_roi, 32, oob_crop.ctypes.data_as(U8)) == 0
+    assert np.all(oob_crop == 128)
+
+    preview = np.empty((180, 320, 3), dtype=np.uint8)
+    assert pipeline.dv_raw10_extract_preview_rgb(raw, 320, 180, preview.ctypes.data_as(U8)) == 0
+    assert int(preview[90, 160].mean()) > int(preview[10, 10].mean()) + 15
+

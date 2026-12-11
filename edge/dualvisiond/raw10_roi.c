@@ -116,8 +116,145 @@ static void sample(const dv_raw10_view_t *raw, double x, double y, bool gray, ui
         dst[1] = dst[2] = dst[0];
 }
 
+/* Fast LE40 2x2 Bayer superpixel + auto-gain/AWB/gamma-2.2 tone LUT for real
+ * RV1126B camera frames (width >= 640, height >= 480). Matches rv1126b_live_stream.c.
+ * Eliminates 36x Bayer stencil overhead in full-res RAW10 downsampling and rotated ROIs. */
+static inline unsigned bayer_pair_le40(const uint8_t *row, int sx) {
+    const uint8_t *g = row + (size_t)(sx >> 2) * 5u;
+    if (sx & 2)
+        return ((unsigned)g[2] >> 4) | ((unsigned)g[3] << 4) | ((unsigned)g[4] << 12);
+    return (unsigned)g[0] | ((unsigned)g[1] << 8) | (((unsigned)g[2] & 15u) << 16);
+}
+
+static inline void fast_bayer_rgb10(const dv_raw10_view_t *raw,
+                                    const uint8_t *r0, const uint8_t *r1,
+                                    int sx_even, unsigned rgb10[3]) {
+    unsigned top = bayer_pair_le40(r0, sx_even);
+    unsigned bot = bayer_pair_le40(r1, sx_even);
+    unsigned p00 = top & 1023u, p01 = top >> 10;
+    unsigned p10 = bot & 1023u, p11 = bot >> 10;
+    switch (raw->bayer_phase) {
+        case DV_BAYER_BG10:
+            rgb10[0] = p11;
+            rgb10[1] = (p01 + p10) >> 1;
+            rgb10[2] = p00;
+            break;
+        case DV_BAYER_GB10:
+            rgb10[0] = p10;
+            rgb10[1] = (p00 + p11) >> 1;
+            rgb10[2] = p01;
+            break;
+        case DV_BAYER_GR10:
+            rgb10[0] = p01;
+            rgb10[1] = (p00 + p11) >> 1;
+            rgb10[2] = p10;
+            break;
+        default: /* DV_BAYER_RG10 */
+            rgb10[0] = p00;
+            rgb10[1] = (p01 + p10) >> 1;
+            rgb10[2] = p11;
+            break;
+    }
+}
+
+static void build_sensor_tone_lut(const dv_raw10_view_t *raw, uint8_t lut[3][1024]) {
+    const int bl = 64;
+    const int max_x = (raw->width - 2) & ~1;
+    const int max_y = (raw->height - 2) & ~1;
+    int step_x = (max_x / 32) & ~1;
+    int step_y = (max_y / 24) & ~1;
+    if (step_x < 2) step_x = 2;
+    if (step_y < 2) step_y = 2;
+
+    unsigned sums[3] = {0, 0, 0}, samples = 0, peak = 128;
+    for (int y = 0; y <= max_y; y += step_y) {
+        const uint8_t *r0 = raw->data + (size_t)y * (size_t)raw->stride;
+        const uint8_t *r1 = r0 + (size_t)raw->stride;
+        for (int x = 0; x <= max_x; x += step_x) {
+            unsigned rgb[3];
+            fast_bayer_rgb10(raw, r0, r1, x, rgb);
+            for (int ch = 0; ch < 3; ++ch) {
+                if (rgb[ch] > peak) peak = rgb[ch];
+                if (rgb[ch] > (unsigned)bl) sums[ch] += rgb[ch] - (unsigned)bl;
+            }
+            ++samples;
+        }
+    }
+    double gain = fmin(5.5, fmax(1.0, 900.0 / (double)(peak > (unsigned)bl ? (peak - (unsigned)bl) : 1u)));
+    double mean = (double)(sums[0] + sums[1] + sums[2]) / 3.0;
+    for (int ch = 0; ch < 3; ++ch) {
+        double balance = fmin(2.0, fmax(0.5, (mean + (double)samples) / ((double)sums[ch] + (double)samples)));
+        double scale = gain * balance / 959.0;
+        for (int i = 0; i < 1024; ++i) {
+            if (i <= bl) {
+                lut[ch][i] = 0;
+            } else {
+                double v = (double)(i - bl) * scale;
+                if (v >= 1.0) {
+                    lut[ch][i] = 255;
+                } else {
+                    lut[ch][i] = (uint8_t)(pow(v, 1.0 / 2.2) * 255.0 + 0.5);
+                }
+            }
+        }
+    }
+}
+
+static bool use_fast_sensor_path(const dv_raw10_view_t *raw) {
+    return raw->width >= 640 && raw->height >= 480;
+}
+
+static void resize_raw_fast(const dv_raw10_view_t *raw, int w, int h, int stride_px,
+                            bool gray, uint8_t *dst) {
+    uint8_t lut[3][1024];
+    build_sensor_tone_lut(raw, lut);
+    const int max_sx = (raw->width - 2) & ~1;
+    const int max_sy = (raw->height - 2) & ~1;
+    const uint32_t step_x = (uint32_t)(((uint64_t)(unsigned)raw->width << 16) / (unsigned)w);
+    const uint32_t step_y = (uint32_t)(((uint64_t)(unsigned)raw->height << 16) / (unsigned)h);
+
+    for (int y = 0; y < h; ++y) {
+        int sy = (int)(((uint64_t)(unsigned)y * step_y + (step_y >> 1)) >> 16);
+        if (raw->flip_180) sy = raw->height - 2 - sy;
+        if (sy < 0) sy = 0;
+        if (sy > max_sy) sy = max_sy;
+        sy &= ~1;
+        const uint8_t *r0 = raw->data + (size_t)sy * (size_t)raw->stride;
+        const uint8_t *r1 = r0 + (size_t)raw->stride;
+        uint8_t *out_row = dst + (size_t)y * (size_t)stride_px * 3u;
+        uint32_t acc_x = step_x >> 1;
+        for (int x = 0; x < w; ++x, acc_x += step_x) {
+            int sx = (int)(acc_x >> 16);
+            if (raw->flip_180) sx = raw->width - 2 - sx;
+            if (sx < 0) sx = 0;
+            if (sx > max_sx) sx = max_sx;
+            sx &= ~1;
+            unsigned rgb10[3];
+            fast_bayer_rgb10(raw, r0, r1, sx, rgb10);
+            uint8_t R = lut[0][rgb10[0]];
+            uint8_t G = lut[1][rgb10[1]];
+            uint8_t B = lut[2][rgb10[2]];
+            if (gray) {
+                uint8_t Y = (uint8_t)((77u * R + 150u * G + 29u * B) >> 8);
+                out_row[0] = Y;
+                out_row[1] = Y;
+                out_row[2] = Y;
+            } else {
+                out_row[0] = R;
+                out_row[1] = G;
+                out_row[2] = B;
+            }
+            out_row += 3;
+        }
+    }
+}
+
 static void resize_raw(const dv_raw10_view_t *raw, int w, int h, int stride,
                        bool gray, uint8_t *dst) {
+    if (use_fast_sensor_path(raw)) {
+        resize_raw_fast(raw, w, h, stride, gray, dst);
+        return;
+    }
     double sx = (double)raw->width / w, sy = (double)raw->height / h;
     for (int y = 0; y < h; ++y) {
         double v = fmin(raw->height - 1, fmax(0, (y + 0.5) * sy - 0.5));
@@ -157,6 +294,50 @@ int dv_raw10_extract_roi_rgb(const dv_raw10_view_t *raw, const dv_roi_box_t *roi
     double cs = cos(roi->angle_rad), sn = sin(roi->angle_rad);
     double step = dst_size > 1 ? (double)roi->size / (dst_size - 1) : 0;
     double half = dst_size > 1 ? roi->size * 0.5 : 0;
+
+    if (use_fast_sensor_path(raw)) {
+        uint8_t lut[3][1024];
+        build_sensor_tone_lut(raw, lut);
+        const int max_sx = (raw->width - 2) & ~1;
+        const int max_sy = (raw->height - 2) & ~1;
+        const int32_t du_x = (int32_t)llround(step * cs * 65536.0);
+        const int32_t du_y = (int32_t)llround(step * sn * 65536.0);
+        for (int y = 0; y < dst_size; ++y) {
+            double v = y * step - half;
+            int32_t cur_x = (int32_t)llround((roi->cx - half * cs - v * sn) * 65536.0);
+            int32_t cur_y = (int32_t)llround((roi->cy - half * sn + v * cs) * 65536.0);
+            uint8_t *out_row = dst_rgb_hwc + (size_t)y * (size_t)dst_size * 3u;
+            for (int x = 0; x < dst_size; ++x, cur_x += du_x, cur_y += du_y) {
+                int sx = cur_x >> 16;
+                int sy = cur_y >> 16;
+                if (sx < 0 || sy < 0 || sx >= raw->width || sy >= raw->height) {
+                    out_row[0] = 128;
+                    out_row[1] = 128;
+                    out_row[2] = 128;
+                } else {
+                    if (raw->flip_180) {
+                        sx = raw->width - 2 - sx;
+                        sy = raw->height - 2 - sy;
+                    }
+                    if (sx < 0) sx = 0;
+                    if (sy < 0) sy = 0;
+                    if (sx > max_sx) sx = max_sx;
+                    if (sy > max_sy) sy = max_sy;
+                    sx &= ~1;
+                    sy &= ~1;
+                    const uint8_t *r0 = raw->data + (size_t)sy * (size_t)raw->stride;
+                    unsigned rgb10[3];
+                    fast_bayer_rgb10(raw, r0, r0 + (size_t)raw->stride, sx, rgb10);
+                    out_row[0] = lut[0][rgb10[0]];
+                    out_row[1] = lut[1][rgb10[1]];
+                    out_row[2] = lut[2][rgb10[2]];
+                }
+                out_row += 3;
+            }
+        }
+        return 0;
+    }
+
     for (int y = 0; y < dst_size; ++y) {
         double v = y * step - half;
         for (int x = 0; x < dst_size; ++x) {
