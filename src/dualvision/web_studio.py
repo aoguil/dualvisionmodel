@@ -4809,24 +4809,25 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <div class="calib-rule">
           <b>操作规则（30 秒搞定）：</b><br />
-          1. 点下方按钮打开棋盘格（A4 打印，或用 iPad / 手机横屏满屏打开）；<br />
-          2. 举在双摄中间（距镜头约 40–60 cm），看到画面里出现<b>绿色小圆点</b>且提示「共视 ≥ 6」就能拍；<br />
+          1. 点下方按钮打开棋盘格 PDF，在 <b>MacBook Air 13" 上用「全屏适应高度」显示</b>（勿选“实际大小”，亮度调至 40%–55% 防反光）；<br />
+          2. 举在双摄中间（距镜头约 45–60 cm），看到画面里出现<b>绿色小圆点</b>且提示「共视 ≥ 6」就能拍；<br />
           3. 换 8~10 个不同倾斜角度拍完后，点最下方绿色按钮一键算完。
         </div>
 
-        <a class="btn btn-sub" href="/api/charuco.pdf" target="_blank" style="width:100%;">① 打开 A4 棋盘格标定板（PDF）</a>
+        <a class="btn btn-sub" href="/api/charuco.pdf" target="_blank" style="width:100%;">① 打开棋盘格标定板（PDF · 请全屏显示）</a>
 
         <div class="calib-preset-box">
           <label for="calib-board-preset">标定板实际格宽（必须与实测一致）</label>
           <select id="calib-board-preset">
+            <option value="30.24" selected>MacBook Air 13.6" (M4) 全屏 PDF（30.24 mm）</option>
             <option value="35.0">A4 纸 100% 打印（35.0 mm）</option>
             <option value="11.87">iPhone 14/15/16 Pro Max 横屏全屏（11.87 mm）</option>
             <option value="22.0">iPad 11" 横屏全屏（22.0 mm，建议尺量）</option>
             <option value="custom">自定义实测格宽（mm）</option>
           </select>
           <div id="calib-custom-wrap" class="calib-custom-row">
-            <input type="number" id="calib-square-mm" step="0.01" min="5" max="200" value="35.0" placeholder="格宽 mm" />
-            <span id="calib-marker-hint" class="mono" style="font-size:11px; color:var(--dim); white-space:nowrap;">码 26.00 mm</span>
+            <input type="number" id="calib-square-mm" step="0.01" min="5" max="200" value="30.24" placeholder="格宽 mm" />
+            <span id="calib-marker-hint" class="mono" style="font-size:11px; color:var(--dim); white-space:nowrap;">码 22.46 mm</span>
           </div>
         </div>
 
