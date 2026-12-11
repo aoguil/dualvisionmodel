@@ -1007,10 +1007,11 @@ class Nir25LiveTracker:
                           and view.glare[idx] > 0]
                 if facial:
                     predicted = self._project(i, fit[facial])
+                    px_cap = 6.0 * max(1.0, float(camera.resolution[0]) / 2880.0)
                     if predicted is None or np.any(
-                        np.linalg.norm((predicted - view.points[facial]) * camera.resolution, axis=1) > 6.
+                        np.linalg.norm((predicted - view.points[facial]) * camera.resolution, axis=1) > px_cap
                     ):
-                        return None, None, False, "JUMP"
+                        return None, None, False, ("JUMP" if self.tracking_state == "LOCKED" else "SOFT_3D")
         old = self.previous_geometry
         if old is not None and self.tracking_state != "OCCLUDED_SAFE_STOP":
             dt = ts - old.timestamp
@@ -1023,7 +1024,7 @@ class Nir25LiveTracker:
             xy_limit = min(230. * dt, 15.)
             z_limit = max(45.0, xy_limit * 3.0)
             scale_limit = .05 if rmse <= 4.0 else .14
-            jump_kind = "JUMP" if rmse <= 4.0 else "SOFT_3D"
+            jump_kind = "JUMP" if (rmse <= 4.0 and self.tracking_state == "LOCKED") else "SOFT_3D"
             if xy_jump > xy_limit or z_jump > z_limit or abs(scale / old.scale - 1.) > scale_limit:
                 return None, None, False, jump_kind
             common = [i for i in anchors if sources[i] and old.sources[i]]
@@ -1035,7 +1036,7 @@ class Nir25LiveTracker:
                     return None, None, False, jump_kind
             if rmse <= 4.0 and old.target_id == target_id and np.any(old.normal) and np.any(normal):
                 if old.normal @ normal < np.cos(np.deg2rad(15.)):
-                    return None, None, False, "JUMP"
+                    return None, None, False, jump_kind
         ipd = np.linalg.norm([lx-rx, ly-ry, lz-rz])
         if enrolled and rmse <= 4.0 and count >= 6:
             # Validated personal 3D template: scale eye-depth allowance physically with |yaw|,
