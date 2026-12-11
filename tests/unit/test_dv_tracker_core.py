@@ -48,7 +48,7 @@ dv_tracker_t *fixture_create(const char *calib, const char *profile, bool verifi
 
 void fixture_step(dv_tracker_t *t, const double *uv, const int dims[4],
                   const uint64_t times[3], unsigned frame, unsigned occlusion,
-                  bool full_det, uint32_t missing, double stats[11],
+                  bool full_det, uint32_t missing, double stats[13],
                   uint8_t packet[GB01_FRAME_BYTES], double *display, char *profile)
 {
     dv_view_landmarks_t cams[2] = {
@@ -80,6 +80,8 @@ void fixture_step(dv_tracker_t *t, const double *uv, const int dims[4],
     stats[8] = s.roll_deg;
     stats[9] = s.fps;
     stats[10] = s.nir25.safety.skull_common_count;
+    stats[11] = s.cam0_face_ok;
+    stats[12] = s.cam1_face_ok;
     memcpy(display, s.cam0_uv, sizeof(s.cam0_uv));
     memcpy(display + 2*NIR25_POINT_COUNT, s.cam1_uv, sizeof(s.cam1_uv));
     memcpy(profile, s.active_profile, sizeof(s.active_profile));
@@ -263,7 +265,7 @@ def step_uv(lib, handle, calibration, uv, i, *, occlusion=0, full_det=False,
     ts = 1_000_000 + 32_000*i
     dims = (ct.c_int * 4)(*calibration.dims[0], *calibration.dims[1])
     clocks = (ct.c_uint64 * 3)(*(times if times is not None else (ts, ts + 10, ts + 100)))
-    stats, packet = (ct.c_double * 11)(), PACKET()
+    stats, packet = (ct.c_double * 13)(), PACKET()
     display, profile = np.empty((2, 25, 2)), ct.create_string_buffer(256)
     lib.fixture_step(handle, uv.ctypes.data_as(ct.POINTER(ct.c_double)), dims, clocks,
                      i, occlusion, full_det, sum(1 << point for point in missing),
@@ -314,9 +316,11 @@ def test_lock_refresh_occlusion_and_reacquire(lib, tracker, calibration, points,
     # Keep the ROI fresh while the full-detector timestamp remains unchanged.
     for i in range(5, 16):
         sample(lib, handle, calibration, points, i)
+    # A stable LOCKED lock with a valid hint now refreshes RetinaFace at
+    # 0.5 Hz instead of 2 Hz; the 2 s boundary is covered separately.
     assert lib.fixture_hints(handle, 1_499_999, hints) == 0
-    assert lib.fixture_hints(handle, 1_500_000, hints) == 1
-    assert lib.fixture_hints(handle, 1_500_010, hints) == 3
+    assert lib.fixture_hints(handle, 1_500_000, hints) == 0
+    assert lib.fixture_hints(handle, 1_500_010, hints) == 0
 
     stats, packet = sample(lib, handle, calibration, points, 16, occlusion=2)
     assert stats[:2] == [4, 1]
@@ -373,17 +377,25 @@ def test_display_jitter_and_immediate_face_loss(lib, tracker, calibration, point
     assert stats[1] == 0 and packet[20] == 1
     assert np.all(np.std(filtered, axis=0) < 0.4 * np.std(raw, axis=0))
 
+    held = display.copy()
     ts += 48_780
     stats, packet, display, _ = step_uv(
         lib, handle, calibration, uv, 80, occlusion=1, times=(ts, ts + 10, ts + 100)
     )
+    # Laser safety is immediate (0-frame lag) while the display holds the
+    # last smoothed cam1 overlay for up to three missing frames.
     assert stats[:2] == [4, 1] and packet[20] == 2
-    np.testing.assert_array_equal(display[1], 0)
+    assert stats[12] == 1
+    np.testing.assert_array_equal(display[1], held[1])
     ts += 48_780
     _, _, display, _ = step_uv(
         lib, handle, calibration, uv + 3, 81, times=(ts, ts + 10, ts + 100)
     )
-    np.testing.assert_allclose(display[1], uv[1] + 3, atol=1e-10)
+    # cam1 returns inside the grace window: the cascade resumes from the held
+    # values instead of resetting and snapping to the new raw observation.
+    moved = np.linalg.norm(display[1][24] - held[1][24])
+    assert 0 < moved < 3
+    assert np.linalg.norm(display[1][24] - (uv[1][24] + 3)) > 0
 
     moved = uv + 3
     moved[:, 24, 0] += 90
@@ -391,7 +403,10 @@ def test_display_jitter_and_immediate_face_loss(lib, tracker, calibration, point
     _, _, display, _ = step_uv(
         lib, handle, calibration, moved, 82, times=(ts, ts + 10, ts + 100)
     )
-    assert np.all(np.abs(display[:, 24, 0] - moved[:, 24, 0]) < 45)
+    # The two cascaded poles take the edge off a single-frame 90 px step
+    # without snapping all the way to it.
+    residual = np.abs(display[:, 24, 0] - moved[:, 24, 0])
+    assert np.all(residual > 0) and np.all(residual < 75), residual
 
     moved[:, 24, 0] -= 350
     ts += 48_780
@@ -399,6 +414,174 @@ def test_display_jitter_and_immediate_face_loss(lib, tracker, calibration, point
         lib, handle, calibration, moved, 83, times=(ts, ts + 10, ts + 100)
     )
     np.testing.assert_allclose(display[:, 24], moved[:, 24], atol=1e-10)
+
+
+def test_display_cascade_deadband_and_fast_turn(lib, tracker, calibration, points):
+    handle = tracker()
+    uv = np.stack([calibration.project(points, cam) for cam in range(2)])
+    ts = 1_000_000
+    for i in range(5):
+        stats, packet, _, _ = step_uv(
+            lib, handle, calibration, uv, i, full_det=(i == 0),
+            times=(ts, ts + 10, ts + 100),
+        )
+        ts += 48_780
+    assert stats[0] == 2 and stats[1] == 0 and packet[20] == 1
+
+    # Stationary ±4 px alternating micro-jitter must be flattened by the two
+    # cascaded normalized One-Euro stages plus the stationary deadband.
+    raw, filtered = [], []
+    for i in range(5, 45):
+        jitter = np.array([4., -4.])[None, None, :] * (-1)**i
+        current = uv + jitter
+        stats, _, display, _ = step_uv(
+            lib, handle, calibration, current, i, times=(ts, ts + 10, ts + 100)
+        )
+        ts += 48_780
+        if i >= 15:
+            raw.append(current[:, 24, 0])
+            filtered.append(display[:, 24, 0])
+    assert stats[0] == 2 and stats[1] == 0
+    raw_std, display_std = np.std(raw, axis=0), np.std(filtered, axis=0)
+    assert np.all(display_std < 0.8), display_std
+    assert np.all(display_std < 0.2 * raw_std), (display_std, raw_std)
+
+    # A real 80 px head turn must break the deadband immediately: beta opens
+    # and the two cascaded poles cover > 55 px (70%) within four frames,
+    # reaching 90% within the 12-frame envelope at this cadence.
+    turned = uv + np.array([80.0, 0.0])
+    response = []
+    for i in range(45, 61):
+        stats, _, display, _ = step_uv(
+            lib, handle, calibration, turned, i, times=(ts, ts + 10, ts + 100)
+        )
+        ts += 48_780
+        response.append(display[:, 24, 0] - uv[:, 24, 0])
+    response = np.asarray(response)
+    assert stats[0] == 3  # SOFT_3D while the fit absorbs the fast transient.
+    assert np.all(response[3] > 52), response[3]
+    assert np.all(response[11] > 70), response[11]
+    assert np.all(np.diff(response, axis=0) >= -1e-9), response
+
+
+def test_display_hold_grace_keeps_laser_immediate(lib, tracker, calibration, points):
+    handle = tracker()
+    uv = np.stack([calibration.project(points, cam) for cam in range(2)])
+    ts = 1_000_000
+    for i in range(5):
+        stats, packet, display, _ = step_uv(
+            lib, handle, calibration, uv, i, full_det=(i == 0),
+            times=(ts, ts + 10, ts + 100),
+        )
+        ts += 48_780
+    assert stats[0] == 2 and packet[20] == 1
+    held = display.copy()
+
+    # First missing frame: laser and GB01 hold fail closed on frame 1 while
+    # the display keeps the last smoothed overlay and cam1_face_ok stays up.
+    stats, packet, display, _ = step_uv(
+        lib, handle, calibration, uv, 5, occlusion=1, times=(ts, ts + 10, ts + 100)
+    )
+    ts += 48_780
+    assert stats[0] == 4 and stats[1] == 1
+    assert packet[20] == 2 and not packet[20] & 1
+    assert stats[12] == 1
+    np.testing.assert_array_equal(display[1], held[1])
+
+    # Second missing frame stays in the hold window.
+    stats, packet, display, _ = step_uv(
+        lib, handle, calibration, uv, 6, occlusion=1, times=(ts, ts + 10, ts + 100)
+    )
+    ts += 48_780
+    assert stats[1] == 1 and packet[20] == 2 and stats[12] == 1
+    np.testing.assert_array_equal(display[1], held[1])
+
+    # cam1 returns inside the window with a 6 px offset: the preserved
+    # cascade resumes smoothly instead of snapping to the new observation.
+    stats, _, display, _ = step_uv(
+        lib, handle, calibration, uv + 6, 7, times=(ts, ts + 10, ts + 100)
+    )
+    ts += 48_780
+    assert stats[12] == 1
+    moved = np.linalg.norm(display[1][24] - held[1][24])
+    assert 0 < moved < 6, moved
+    last = display.copy()
+
+    # Four consecutive missing frames exceed the grace window: the display
+    # clears cam1 exactly on miss == 4 and the filters reset.
+    for frame, expected in ((8, 1), (9, 1), (10, 1), (11, 0)):
+        stats, packet, display, _ = step_uv(
+            lib, handle, calibration, uv, frame, occlusion=1,
+            times=(ts, ts + 10, ts + 100),
+        )
+        ts += 48_780
+        assert stats[1] == 1 and packet[20] == 2
+        assert stats[12] == expected, (frame, stats[12])
+        if expected:
+            np.testing.assert_array_equal(display[1], last[1])
+        else:
+            np.testing.assert_array_equal(display[1], 0)
+
+    # Reacquire after the clear reinitializes the cascade exactly.
+    stats, _, display, _ = step_uv(
+        lib, handle, calibration, uv, 12, times=(ts, ts + 10, ts + 100)
+    )
+    assert stats[12] == 1
+    np.testing.assert_allclose(display[1][24], uv[1][24], atol=1e-10)
+
+
+def test_rigid_skull_3d_blend_and_projected_ears(lib, tracker, calibration, points, profile):
+    personal = profile.parent / "me_01" / profile.name
+    personal.parent.mkdir()
+    personal.write_bytes(profile.read_bytes())
+    handle = tracker(profile=personal)
+    xyz = (points - [0, 0, 500]) @ yaw(25).T + [0, 0, 500]
+    uv = np.stack([calibration.project(xyz, cam) for cam in range(2)])
+    missing = set(range(15, 19))  # Ears are template-filled by the rigid skull.
+    ts = 1_000_000
+    for i in range(5):
+        stats, packet, display, _ = step_uv(
+            lib, handle, calibration, uv, i, missing=missing, full_det=(i == 0),
+            times=(ts, ts + 10, ts + 100),
+        )
+        ts += 48_780
+    assert stats[0] == 2 and stats[1] == 0 and stats[5] == 1
+    assert abs(stats[6]) > 22  # Side profile: higher 3D weight.
+    assert np.all(display[:, 15:19] > 0)
+    np.testing.assert_allclose(display[:, 15:19], uv[:, 15:19], atol=4)
+
+    # A 12 px single-view nose-tip excursion is pulled toward the rigid 3D
+    # reprojection instead of passing straight through to the canvas. The fit
+    # stays valid enough for SOFT_3D (rmse <= 12) and the display blend.
+    noisy = uv.copy()
+    noisy[1, 6, 0] += 12
+    for i in range(5, 16):
+        stats, _, display, _ = step_uv(
+            lib, handle, calibration, noisy, i, missing=missing,
+            times=(ts, ts + 10, ts + 100),
+        )
+        ts += 48_780
+    assert stats[0] == 3 and int(stats[2]) & (1 << 2)
+    clean = uv[1, 6]
+    raw_error = np.linalg.norm(noisy[1, 6] - clean)
+    display_error = np.linalg.norm(display[1, 6] - clean)
+    assert display_error < 0.75 * raw_error, (display_error, raw_error)
+
+
+def test_locked_refresh_gate_is_half_hertz(lib, tracker, calibration, points):
+    handle = tracker()
+    hints = (ct.c_float * 2)()
+    for i in range(5):
+        sample(lib, handle, calibration, points, i, full_det=(i == 0))
+    assert lib.fixture_hints(handle, 1_160_000, hints) == 0
+    for i in range(5, 62):
+        sample(lib, handle, calibration, points, i)
+    # LOCKED with a fresh valid hint: no refresh before 2 s, then each
+    # camera forces one as its own detector timestamp crosses the boundary
+    # (cam1's capture stamp trails cam0's by 10 us).
+    assert lib.fixture_hints(handle, 2_999_999, hints) == 0
+    assert lib.fixture_hints(handle, 3_000_000, hints) == 1
+    assert lib.fixture_hints(handle, 3_000_010, hints) == 3
 
 
 def test_sparse_skull_pose_and_projected_ears(lib, tracker, calibration, points, profile):

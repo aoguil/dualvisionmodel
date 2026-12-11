@@ -13,6 +13,35 @@
 #define DV_MAX_GAP_US UINT64_C(400000)
 #define DV_MDEG_PER_RAD (180000.0 / DV_PI)
 
+/* Mac-parity display cascade. Both stages run in width-normalized [0..1]
+ * space. The observation stage feeds the overlay stage so micro-jitter is
+ * attenuated twice before it reaches the canvas. */
+#define DV_DISPLAY_MIN_CUTOFF 0.55
+#define DV_DISPLAY_BETA 12.0
+#define DV_DISPLAY_DERIVATIVE_CUTOFF 1.5
+/* Stationary hysteresis: a sub-1.8e-3 normalized delta on a slow filter
+ * (velocity in normalized units/s) is fed at 20% strength so a still face
+ * freezes. Anything above the band (real motion is > 5e-3) passes untouched
+ * and beta opens normally. */
+#define DV_DISPLAY_DEADBAND 0.0018
+#define DV_DISPLAY_DEADBAND_SCALE 0.20
+#define DV_DISPLAY_DEADBAND_VELOCITY 0.15
+#define DV_DISPLAY_JUMP 0.15
+/* Display-only hold across 1..3 missing frames (<= 150 ms at 20 fps).
+ * Laser safety always sees the raw missing observation on frame 0. */
+#define DV_DISPLAY_HOLD_FRAMES 3u
+#define DV_DET_REFRESH_LOCKED_US 2000000.0
+/* Rigid personal-skull stabilization for the display only. */
+#define DV_SKULL_3D_MIN_CUTOFF 1.2
+#define DV_SKULL_3D_BETA 0.03
+#define DV_SKULL_3D_DERIVATIVE_CUTOFF 1.5
+#define DV_SKULL_3D_RMSE_LIMIT_PX 12.0
+#define DV_SKULL_3D_MIN_COMMON 6u
+#define DV_SKULL_3D_BLEND_GATE_PX 18.0
+#define DV_SKULL_3D_BLEND_WEIGHT 0.45
+#define DV_SKULL_3D_PROFILE_WEIGHT 0.65
+#define DV_SKULL_3D_PROFILE_YAW_DEG 22.0
+
 typedef struct {
     dv_roi_box_t box;
     double vx, vy, vs, va;
@@ -29,7 +58,12 @@ struct dv_tracker {
     uint64_t seq, previous_ts;
     double fps;
     view_hint_t hints[2];
-    dv_one_euro_t display_uv[2][NIR25_POINT_COUNT];
+    dv_one_euro_t display_obs_uv[2][NIR25_POINT_COUNT];
+    dv_one_euro_t display_out_uv[2][NIR25_POINT_COUNT];
+    uint8_t miss_streak[2];
+    bool last_disp_valid[2];
+    double last_disp_uv[2][NIR25_POINT_COUNT][2];
+    double last_disp_conf[2][NIR25_POINT_COUNT];
     dv_one_euro_t points[NIR25_SKULL_COUNT], centroid_filter;
     dv_kalman3d_t lead;
     double previous_xyz[NIR25_SKULL_COUNT][3];
@@ -355,6 +389,26 @@ static void reset_motion(dv_tracker_t *t)
     t->head_speed = 0;
 }
 
+static void reset_display_cam(dv_tracker_t *t, unsigned cam)
+{
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        dv_one_euro_reset(&t->display_obs_uv[cam][i]);
+        dv_one_euro_reset(&t->display_out_uv[cam][i]);
+        t->last_disp_uv[cam][i][0] = 0;
+        t->last_disp_uv[cam][i][1] = 0;
+        t->last_disp_conf[cam][i] = 0;
+    }
+    t->last_disp_valid[cam] = false;
+}
+
+static void reset_display(dv_tracker_t *t)
+{
+    for (unsigned cam = 0; cam < 2; ++cam) {
+        reset_display_cam(t, cam);
+        t->miss_streak[cam] = 0;
+    }
+}
+
 static void reset_tracking(dv_tracker_t *t)
 {
     t->track_state = DV_STATE_SEARCHING;
@@ -363,9 +417,9 @@ static void reset_tracking(dv_tracker_t *t)
     memset(t->hints, 0, sizeof(t->hints));
     reset_pose(t);
     reset_motion(t);
-    for (unsigned cam = 0; cam < 2; ++cam)
-        for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
-            dv_one_euro_reset(&t->display_uv[cam][i]);
+    /* The display cascade intentionally survives a jump/loss here: a
+     * transient 1..3 frame dropout must not blink or snap. It is reset by
+     * the per-camera hold logic, stale sessions, and profile reloads. */
 }
 
 static void set_profile_name(dv_tracker_t *t, const char *path, const char *name)
@@ -413,6 +467,7 @@ bool dv_tracker_load_skull_json(dv_tracker_t *t, const char *path, const char *p
     if (loaded) {
         set_profile_name(t, path, profile_name);
         reset_tracking(t);
+        reset_display(t);
     }
     return loaded;
 }
@@ -448,10 +503,15 @@ dv_tracker_t *dv_tracker_create(const dv_tracker_cfg_t *cfg)
         return NULL;
     }
     for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i)
-        dv_one_euro_init(&t->points[i], 0.8, 8, 1.5);
+        dv_one_euro_init(&t->points[i], DV_SKULL_3D_MIN_CUTOFF, DV_SKULL_3D_BETA,
+                         DV_SKULL_3D_DERIVATIVE_CUTOFF);
     for (unsigned cam = 0; cam < 2; ++cam)
-        for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
-            dv_one_euro_init(&t->display_uv[cam][i], 1.4, 18, 1.5);
+        for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+            dv_one_euro_init(&t->display_obs_uv[cam][i], DV_DISPLAY_MIN_CUTOFF,
+                             DV_DISPLAY_BETA, DV_DISPLAY_DERIVATIVE_CUTOFF);
+            dv_one_euro_init(&t->display_out_uv[cam][i], DV_DISPLAY_MIN_CUTOFF,
+                             DV_DISPLAY_BETA, DV_DISPLAY_DERIVATIVE_CUTOFF);
+        }
     dv_one_euro_init(&t->centroid_filter, 0.8, 8, 1.5);
     dv_kalman3d_init(&t->lead, 4500.0*4500.0, 1.5*1.5);
     return t;
@@ -479,6 +539,7 @@ void dv_tracker_clear_personal_skull(dv_tracker_t *t)
     t->session.personal_template_loaded = false;
     t->cfg.profile_name[0] = '\0';
     reset_tracking(t);
+    reset_display(t);
 }
 
 static bool roi_valid(dv_roi_box_t box)
@@ -525,9 +586,18 @@ static void next_hint(const dv_tracker_t *t, const view_hint_t *h, uint64_t now,
     }
     if (box)
         *box = predicted;
-    if (force)
+    if (force) {
+        /* While a locked/soft lock has a valid ROI hint, the mesh is tracking
+         * solidly and a full RetinaFace pass only needs to be a background
+         * sanity check. Two seconds keeps it from injecting DET <-> ROI-SKIP
+         * hiccups twice a second; the configured rate still applies when the
+         * lock is not stable or the hint is stale. */
+        double period_us = 1e6/t->cfg.det_refresh_hz;
+        if (stable && h->box.valid)
+            period_us = fmax(period_us, DV_DET_REFRESH_LOCKED_US);
         *force = !predicted.valid || !h->last_detect || now < h->last_detect ||
-                 now - h->last_detect >= 1e6/t->cfg.det_refresh_hz;
+                 (double)(now - h->last_detect) >= period_us;
+    }
 }
 
 void dv_tracker_next_hints(const dv_tracker_t *t, uint64_t now,
@@ -557,31 +627,100 @@ static void copy_view(const dv_view_landmarks_t *view, nir25_view_observation_t 
     }
 }
 
+static bool project_skull_point(const dv_tracker_t *t, unsigned cam, unsigned i, double uv[2])
+{
+    double jac[2][3];
+    return t->points[i].initialized &&
+           nir25_project_jac(&t->session.calibration, cam, vec(t->points[i].value), uv, jac);
+}
+
 /* Snapshot confidence marks display visibility for projected points only.
- * NIR25 has already consumed the unmodified observations. */
+ * NIR25 has already consumed the unmodified observations: every value that
+ * leaves this function is display-only and never feeds a safety decision.
+ *
+ * The display chain mirrors the Mac studio: an optional rigid 3D skull blend
+ * first, then two cascaded width-normalized One-Euro stages with a stationary
+ * deadband between the observation and the filters. */
 static void display_view(dv_tracker_t *t, const dv_view_landmarks_t *view, unsigned cam,
-                         const nir25_frame_result_t *r, bool geometry_ok,
+                         const nir25_frame_result_t *r, bool geometry_ok, double yaw_deg,
                          double uv[NIR25_POINT_COUNT][2], double conf[NIR25_POINT_COUNT])
 {
     double width = view->image_w;
     double ts = view->timestamp_us*1e-6;
+    bool skull3d = geometry_ok && r->safety.reproj_valid &&
+                   r->safety.reproj_rmse_px <= DV_SKULL_3D_RMSE_LIMIT_PX &&
+                   r->safety.skull_common_count >= DV_SKULL_3D_MIN_COMMON;
+    double weight3d = fabs(yaw_deg) > DV_SKULL_3D_PROFILE_YAW_DEG ?
+                      DV_SKULL_3D_PROFILE_WEIGHT : DV_SKULL_3D_BLEND_WEIGHT;
     for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
-        dv_one_euro_t *f = &t->display_uv[cam][i];
+        dv_one_euro_t *first = &t->display_obs_uv[cam][i];
+        dv_one_euro_t *second = &t->display_out_uv[cam][i];
         if (!view->face_ok || width <= 0) {
-            dv_one_euro_reset(f);
+            dv_one_euro_reset(first);
+            dv_one_euro_reset(second);
             continue;
         }
         const nir25_solved_point_t *point = &r->points[i];
-        if (i >= 15 && conf[i] == 0 && geometry_ok && point->source &&
-            nir25_project(&t->session.calibration, cam, vec(point->xyz_cam0_mm), uv[i]))
+        bool observed = conf[i] > 0;
+        double obs[2] = {uv[i][0], uv[i][1]};
+        bool displayable = observed && isfinite(obs[0]) && isfinite(obs[1]);
+        double projection[2];
+        bool have3d = i < NIR25_SKULL_COUNT && skull3d &&
+                      point->source != NIR25_SOURCE_MISSING &&
+                      project_skull_point(t, cam, i, projection);
+        if (i >= 15 && i < NIR25_SKULL_COUNT && !observed && have3d) {
+            /* Template-filled ears follow the rigid skull on both views. */
+            obs[0] = projection[0];
+            obs[1] = projection[1];
+            displayable = true;
             conf[i] = 0.1;
-        double in[3] = {uv[i][0]/width, uv[i][1]/width, 0}, filtered[3];
-        if (f->initialized && hypot(in[0] - f->prev[0], in[1] - f->prev[1]) > 0.15)
-            dv_one_euro_reset(f);
-        if (dv_one_euro_update(f, conf[i] > 0 ? in : NULL, ts, filtered)) {
-            uv[i][0] = filtered[0]*width;
-            uv[i][1] = filtered[1]*width;
+        } else if (i < 15 && observed && have3d &&
+                   hypot(projection[0] - obs[0], projection[1] - obs[1]) <=
+                       DV_SKULL_3D_BLEND_GATE_PX) {
+            /* Bind both cameras to the personal 3D skull. Side profiles
+             * trust the rigid solve more because the mesh nose/mouth float. */
+            obs[0] = (1 - weight3d)*obs[0] + weight3d*projection[0];
+            obs[1] = (1 - weight3d)*obs[1] + weight3d*projection[1];
         }
+        if (!displayable && i >= 15 && i < NIR25_SKULL_COUNT && !observed &&
+            geometry_ok && point->source != NIR25_SOURCE_MISSING &&
+            nir25_project(&t->session.calibration, cam, vec(point->xyz_cam0_mm), projection)) {
+            /* Soft fits that miss the 12 px gate still project their solved
+             * template-filled ears exactly like the previous display path. */
+            obs[0] = projection[0];
+            obs[1] = projection[1];
+            displayable = true;
+            conf[i] = 0.1;
+        }
+        if (!displayable) {
+            dv_one_euro_reset(first);
+            dv_one_euro_reset(second);
+        } else {
+            if (first->initialized) {
+                double dx = obs[0]/width - first->prev[0];
+                double dy = obs[1]/width - first->prev[1];
+                if (hypot(dx, dy) > DV_DISPLAY_JUMP) {
+                    /* A genuine reacquire must snap, not glide across the
+                     * frame. Reset both stages so this frame is exact. */
+                    dv_one_euro_reset(first);
+                    dv_one_euro_reset(second);
+                } else if (hypot(dx, dy) < DV_DISPLAY_DEADBAND &&
+                           hypot(first->velocity[0], first->velocity[1]) <
+                               DV_DISPLAY_DEADBAND_VELOCITY) {
+                    obs[0] = (first->prev[0] + DV_DISPLAY_DEADBAND_SCALE*dx)*width;
+                    obs[1] = (first->prev[1] + DV_DISPLAY_DEADBAND_SCALE*dy)*width;
+                }
+            }
+            double in[3] = {obs[0]/width, obs[1]/width, 0}, stage[3], filtered[3];
+            if (dv_one_euro_update(first, in, ts, stage) &&
+                dv_one_euro_update(second, stage, ts, filtered)) {
+                uv[i][0] = filtered[0]*width;
+                uv[i][1] = filtered[1]*width;
+            }
+        }
+        t->last_disp_uv[cam][i][0] = displayable ? uv[i][0] : 0;
+        t->last_disp_uv[cam][i][1] = displayable ? uv[i][1] : 0;
+        t->last_disp_conf[cam][i] = displayable ? conf[i] : 0;
     }
 }
 
@@ -643,8 +782,13 @@ static void head_pose(dv_tracker_t *t, dv_status_snapshot_t *out, double ts)
     unsigned count = 0;
     for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
         const nir25_solved_point_t *p = &out->nir25.points[i];
-        const double *xyz = p->source == NIR25_SOURCE_TRIANGULATED ? p->xyz_cam0_mm : NULL;
-        valid[i] = dv_one_euro_update(&t->points[i], xyz, ts, samples[i]);
+        /* The smoothed 3D chain also feeds the display-only rigid skull
+         * blend, so template-filled anchors are filtered too. Only
+         * triangulated correspondences drive the rotation fit. */
+        bool solved = p->source != NIR25_SOURCE_MISSING && finite3(p->xyz_cam0_mm);
+        bool updated = dv_one_euro_update(&t->points[i], solved ? p->xyz_cam0_mm : NULL,
+                                          ts, samples[i]);
+        valid[i] = updated && p->source == NIR25_SOURCE_TRIANGULATED;
         if (!valid[i])
             continue;
         ++count;
@@ -833,6 +977,7 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
     bool stale = t->previous_ts && (now <= t->previous_ts || now - t->previous_ts > DV_MAX_GAP_US);
     if (stale) {
         reset_tracking(t);
+        reset_display(t);
         t->fps = 0;
     } else if (t->previous_ts) {
         double fps = 1e6/(now - t->previous_ts);
@@ -846,8 +991,22 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
         dv_kalman3d_reset(&t->lead);
         t->previous_target = out->target_id;
     }
-    out->cam0_face_ok = cam0->face_ok;
-    out->cam1_face_ok = cam1->face_ok;
+    /* Display hold-grace: a 1..3 frame dropout keeps the last smoothed
+     * overlay (and the cascaded filters) alive so the canvas does not blink
+     * or snap. The laser path below still consumes the raw missing view and
+     * fails closed on the very first frame. */
+    bool live[2] = {cam0->face_ok, cam1->face_ok};
+    bool hold[2];
+    for (unsigned cam = 0; cam < 2; ++cam) {
+        if (live[cam])
+            t->miss_streak[cam] = 0;
+        else if (t->miss_streak[cam] < UINT8_MAX)
+            ++t->miss_streak[cam];
+        hold[cam] = !live[cam] && t->miss_streak[cam] <= DV_DISPLAY_HOLD_FRAMES &&
+                    t->last_disp_valid[cam];
+    }
+    out->cam0_face_ok = live[0] || hold[0];
+    out->cam1_face_ok = live[1] || hold[1];
     out->cam0_used_det = cam0->used_full_detector;
     out->cam1_used_det = cam1->used_full_detector;
     out->cam0_w = cam0->image_w;
@@ -902,8 +1061,31 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
         if (geometry_ok)
             head_pose(t, out, ts);
     }
-    display_view(t, cam0, 0, r, geometry_ok, out->cam0_uv, out->cam0_conf);
-    display_view(t, cam1, 1, r, geometry_ok, out->cam1_uv, out->cam1_conf);
+    double yaw = out->head_pose_valid ? out->yaw_deg : 0;
+    if (live[0]) {
+        display_view(t, cam0, 0, r, geometry_ok, yaw, out->cam0_uv, out->cam0_conf);
+        t->last_disp_valid[0] = cam0->image_w > 0;
+    } else if (!hold[0]) {
+        reset_display_cam(t, 0);
+        memset(out->cam0_uv, 0, sizeof(out->cam0_uv));
+        memset(out->cam0_conf, 0, sizeof(out->cam0_conf));
+    }
+    if (live[1]) {
+        display_view(t, cam1, 1, r, geometry_ok, yaw, out->cam1_uv, out->cam1_conf);
+        t->last_disp_valid[1] = cam1->image_w > 0;
+    } else if (!hold[1]) {
+        reset_display_cam(t, 1);
+        memset(out->cam1_uv, 0, sizeof(out->cam1_uv));
+        memset(out->cam1_conf, 0, sizeof(out->cam1_conf));
+    }
+    if (hold[0]) {
+        memcpy(out->cam0_uv, t->last_disp_uv[0], sizeof(out->cam0_uv));
+        memcpy(out->cam0_conf, t->last_disp_conf[0], sizeof(out->cam0_conf));
+    }
+    if (hold[1]) {
+        memcpy(out->cam1_uv, t->last_disp_uv[1], sizeof(out->cam1_uv));
+        memcpy(out->cam1_conf, t->last_disp_conf[1], sizeof(out->cam1_conf));
+    }
     uint64_t oldest = cam0->timestamp_us < cam1->timestamp_us ? cam0->timestamp_us : cam1->timestamp_us;
     double age = now >= oldest ? (now - oldest)*1e-6 : 0;
     out->gimbal_flags = gimbal_update(t, r, ts, age, g->head_speed_mm_s) ?
