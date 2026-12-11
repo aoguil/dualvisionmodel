@@ -1,0 +1,737 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <inttypes.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <sched.h>
+#endif
+
+#include "detector_ops.h"
+#include "dv_types.h"
+#include "http_server.h"
+#include "tracker_core.h"
+#include "v4l2_stereo.h"
+
+#define DV_PREVIEW_W 320
+#define DV_PREVIEW_H 180
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void dv_on_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+typedef struct dv_target_mailbox {
+    pthread_mutex_t mu;
+    bool dirty;
+    uint8_t target_id;
+} dv_target_mailbox_t;
+
+static void dv_on_http_target_change(uint8_t target_id, void *user_ctx) {
+    dv_target_mailbox_t *mb = (dv_target_mailbox_t *)user_ctx;
+    if (!mb) {
+        return;
+    }
+    pthread_mutex_lock(&mb->mu);
+    mb->target_id = target_id;
+    mb->dirty = true;
+    pthread_mutex_unlock(&mb->mu);
+}
+
+static uint64_t dv_now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000) + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static void dv_sleep_us(uint64_t usec) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(usec / UINT64_C(1000000));
+    ts.tv_nsec = (long)((usec % UINT64_C(1000000)) * UINT64_C(1000));
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR && !g_stop) {
+    }
+}
+
+static void dv_copy_str(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1u;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static const char *dv_state_str(int state) {
+    switch (state) {
+        case DV_STATE_SEARCHING:   return "SEARCHING";
+        case DV_STATE_ACQUIRING:   return "ACQUIRING";
+        case DV_STATE_LOCKED:      return "LOCKED";
+        case DV_STATE_SOFT_3D:     return "SOFT_3D";
+        case DV_STATE_JUMP_REJECT: return "JUMP_REJECT";
+        default:                   return "UNKNOWN";
+    }
+}
+
+static void dv_fill_mock_landmarks(dv_view_landmarks_t *lm,
+                                   int w, int h, double phase,
+                                   double shift_x, bool used_det,
+                                   uint64_t ts_us) {
+    memset(lm, 0, sizeof(*lm));
+    lm->face_ok = true;
+    lm->used_full_detector = used_det;
+    lm->face_score = 0.96f;
+    lm->image_w = w;
+    lm->image_h = h;
+    lm->timestamp_us = ts_us;
+
+    double cx = (double)w * 0.5 + shift_x + sin(phase) * (double)w * 0.03;
+    double cy = (double)h * 0.48 + cos(phase * 0.7) * (double)h * 0.02;
+    double s = (double)h * 0.22;
+
+    static const double rel[NIR25_POINT_COUNT][2] = {
+        {-0.18, -0.22}, {-0.40, -0.22}, { 0.18, -0.22}, { 0.40, -0.22},
+        { 0.00, -0.24}, { 0.00, -0.10}, { 0.00,  0.04}, {-0.16,  0.06},
+        { 0.16,  0.06}, {-0.24,  0.28}, { 0.24,  0.28}, { 0.00,  0.22},
+        { 0.00,  0.54}, {-0.46,  0.04}, { 0.46,  0.04}, {-0.66, -0.02},
+        {-0.68, -0.26}, { 0.66, -0.02}, { 0.68, -0.26}, { 0.00,  0.96},
+        { 0.00,  0.76}, {-0.28,  0.74}, { 0.28,  0.74}, {-0.46,  0.94},
+        { 0.46,  0.94}
+    };
+
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        lm->pts25_uv[i][0] = cx + rel[i][0] * s;
+        lm->pts25_uv[i][1] = cy + rel[i][1] * s;
+        lm->pts25_conf[i] = 0.92;
+        lm->pts25_glare[i] = 1.0;
+    }
+
+    lm->used_roi.valid = true;
+    lm->used_roi.cx = (float)cx;
+    lm->used_roi.cy = (float)cy;
+    lm->used_roi.size = (float)(s * 2.2);
+    lm->next_roi_hint = lm->used_roi;
+}
+
+static void dv_fill_mock_snapshot(dv_status_snapshot_t *snap,
+                                  const dv_view_landmarks_t *lm0,
+                                  const dv_view_landmarks_t *lm1,
+                                  uint64_t seq, uint64_t now_us,
+                                  uint8_t target_id, double phase,
+                                  const char *profile_name,
+                                  const dv_stage_timing_t *timing,
+                                  double fps) {
+    memset(snap, 0, sizeof(*snap));
+    snap->seq = seq;
+    snap->timestamp_us = now_us;
+    snap->fps = fps;
+    snap->sync_delta_ms = 0.8 + 0.3 * fabs(sin(phase));
+    snap->track_state = (seq < DV_REQUIRED_LOCK_FRAMES) ? DV_STATE_ACQUIRING : DV_STATE_LOCKED;
+    snap->target_id = target_id;
+    snap->cam0_face_ok = lm0->face_ok;
+    snap->cam1_face_ok = lm1->face_ok;
+    snap->cam0_used_det = lm0->used_full_detector;
+    snap->cam1_used_det = lm1->used_full_detector;
+    snap->cam0_w = lm0->image_w;
+    snap->cam0_h = lm0->image_h;
+    snap->cam1_w = lm1->image_w;
+    snap->cam1_h = lm1->image_h;
+    snap->head_pose_valid = true;
+    snap->yaw_deg = 6.5 * sin(phase);
+    snap->pitch_deg = 3.0 * cos(phase * 0.7);
+    snap->roll_deg = 1.2 * sin(phase * 0.5);
+
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        snap->cam0_uv[i][0] = lm0->pts25_uv[i][0];
+        snap->cam0_uv[i][1] = lm0->pts25_uv[i][1];
+        snap->cam0_conf[i] = lm0->pts25_conf[i];
+        snap->cam1_uv[i][0] = lm1->pts25_uv[i][0];
+        snap->cam1_uv[i][1] = lm1->pts25_uv[i][1];
+        snap->cam1_conf[i] = lm1->pts25_conf[i];
+
+        snap->nir25.points[i].xyz_cam0_mm[0] = (lm0->pts25_uv[i][0] - (double)lm0->image_w * 0.5) * 0.25;
+        snap->nir25.points[i].xyz_cam0_mm[1] = (lm0->pts25_uv[i][1] - (double)lm0->image_h * 0.5) * 0.25;
+        snap->nir25.points[i].xyz_cam0_mm[2] = 500.0;
+        snap->nir25.points[i].source = NIR25_SOURCE_TRIANGULATED;
+    }
+
+    snap->nir25.frame_id = (uint32_t)seq;
+    snap->nir25.target_id = target_id;
+    snap->nir25.target.valid = (target_id != NIR25_TARGET_NONE);
+    snap->nir25.target.center_cam0_mm[0] = 12.0 * sin(phase);
+    snap->nir25.target.center_cam0_mm[1] = 18.0;
+    snap->nir25.target.center_cam0_mm[2] = 500.0;
+    snap->nir25.target.normal_cam0[0] = 0.0;
+    snap->nir25.target.normal_cam0[1] = 0.0;
+    snap->nir25.target.normal_cam0[2] = -1.0;
+
+    nir25_safety_result_t *sf = &snap->nir25.safety;
+    sf->cutoff_laser = (target_id == NIR25_TARGET_NONE || seq < DV_REQUIRED_LOCK_FRAMES);
+    sf->cutoff_reasons = sf->cutoff_laser ? NIR25_CUTOFF_TARGET_UNAVAILABLE : NIR25_CUTOFF_NONE;
+    sf->skull_common_count = (uint8_t)NIR25_SKULL_COUNT;
+    sf->reproj_valid = true;
+    sf->reproj_rmse_px = 0.85;
+    sf->eye_spheres_valid = true;
+    sf->left_eye_center_cam0_mm[0] = -32.0 + 8.0 * sin(phase);
+    sf->left_eye_center_cam0_mm[1] = -24.0;
+    sf->left_eye_center_cam0_mm[2] = 513.0;
+    sf->right_eye_center_cam0_mm[0] = 32.0 + 8.0 * sin(phase);
+    sf->right_eye_center_cam0_mm[1] = -24.0;
+    sf->right_eye_center_cam0_mm[2] = 513.0;
+    sf->eye_safe_radius_mm = 40.0;
+    sf->incidence_valid = true;
+    sf->incidence_deg = 8.4;
+
+    snap->gimbal_pan_mdeg = (int32_t)(sin(phase) * 1800.0);
+    snap->gimbal_tilt_mdeg = (int32_t)(cos(phase * 0.7) * 900.0);
+    snap->gimbal_flags = sf->cutoff_laser ? GB01_FLAG_HOLD : GB01_FLAG_LASER_ENABLE;
+    snap->personal_template_active = false;
+    dv_copy_str(snap->active_profile, sizeof(snap->active_profile), profile_name);
+    dv_copy_str(snap->detector_name, sizeof(snap->detector_name), "mock_detector");
+    snap->timing = *timing;
+}
+
+static void dv_render_mock_preview(uint8_t *rgb, int w, int h, int cam_idx, uint64_t seq) {
+    int bar_x = (int)((seq * 4u) % (uint64_t)w);
+    for (int y = 0; y < h; ++y) {
+        uint8_t *row = rgb + (size_t)y * (size_t)w * 3u;
+        for (int x = 0; x < w; ++x) {
+            uint8_t base_r = (uint8_t)(16 + (x * 40) / w);
+            uint8_t base_g = (uint8_t)(22 + (y * 44) / h);
+            uint8_t base_b = (uint8_t)(cam_idx == 0 ? 48 : 34);
+            if ((x % 40) == 0 || (y % 40) == 0) {
+                base_r = (uint8_t)(base_r + 18);
+                base_g = (uint8_t)(base_g + 18);
+                base_b = (uint8_t)(base_b + 24);
+            }
+            if (x >= bar_x && x < bar_x + 4) {
+                base_r = 40;
+                base_g = 180;
+                base_b = 240;
+            }
+            row[x * 3 + 0] = base_r;
+            row[x * 3 + 1] = base_g;
+            row[x * 3 + 2] = base_b;
+        }
+    }
+}
+
+static void dv_print_usage(const char *prog) {
+    printf(
+        "Usage: %s [options]\n"
+        "  --cam0-dev PATH       CAM0 V4L2 device (default /dev/video1)\n"
+        "  --cam0-subdev PATH    CAM0 sensor subdev (default /dev/v4l-subdev10)\n"
+        "  --cam0-flip 0|1       CAM0 180-deg flip (default 0)\n"
+        "  --cam0-exp N          CAM0 exposure (default 1200)\n"
+        "  --cam0-gain N         CAM0 analogue gain (default 256)\n"
+        "  --cam0-vblank N       CAM0 vertical blanking (default 0)\n"
+        "  --cam1-dev PATH       CAM1 V4L2 device (default /dev/video12)\n"
+        "  --cam1-subdev PATH    CAM1 sensor subdev (default /dev/v4l-subdev5)\n"
+        "  --cam1-flip 0|1       CAM1 180-deg flip (default 1)\n"
+        "  --cam1-exp N          CAM1 exposure (default 480)\n"
+        "  --cam1-gain N         CAM1 analogue gain (default 64)\n"
+        "  --cam1-vblank N       CAM1 vertical blanking (default 600)\n"
+        "  --calib PATH          Stereo calibration DVSC (default /userdata/dualvision/stereo.dvsc)\n"
+        "  --skull PATH          Optional personal skull_template.json\n"
+        "  --profile NAME        Profile display name (default default)\n"
+        "  --det-model PATH      RetinaFace RKNN path\n"
+        "  --mesh-model PATH     FaceMesh RKNN path\n"
+        "  --uart PATH           Optional STM32 UART tty path\n"
+        "  --uart-baud N         STM32 UART baud (default 115200)\n"
+        "  --port N              HTTP server port (default 8765)\n"
+        "  --bind ADDR           HTTP bind address (default 0.0.0.0)\n"
+        "  --max-sync-ms F       Max stereo sync skew ms (default 25.0)\n"
+        "  --max-frames N        Optional frame cap for benchmarks/tests (default 0 = infinite)\n"
+        "  --target N            Initial target id 0..9 (default 0)\n"
+        "  --rt-prio N           Optional Linux SCHED_FIFO priority 1..99\n"
+        "  --mock-mode           Run synthetic 30fps loop without V4L2/RKNN hardware\n"
+        "  -h, --help            Show this help\n",
+        prog);
+}
+
+static bool dv_parse_int(const char *s, int *out) {
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') {
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
+static bool dv_parse_double(const char *s, double *out) {
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (errno != 0 || end == s || *end != '\0' || !isfinite(v)) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+int main(int argc, char **argv) {
+    dv_cam_cfg_t cam0_cfg;
+    dv_cam_cfg_t cam1_cfg;
+    dv_detector_cfg_t det_cfg;
+    dv_tracker_cfg_t trk_cfg;
+    dv_http_cfg_t http_cfg;
+
+    memset(&cam0_cfg, 0, sizeof(cam0_cfg));
+    memset(&cam1_cfg, 0, sizeof(cam1_cfg));
+    memset(&det_cfg, 0, sizeof(det_cfg));
+    memset(&trk_cfg, 0, sizeof(trk_cfg));
+    memset(&http_cfg, 0, sizeof(http_cfg));
+
+    dv_copy_str(cam0_cfg.video_dev, sizeof(cam0_cfg.video_dev), "/dev/video1");
+    dv_copy_str(cam0_cfg.subdev, sizeof(cam0_cfg.subdev), "/dev/v4l-subdev10");
+    cam0_cfg.bayer_phase = -1;
+    cam0_cfg.flip_180 = 0;
+    cam0_cfg.exposure = 1200;
+    cam0_cfg.gain = 256;
+    cam0_cfg.vertical_blanking = 0;
+
+    dv_copy_str(cam1_cfg.video_dev, sizeof(cam1_cfg.video_dev), "/dev/video12");
+    dv_copy_str(cam1_cfg.subdev, sizeof(cam1_cfg.subdev), "/dev/v4l-subdev5");
+    cam1_cfg.bayer_phase = -1;
+    cam1_cfg.flip_180 = 1;
+    cam1_cfg.exposure = 480;
+    cam1_cfg.gain = 64;
+    cam1_cfg.vertical_blanking = 600;
+
+    dv_copy_str(det_cfg.det_model_path, sizeof(det_cfg.det_model_path),
+                "/userdata/dualvision/models/RetinaFace_mobile320.rknn");
+    dv_copy_str(det_cfg.mesh_model_path, sizeof(det_cfg.mesh_model_path),
+                "/userdata/dualvision/models/facemesh.rknn");
+    dv_copy_str(det_cfg.rknn_lib_path, sizeof(det_cfg.rknn_lib_path),
+                "/oem/usr/lib/librknnrt.so");
+    det_cfg.det_score_thresh = 0.45f;
+    det_cfg.det_nms_thresh = 0.40f;
+    det_cfg.mesh_flag_thresh = 0.10f;
+    det_cfg.use_fp16_pass_through = true;
+    det_cfg.det_gray_input = true;
+
+    dv_copy_str(trk_cfg.calib_dvsc_path, sizeof(trk_cfg.calib_dvsc_path),
+                "/userdata/dualvision/stereo.dvsc");
+    dv_copy_str(trk_cfg.profile_name, sizeof(trk_cfg.profile_name), "default");
+    trk_cfg.max_epipolar_px = 5.0;
+    trk_cfg.min_ray_angle_deg = 1.5;
+    trk_cfg.min_confidence = 0.35;
+    trk_cfg.max_pair_skew_ms = 25.0;
+    trk_cfg.max_frame_age_ms = 80.0;
+    trk_cfg.spot_reff_mm = NIR25_DEFAULT_SPOT_REFF_MM;
+    trk_cfg.post_eval_delay_s = 0.035;
+    trk_cfg.live_rmse_limit_px = 8.0;
+    trk_cfg.initial_target_id = NIR25_TARGET_NONE;
+    trk_cfg.beam_verified = false;
+    trk_cfg.det_refresh_hz = 2.0;
+
+    dv_copy_str(http_cfg.bind_host, sizeof(http_cfg.bind_host), "0.0.0.0");
+    http_cfg.port = 8765;
+
+    char uart_path[DV_MAX_PATH_LEN];
+    uart_path[0] = '\0';
+    int uart_baud = 115200;
+    double max_sync_ms = 25.0;
+    uint64_t max_frames = 0;
+    bool mock_mode = false;
+    int rt_prio = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            dv_print_usage(argv[0]);
+            return 0;
+        } else if (strcmp(arg, "--mock-mode") == 0 || strcmp(arg, "--mock-cam") == 0) {
+            mock_mode = true;
+        } else if (i + 1 >= argc) {
+            fprintf(stderr, "[dualvisiond] missing value for %s\n", arg);
+            return 2;
+        } else {
+            const char *val = argv[++i];
+            int iv = 0;
+            double dv = 0.0;
+            if (strcmp(arg, "--cam0-dev") == 0) {
+                dv_copy_str(cam0_cfg.video_dev, sizeof(cam0_cfg.video_dev), val);
+            } else if (strcmp(arg, "--cam0-subdev") == 0) {
+                dv_copy_str(cam0_cfg.subdev, sizeof(cam0_cfg.subdev), val);
+            } else if (strcmp(arg, "--cam0-flip") == 0 && dv_parse_int(val, &iv)) {
+                cam0_cfg.flip_180 = iv ? 1 : 0;
+            } else if (strcmp(arg, "--cam0-exp") == 0 && dv_parse_int(val, &iv)) {
+                cam0_cfg.exposure = iv;
+            } else if (strcmp(arg, "--cam0-gain") == 0 && dv_parse_int(val, &iv)) {
+                cam0_cfg.gain = iv;
+            } else if (strcmp(arg, "--cam0-vblank") == 0 && dv_parse_int(val, &iv)) {
+                cam0_cfg.vertical_blanking = iv;
+            } else if (strcmp(arg, "--cam1-dev") == 0) {
+                dv_copy_str(cam1_cfg.video_dev, sizeof(cam1_cfg.video_dev), val);
+            } else if (strcmp(arg, "--cam1-subdev") == 0) {
+                dv_copy_str(cam1_cfg.subdev, sizeof(cam1_cfg.subdev), val);
+            } else if (strcmp(arg, "--cam1-flip") == 0 && dv_parse_int(val, &iv)) {
+                cam1_cfg.flip_180 = iv ? 1 : 0;
+            } else if (strcmp(arg, "--cam1-exp") == 0 && dv_parse_int(val, &iv)) {
+                cam1_cfg.exposure = iv;
+            } else if (strcmp(arg, "--cam1-gain") == 0 && dv_parse_int(val, &iv)) {
+                cam1_cfg.gain = iv;
+            } else if (strcmp(arg, "--cam1-vblank") == 0 && dv_parse_int(val, &iv)) {
+                cam1_cfg.vertical_blanking = iv;
+            } else if (strcmp(arg, "--calib") == 0) {
+                dv_copy_str(trk_cfg.calib_dvsc_path, sizeof(trk_cfg.calib_dvsc_path), val);
+            } else if (strcmp(arg, "--skull") == 0) {
+                dv_copy_str(trk_cfg.skull_json_path, sizeof(trk_cfg.skull_json_path), val);
+            } else if (strcmp(arg, "--profile") == 0) {
+                dv_copy_str(trk_cfg.profile_name, sizeof(trk_cfg.profile_name), val);
+            } else if (strcmp(arg, "--det-model") == 0) {
+                dv_copy_str(det_cfg.det_model_path, sizeof(det_cfg.det_model_path), val);
+            } else if (strcmp(arg, "--mesh-model") == 0) {
+                dv_copy_str(det_cfg.mesh_model_path, sizeof(det_cfg.mesh_model_path), val);
+            } else if (strcmp(arg, "--uart") == 0) {
+                dv_copy_str(uart_path, sizeof(uart_path), val);
+            } else if (strcmp(arg, "--uart-baud") == 0 && dv_parse_int(val, &iv) && iv > 0) {
+                uart_baud = iv;
+            } else if (strcmp(arg, "--port") == 0 && dv_parse_int(val, &iv) && iv >= 0 && iv <= 65535) {
+                http_cfg.port = iv;
+            } else if (strcmp(arg, "--bind") == 0) {
+                dv_copy_str(http_cfg.bind_host, sizeof(http_cfg.bind_host), val);
+            } else if (strcmp(arg, "--max-sync-ms") == 0 && dv_parse_double(val, &dv) && dv > 0.0) {
+                max_sync_ms = dv;
+                trk_cfg.max_pair_skew_ms = dv;
+            } else if (strcmp(arg, "--max-frames") == 0 && dv_parse_int(val, &iv) && iv >= 0) {
+                max_frames = (uint64_t)iv;
+            } else if (strcmp(arg, "--target") == 0 && dv_parse_int(val, &iv) && iv >= 0 && iv <= 9) {
+                trk_cfg.initial_target_id = (uint8_t)iv;
+            } else if (strcmp(arg, "--rt-prio") == 0 && dv_parse_int(val, &iv) && iv >= 0 && iv <= 99) {
+                rt_prio = iv;
+            } else {
+                fprintf(stderr, "[dualvisiond] invalid option or value: %s %s\n", arg, val);
+                return 2;
+            }
+        }
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = dv_on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    if (rt_prio > 0) {
+#ifdef __linux__
+        struct sched_param sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.sched_priority = rt_prio;
+        if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0) {
+            fprintf(stderr, "[dualvisiond] warn: SCHED_FIFO prio %d failed (%s); continuing normally\n",
+                    rt_prio, strerror(errno));
+        }
+#else
+        fprintf(stderr, "[dualvisiond] warn: --rt-prio %d ignored on non-Linux host\n", rt_prio);
+#endif
+    }
+
+    dv_target_mailbox_t mailbox;
+    pthread_mutex_init(&mailbox.mu, NULL);
+    mailbox.dirty = false;
+    mailbox.target_id = trk_cfg.initial_target_id;
+    http_cfg.on_target_change = dv_on_http_target_change;
+    http_cfg.user_ctx = &mailbox;
+
+    dv_stereo_cam_t *stereo = NULL;
+    const dv_detector_ops_t *det_ops = NULL;
+    void *det_ctx = NULL;
+    dv_tracker_t *tracker = NULL;
+    dv_stm32_uart_t *uart = NULL;
+    dv_http_server_t *http = NULL;
+    uint8_t *preview0 = (uint8_t *)malloc((size_t)DV_PREVIEW_W * (size_t)DV_PREVIEW_H * 3u);
+    uint8_t *preview1 = (uint8_t *)malloc((size_t)DV_PREVIEW_W * (size_t)DV_PREVIEW_H * 3u);
+    int exit_code = 0;
+
+    if (!preview0 || !preview1) {
+        fprintf(stderr, "[dualvisiond] out of memory allocating preview buffers\n");
+        exit_code = 1;
+        goto cleanup;
+    }
+
+    if (!mock_mode) {
+        stereo = dv_stereo_open(&cam0_cfg, &cam1_cfg, max_sync_ms);
+        if (!stereo) {
+            fprintf(stderr, "[dualvisiond] failed to open stereo V4L2 cameras (%s, %s)\n",
+                    cam0_cfg.video_dev, cam1_cfg.video_dev);
+            exit_code = 3;
+            goto cleanup;
+        }
+
+        det_ops = dv_rknn_detector_ops();
+        if (!det_ops || !det_ops->init || det_ops->init(&det_ctx, &det_cfg) != 0) {
+            fprintf(stderr, "[dualvisiond] failed to initialize RKNN detector\n");
+            exit_code = 4;
+            goto cleanup;
+        }
+        if (det_ops->self_check) {
+            char err_buf[256];
+            err_buf[0] = '\0';
+            if (det_ops->self_check(det_ctx, err_buf, sizeof(err_buf)) != 0) {
+                fprintf(stderr, "[dualvisiond] detector self_check failed: %s\n", err_buf);
+                exit_code = 4;
+                goto cleanup;
+            }
+        }
+    }
+
+    tracker = dv_tracker_create(&trk_cfg);
+    if (!tracker && !mock_mode) {
+        fprintf(stderr, "[dualvisiond] failed to create tracker (calib=%s)\n",
+                trk_cfg.calib_dvsc_path);
+        exit_code = 5;
+        goto cleanup;
+    }
+    if (tracker && trk_cfg.skull_json_path[0] != '\0') {
+        if (!dv_tracker_load_skull_json(tracker, trk_cfg.skull_json_path, trk_cfg.profile_name)) {
+            fprintf(stderr, "[dualvisiond] warn: failed to load skull template %s\n",
+                    trk_cfg.skull_json_path);
+        }
+    }
+
+    if (uart_path[0] != '\0') {
+        uart = dv_stm32_open(uart_path, uart_baud);
+        if (!uart) {
+            fprintf(stderr, "[dualvisiond] warn: failed to open STM32 UART %s @ %d; continuing without UART\n",
+                    uart_path, uart_baud);
+        }
+    }
+
+    http = dv_http_start(&http_cfg);
+    if (!http) {
+        fprintf(stderr, "[dualvisiond] failed to start HTTP server on %s:%d\n",
+                http_cfg.bind_host, http_cfg.port);
+        exit_code = 6;
+        goto cleanup;
+    }
+
+    printf("============================================================\n");
+    printf(" dualvisiond (RV1126B Standalone C99 Daemon)\n");
+    printf(" mode    : %s\n", mock_mode ? "MOCK (30fps synthetic)" : "HARDWARE (V4L2 + RKNN)");
+    printf(" cam0    : %s (subdev=%s flip=%d exp=%d gain=%d)\n",
+           cam0_cfg.video_dev, cam0_cfg.subdev, cam0_cfg.flip_180, cam0_cfg.exposure, cam0_cfg.gain);
+    printf(" cam1    : %s (subdev=%s flip=%d exp=%d gain=%d vblank=%d)\n",
+           cam1_cfg.video_dev, cam1_cfg.subdev, cam1_cfg.flip_180, cam1_cfg.exposure,
+           cam1_cfg.gain, cam1_cfg.vertical_blanking);
+    printf(" calib   : %s (tracker=%s)\n", trk_cfg.calib_dvsc_path, tracker ? "ready" : "mock-fallback");
+    printf(" uart    : %s\n", uart ? uart_path : "disabled");
+    printf(" thin-ui : http://%s:%d/\n", http_cfg.bind_host, dv_http_bound_port(http));
+    printf("============================================================\n");
+    fflush(stdout);
+
+    uint64_t frame_count = 0;
+    uint64_t last_loop_us = dv_now_us();
+    uint64_t last_log_us = last_loop_us;
+    uint64_t win_frames = 0;
+    uint64_t win_det_skips = 0;
+    double ema_fps = 0.0;
+    uint8_t active_target_id = trk_cfg.initial_target_id;
+
+    while (!g_stop && (max_frames == 0 || frame_count < max_frames)) {
+        uint64_t t_loop_start = dv_now_us();
+
+        pthread_mutex_lock(&mailbox.mu);
+        if (mailbox.dirty) {
+            active_target_id = mailbox.target_id;
+            mailbox.dirty = false;
+            if (tracker) {
+                dv_tracker_set_target(tracker, active_target_id);
+            }
+        }
+        pthread_mutex_unlock(&mailbox.mu);
+
+        dv_stage_timing_t timing;
+        memset(&timing, 0, sizeof(timing));
+        dv_status_snapshot_t snap;
+        memset(&snap, 0, sizeof(snap));
+        uint8_t gb01_frame[GB01_FRAME_BYTES];
+        memset(gb01_frame, 0, sizeof(gb01_frame));
+        bool have_gb01 = false;
+
+        if (mock_mode) {
+            uint64_t target_period_us = UINT64_C(33333);
+            uint64_t elapsed = t_loop_start - last_loop_us;
+            if (frame_count > 0 && elapsed < target_period_us) {
+                dv_sleep_us(target_period_us - elapsed);
+            }
+            uint64_t t_cap_end = dv_now_us();
+            timing.capture_ms = (double)(t_cap_end - t_loop_start) / 1000.0;
+            last_loop_us = t_cap_end;
+
+            double phase = (double)frame_count * 0.08;
+            bool used_det = (frame_count % 15u) == 0u;
+            dv_view_landmarks_t lm0, lm1;
+            dv_fill_mock_landmarks(&lm0, 1280, 720, phase, -10.0, used_det, t_cap_end);
+            dv_fill_mock_landmarks(&lm1, 1280, 720, phase,  10.0, used_det, t_cap_end);
+            timing.cam0_infer_ms = used_det ? 8.5 : 3.2;
+            timing.cam1_infer_ms = used_det ? 8.4 : 3.1;
+
+            uint64_t t_n25_start = dv_now_us();
+            if (tracker) {
+                dv_tracker_step(tracker, &lm0, &lm1, t_n25_start, 0.9, "mock_detector",
+                                &timing, &snap, gb01_frame);
+                have_gb01 = true;
+            } else {
+                double inst_fps = 30.0;
+                ema_fps = (ema_fps <= 0.0) ? inst_fps : (0.85 * ema_fps + 0.15 * inst_fps);
+                timing.nir25_ms = 0.25;
+                timing.loop_total_ms = timing.capture_ms + timing.cam0_infer_ms +
+                                       timing.cam1_infer_ms + timing.nir25_ms;
+                dv_fill_mock_snapshot(&snap, &lm0, &lm1, frame_count + 1u, t_n25_start,
+                                      active_target_id, phase, trk_cfg.profile_name,
+                                      &timing, ema_fps);
+            }
+            uint64_t t_n25_end = dv_now_us();
+            if (tracker) {
+                snap.timing.nir25_ms = (double)(t_n25_end - t_n25_start) / 1000.0;
+            }
+
+            if (uart && have_gb01) {
+                uint64_t t_g0 = dv_now_us();
+                (void)dv_stm32_send_gb01(uart, gb01_frame);
+                snap.timing.gimbal_ms = (double)(dv_now_us() - t_g0) / 1000.0;
+            }
+
+            dv_http_publish_status(http, &snap);
+
+            if (dv_http_preview_requested(http, t_n25_end)) {
+                dv_render_mock_preview(preview0, DV_PREVIEW_W, DV_PREVIEW_H, 0, frame_count + 1u);
+                dv_render_mock_preview(preview1, DV_PREVIEW_W, DV_PREVIEW_H, 1, frame_count + 1u);
+                dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, frame_count + 1u);
+                dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, frame_count + 1u);
+            }
+        } else {
+            dv_stereo_pair_t pair;
+            memset(&pair, 0, sizeof(pair));
+            int pr = dv_stereo_poll_pair(stereo, 100, &pair);
+            if (pr == 0) {
+                continue;
+            }
+            if (pr < 0) {
+                fprintf(stderr, "[dualvisiond] fatal V4L2 poll error; stopping\n");
+                exit_code = 7;
+                break;
+            }
+            uint64_t t_cap_end = dv_now_us();
+            timing.capture_ms = (double)(t_cap_end - t_loop_start) / 1000.0;
+
+            dv_roi_box_t hint0, hint1;
+            bool force0 = false, force1 = false;
+            dv_tracker_next_hints(tracker, t_cap_end, &hint0, &force0, &hint1, &force1);
+
+            dv_view_landmarks_t lm0, lm1;
+            dv_detect_timing_t dt0, dt1;
+            memset(&lm0, 0, sizeof(lm0));
+            memset(&lm1, 0, sizeof(lm1));
+            memset(&dt0, 0, sizeof(dt0));
+            memset(&dt1, 0, sizeof(dt1));
+
+            uint64_t t_c0_start = dv_now_us();
+            (void)det_ops->detect_raw10(det_ctx, &pair.cam0, &hint0, force0, &lm0, &dt0);
+            uint64_t t_c0_end = dv_now_us();
+            timing.cam0_infer_ms = (double)(t_c0_end - t_c0_start) / 1000.0;
+
+            uint64_t t_c1_start = t_c0_end;
+            (void)det_ops->detect_raw10(det_ctx, &pair.cam1, &hint1, force1, &lm1, &dt1);
+            uint64_t t_c1_end = dv_now_us();
+            timing.cam1_infer_ms = (double)(t_c1_end - t_c1_start) / 1000.0;
+
+            uint64_t t_n25_start = t_c1_end;
+            dv_tracker_step(tracker, &lm0, &lm1, t_n25_start, pair.sync_delta_ms,
+                            det_ops->name ? det_ops->name : "rknn",
+                            &timing, &snap, gb01_frame);
+            uint64_t t_n25_end = dv_now_us();
+            snap.timing.nir25_ms = (double)(t_n25_end - t_n25_start) / 1000.0;
+
+            if (uart) {
+                uint64_t t_g0 = dv_now_us();
+                (void)dv_stm32_send_gb01(uart, gb01_frame);
+                snap.timing.gimbal_ms = (double)(dv_now_us() - t_g0) / 1000.0;
+            }
+
+            uint64_t t_done = dv_now_us();
+            snap.timing.loop_total_ms = (double)(t_done - t_loop_start) / 1000.0;
+            if (last_loop_us > 0 && t_done > last_loop_us) {
+                double inst_fps = 1000000.0 / (double)(t_done - last_loop_us);
+                ema_fps = (ema_fps <= 0.0) ? inst_fps : (0.85 * ema_fps + 0.15 * inst_fps);
+                if (snap.fps <= 0.0 || !isfinite(snap.fps)) {
+                    snap.fps = ema_fps;
+                }
+            }
+            last_loop_us = t_done;
+
+            dv_http_publish_status(http, &snap);
+
+            if (dv_http_preview_requested(http, t_done)) {
+                if (dv_raw10_extract_preview_rgb(&pair.cam0, DV_PREVIEW_W, DV_PREVIEW_H, preview0) == 0) {
+                    dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, pair.pair_seq);
+                }
+                if (dv_raw10_extract_preview_rgb(&pair.cam1, DV_PREVIEW_W, DV_PREVIEW_H, preview1) == 0) {
+                    dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, pair.pair_seq);
+                }
+            }
+        }
+
+        ++frame_count;
+        ++win_frames;
+        if (!snap.cam0_used_det && !snap.cam1_used_det) {
+            ++win_det_skips;
+        }
+
+        uint64_t now_us = dv_now_us();
+        if (now_us - last_log_us >= UINT64_C(1000000)) {
+            double det_skip_pct = win_frames ? (100.0 * (double)win_det_skips / (double)win_frames) : 0.0;
+            double rmse = (snap.nir25.safety.reproj_valid && isfinite(snap.nir25.safety.reproj_rmse_px))
+                          ? snap.nir25.safety.reproj_rmse_px : -1.0;
+            printf("[dualvisiond] seq=%" PRIu64 " fps=%.1f sync_ms=%.2f state=%s rmse=%.2f cutoff=%s "
+                   "cam0_ms=%.2f cam1_ms=%.2f nir25_ms=%.2f det_skip=%.0f%%\n",
+                   snap.seq, snap.fps, snap.sync_delta_ms, dv_state_str(snap.track_state),
+                   rmse, snap.nir25.safety.cutoff_laser ? "YES" : "NO",
+                   snap.timing.cam0_infer_ms, snap.timing.cam1_infer_ms,
+                   snap.timing.nir25_ms, det_skip_pct);
+            fflush(stdout);
+            last_log_us = now_us;
+            win_frames = 0;
+            win_det_skips = 0;
+        }
+    }
+
+cleanup:
+    dv_http_stop(http);
+    dv_stm32_close(uart);
+    dv_tracker_destroy(tracker);
+    if (det_ops && det_ops->destroy && det_ctx) {
+        det_ops->destroy(det_ctx);
+    }
+    dv_stereo_close(stereo);
+    free(preview0);
+    free(preview1);
+    pthread_mutex_destroy(&mailbox.mu);
+    return exit_code;
+}
