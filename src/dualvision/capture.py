@@ -851,6 +851,7 @@ class RV1126BAdbFrameSource(FrameSource):
                     cam0.update(parsed0)
                     if (parsed0["width"], parsed0["height"], parsed0["pixelformat"]) == (3840, 2160, "RG10"):
                         cam0["sensor_id"] = "cam0_gc8613"
+                        cam0["flip"] = "none"
                     elif (parsed0["width"], parsed0["height"], parsed0["pixelformat"]) != (
                         CAM0_DEFAULTS["width"], CAM0_DEFAULTS["height"], CAM0_DEFAULTS["pixelformat"]
                     ):
@@ -1005,10 +1006,15 @@ class RV1126BAdbFrameSource(FrameSource):
 
             bl0 = estimate_raw10_black_level(raw10_0, self.cam0_black_level)
             bl1 = estimate_raw10_black_level(raw10_1, self.cam1_black_level)
+            eff_cam0_flip = (
+                cam0_spec["flip"]
+                if (cam0_spec.get("sensor_id") == "cam0_gc8613" and self.cam0_flip == CAM0_DEFAULTS["flip"])
+                else self.cam0_flip
+            )
             bgr0 = demosaic_and_normalize_raw10(
                 raw10_0,
                 pixelformat=cam0_spec["pixelformat"],
-                flip=self.cam0_flip,
+                flip=eff_cam0_flip,
                 auto_wb=self.auto_wb,
                 gamma=self.gamma,
                 auto_exposure=self.auto_exposure,
@@ -1036,7 +1042,7 @@ class RV1126BAdbFrameSource(FrameSource):
                     "raw10_max": int(raw10_0.max()),
                     "raw10_mean": float(raw10_0.mean()),
                     "black_level": float(bl0),
-                    "flip": self.cam0_flip,
+                    "flip": eff_cam0_flip,
                 },
             )
             cam1_frame = CameraFrame(

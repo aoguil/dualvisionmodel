@@ -1427,8 +1427,13 @@ class StudioSession:
                                     return bytes(buf)
 
                                 tcp_port = 18765
+                                cam_meta = self.get_camera_names(probe=True)
+                                flip0_arg = 0 if (
+                                    str(cam_meta.get("cam0_detected") or "").upper() == "GC8613"
+                                    or cam_meta.get("cam0_native_size") == [3840, 2160]
+                                ) else 1
                                 proc = subprocess.Popen(
-                                    [*base, f"{shlex.quote(remote_bin)} 15 {tcp_port} 4 1 1 DVL3"],
+                                    [*base, f"{shlex.quote(remote_bin)} 15 {tcp_port} 4 {flip0_arg} 1 DVL3"],
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE,
                                 )
