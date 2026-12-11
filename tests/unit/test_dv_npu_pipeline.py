@@ -1,0 +1,560 @@
+"""Offline RAW10 geometry and RKNN ABI tests. No models or board access required."""
+
+import ctypes as C
+from itertools import product
+from pathlib import Path
+import subprocess
+
+import cv2
+import numpy as np
+import pytest
+
+from dualvision.nir25_live import FACE_INDICES, _glare
+
+
+ROOT = Path(__file__).resolve().parents[2]
+EDGE = ROOT / "edge" / "dualvisiond"
+FLAGS = ["-std=c99", "-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"]
+SOURCES = [EDGE / "raw10_roi.c", EDGE / "rknn_detector.c"]
+U8 = C.POINTER(C.c_uint8)
+FLOAT = C.POINTER(C.c_float)
+PHASES = ("RG", "BG", "GB", "GR")
+PATTERNS = np.array([[[0, 1], [1, 2]], [[2, 1], [1, 0]],
+                     [[1, 2], [0, 1]], [[1, 0], [2, 1]]])
+
+
+class Raw(C.Structure):
+    _fields_ = [
+        ("data", U8), ("data_bytes", C.c_size_t),
+        ("width", C.c_int), ("height", C.c_int), ("stride", C.c_int),
+        ("phase", C.c_int), ("flip", C.c_int),
+        ("timestamp", C.c_uint64), ("seq", C.c_uint32),
+    ]
+
+
+class RGB(C.Structure):
+    _fields_ = [
+        ("data", U8), ("width", C.c_int), ("height", C.c_int),
+        ("timestamp", C.c_uint64), ("seq", C.c_uint32),
+    ]
+
+
+class ROI(C.Structure):
+    _fields_ = [("valid", C.c_bool), ("cx", C.c_float), ("cy", C.c_float),
+                ("size", C.c_float), ("angle", C.c_float)]
+
+
+class Face(C.Structure):
+    _fields_ = [(name, C.c_float) for name in ("x1", "y1", "x2", "y2", "score")] + [
+        ("kps", (C.c_float * 2) * 5)
+    ]
+
+
+class Landmarks(C.Structure):
+    _fields_ = [
+        ("face_ok", C.c_bool), ("full", C.c_bool), ("score", C.c_float),
+        ("used_roi", ROI), ("next_roi", ROI), ("points", (C.c_double * 2) * 25),
+        ("confidence", C.c_double * 25), ("glare", C.c_double * 25),
+        ("width", C.c_int), ("height", C.c_int), ("timestamp", C.c_uint64),
+    ]
+
+
+class Config(C.Structure):
+    _fields_ = [
+        ("det_model", C.c_char * 256), ("mesh_model", C.c_char * 256),
+        ("library", C.c_char * 256), ("score", C.c_float), ("nms", C.c_float),
+        ("flag", C.c_float), ("fp16", C.c_bool), ("gray", C.c_bool),
+    ]
+
+
+class Ops(C.Structure):
+    _fields_ = [
+        ("name", C.c_char_p),
+        ("init", C.CFUNCTYPE(C.c_int, C.POINTER(C.c_void_p), C.POINTER(Config))),
+        ("destroy", C.CFUNCTYPE(None, C.c_void_p)),
+        ("self_check", C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_char_p, C.c_size_t)),
+        *[(name, C.CFUNCTYPE(C.c_int, C.c_void_p, C.POINTER(view), C.POINTER(ROI),
+                            C.c_bool, C.POINTER(Landmarks), C.c_void_p))
+          for name, view in (("raw", Raw), ("rgb", RGB))],
+    ]
+
+
+def compile_clean(command):
+    result = subprocess.run([str(arg) for arg in command], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not result.stderr, result.stderr
+
+
+@pytest.fixture(scope="module")
+def pipeline(tmp_path_factory):
+    lib = tmp_path_factory.mktemp("npu") / "pipeline.so"
+    compile_clean(["clang", *FLAGS, *SOURCES, "-lm", "-o", lib])
+    api = C.CDLL(str(lib))
+    signatures = {
+        "dv_raw10_build_fp16_norm_lut": (None, C.POINTER(C.c_uint16)),
+        "dv_raw10_extract_roi_rgb": (C.c_int, C.POINTER(Raw), C.POINTER(ROI), C.c_int, U8),
+        "dv_raw10_extract_preview_rgb": (C.c_int, C.POINTER(Raw), C.c_int, C.c_int, U8),
+        "dv_raw10_extract_gray_letterbox": (
+            C.c_int, C.POINTER(Raw), C.c_int, C.c_uint8, U8, FLOAT,
+            C.POINTER(C.c_int), C.POINTER(C.c_int),
+        ),
+        "dv_raw10_point_glare_weight": (C.c_double, C.POINTER(Raw), C.c_double, C.c_double),
+        "dv_rgb_point_glare_weight": (C.c_double, C.POINTER(RGB), C.c_double, C.c_double),
+        "dv_retinaface_decode_and_nms": (
+            C.c_int, FLOAT, FLOAT, FLOAT, C.c_int, C.c_int, C.c_float,
+            C.c_int, C.c_int, C.c_float, C.c_float, C.POINTER(Face), C.c_int,
+        ),
+        "dv_rknn_detector_ops": (C.POINTER(Ops),),
+    }
+    for name, (result, *args) in signatures.items():
+        fn = getattr(api, name)
+        fn.restype = result
+        fn.argtypes = args
+    return api
+
+
+def test_armv7_compiles_without_warnings(tmp_path):
+    lib = tmp_path / "pipeline-arm.so"
+    compile_clean(["zig", "cc", "-target", "arm-linux-gnueabihf.2.31",
+                   "-mcpu=cortex_a53+neon+vfp4", *FLAGS, *SOURCES, "-lm", "-ldl", "-o", lib])
+    elf = lib.read_bytes()
+    assert elf[:6] == b"\x7fELF\x01\x01"
+    assert int.from_bytes(elf[18:20], "little") == 40  # EM_ARM
+
+
+def test_fp16_lut_is_bit_exact(pipeline):
+    result = (C.c_uint16 * 256)()
+    pipeline.dv_raw10_build_fp16_norm_lut(result)
+    reference = np.float16(np.arange(256, dtype=np.float32) / 127.5 - 1.0).view(np.uint16)
+    assert np.max(np.abs(np.array(result, dtype=np.int32) - reference)) == 0
+
+
+def pack(mosaic, phase, flip=0):
+    h, w = mosaic.shape
+    y, x = np.indices((h, w))
+    # Include nonzero low bits and row padding to detect wrong unpacking.
+    samples = (mosaic.astype(np.uint16) << 2) + (x + 2*y) % 4
+    groups = np.pad(samples, ((0, 0), (0, -w % 4))).reshape(h, -1, 4)
+    packed = np.full((h, groups.shape[1] * 5 + 7), 0xdf, dtype=np.uint8)
+    blocks = packed[:, :-7].reshape(h, -1, 5)
+    blocks[:, :, :4] = groups >> 2
+    blocks[:, :, 4] = np.sum((groups & 3) << (2*np.arange(4)), axis=2)
+    raw = Raw(packed.ctypes.data_as(U8), packed.nbytes, w, h, packed.shape[1],
+              phase, flip, 867, 4)
+    raw.owner = packed
+    return raw
+
+
+def demosaic_reference(mosaic, phase):
+    """Channel masks convolved with the bilinear Bayer kernels."""
+    h, w = mosaic.shape
+    y, x = np.indices((h, w))
+    channels = PATTERNS[phase, y % 2, x % 2]
+    kernels = [
+        np.outer([1, 2, 1], [1, 2, 1]),
+        np.array([[0, 1, 0], [1, 4, 1], [0, 1, 0]]),
+    ]
+    rgb = []
+    for channel in range(3):
+        mask = (channels == channel).astype(np.float32)
+        kernel = kernels[channel == 1].astype(np.float32)
+        num = cv2.filter2D(mask * mosaic, -1, kernel, borderType=cv2.BORDER_REFLECT_101)
+        den = cv2.filter2D(mask, -1, kernel, borderType=cv2.BORDER_REFLECT_101)
+        rgb.append(np.floor(num / den + 0.5).astype(np.uint8))
+    return np.stack(rgb, axis=-1)
+
+
+def bilinear_reference(image, x, y, border=128):
+    h, w = image.shape[:2]
+    xi, yi = np.floor(x).astype(int), np.floor(y).astype(int)
+    fx, fy = x - xi, y - yi
+    result = np.zeros((*x.shape, image.shape[-1]))
+    for dx, dy in product(range(2), repeat=2):
+        ix, iy = xi + dx, yi + dy
+        pixels = image[iy.clip(0, h - 1), ix.clip(0, w - 1)]
+        valid = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+        weights = (fx if dx else 1-fx) * (fy if dy else 1-fy)
+        result += np.where(valid[..., None], pixels, border) * weights[..., None]
+    return np.floor(result + 0.5).astype(np.uint8)
+
+
+def inverse_roi(roi, x, y, size):
+    cos, sin = np.cos(float(roi.angle)), np.sin(float(roi.angle))
+    u, v = (x / (size - 1) - 0.5) * roi.size, (y / (size - 1) - 0.5) * roi.size
+    return roi.cx + u*cos - v*sin, roi.cy + u*sin + v*cos
+
+
+@pytest.mark.parametrize("phase", range(4), ids=PHASES)
+@pytest.mark.parametrize("flip", [0, 1])
+def test_raw10_bayer_crop_letterbox_and_preview(pipeline, phase, flip):
+    mosaic = np.random.default_rng(57).integers(0, 256, (23, 38), dtype=np.uint8)
+    raw = pack(mosaic, phase, flip)
+    rgb = demosaic_reference(mosaic, phase)
+    if flip:
+        rgb = rgb[::-1, ::-1]
+
+    crop = np.empty((19, 19, 3), dtype=np.uint8)
+    y, x = np.indices(crop.shape[:2])
+    for angle in (0, 0.33, -0.71):
+        roi = ROI(True, 8.7, 11.2, 22.35, angle)
+        assert pipeline.dv_raw10_extract_roi_rgb(raw, roi, 19, crop.ctypes.data_as(U8)) == 0
+        u, v = inverse_roi(roi, x, y, 19)
+        np.testing.assert_array_equal(crop, bilinear_reference(rgb, u, v))
+
+    n = 17
+    scale, dx, dy = C.c_float(), C.c_int(), C.c_int()
+    canvas = np.empty((n, n, 3), dtype=np.uint8)
+    assert pipeline.dv_raw10_extract_gray_letterbox(
+        raw, n, 114, canvas.ctypes.data_as(U8), C.byref(scale), C.byref(dx), C.byref(dy)
+    ) == 0
+    h, w = mosaic.shape
+    s = min(n / w, n / h)
+    nw, nh = int(w*s), int(h*s)
+    px, py = (n-nw)//2, (n-nh)//2
+    assert (scale.value, dx.value, dy.value) == (np.float32(s), px, py)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    expected = np.full_like(canvas, 114)
+    expected[py:py+nh, px:px+nw] = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_LINEAR_EXACT)[..., None]
+    np.testing.assert_allclose(canvas.astype(int), expected, atol=1, rtol=0)
+
+    preview = np.empty((nh, nw, 3), dtype=np.uint8)
+    assert pipeline.dv_raw10_extract_preview_rgb(raw, nw, nh, preview.ctypes.data_as(U8)) == 0
+    expected_preview = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR_EXACT)
+    np.testing.assert_allclose(preview.astype(int), expected_preview, atol=1, rtol=0)
+
+
+@pytest.mark.parametrize("width", [960, 961])
+@pytest.mark.parametrize("color", [(155, 150, 110), (255, 255, 255), (245, 185, 150), (254, 233, 220)])
+def test_glare_parity(pipeline, width, color):
+    phase = 3
+    y, x = np.indices((13, width))
+    channels = PATTERNS[phase, y % 2, x % 2]
+    mosaic = np.array(color, dtype=np.uint8)[channels]
+    raw = pack(mosaic, phase, 1)
+    image = np.ascontiguousarray(demosaic_reference(mosaic, phase)[::-1, ::-1])
+    rgb = RGB(image.ctypes.data_as(U8), width, 13, 0, 0)
+    points = np.array([[1.5, 2.5], [width-0.125, 12.8], [1, 4], [-.1, 0], [np.nan, 2]])
+    weights = _glare(image[:, :, ::-1], points, np.ones(len(points)))
+    for (u, v), expected in zip(points, weights):
+        assert pipeline.dv_raw10_point_glare_weight(raw, u, v) == expected
+        assert pipeline.dv_rgb_point_glare_weight(rgb, u, v) == expected
+
+
+def test_glare_patch_radius_and_fraction(pipeline):
+    for width in (960, 961):
+        pixels = np.full((13, width, 3), 225, dtype=np.uint8)
+        rgb = RGB(pixels.ctypes.data_as(U8), width, 13, 0, 0)
+        points = np.array([[8.5, 6]])
+        pixels[6, 11] = (250, 180, 180)
+        assert pipeline.dv_rgb_point_glare_weight(rgb, *points[0]) == (1 if width == 960 else 0)
+        pixels[6, 11] = 225
+        pixels[5:8, 7:9, 0] = 255
+        expected = _glare(pixels[:, :, ::-1], points, np.ones(1))[0]
+        assert pipeline.dv_rgb_point_glare_weight(rgb, *points[0]) == expected
+
+
+def retinaface_reference(loc, conf, landm, width, height, scale, dx, dy):
+    # Zoo RetinaFace prior order, box_decode, landm_decode, and inclusive NMS.
+    priors = np.array([
+        ((x + .5)*step/320, (y + .5)*step/320, size/320, size/320)
+        for step, sizes in zip((8, 16, 32), ((16, 32), (64, 128), (256, 512)))
+        for y, x in product(range(320//step), repeat=2)
+        for size in sizes
+    ], dtype=np.float32)
+    center = priors[:, :2] + loc[:, :2] * .1 * priors[:, 2:]
+    box_size = priors[:, 2:] * np.exp(loc[:, 2:] * .2)
+    boxes = np.column_stack((center - box_size/2, center + box_size/2)) * 320
+    kps = (priors[:, None, :2] + landm.reshape(-1, 5, 2) * .1 * priors[:, None, 2:]) * 320
+    boxes = np.clip((boxes - [dx, dy, dx, dy]) / scale, 0, [width-1, height-1]*2)
+    kps = np.clip((kps - [dx, dy]) / scale, 0, [width-1, height-1])
+    scores = conf[:, 1].copy()
+    if np.any((conf < 0) | (conf > 1)):
+        scores = 1 / (1 + np.exp(conf[:, 0] - conf[:, 1]))
+    order = np.flatnonzero(scores > .45)
+    order = order[np.argsort(scores[order])[::-1]]
+    keep = []
+    area = np.prod(boxes[:, 2:] - boxes[:, :2] + 1, axis=1)
+    while order.size:
+        idx, others = order[0], order[1:]
+        keep.append(idx)
+        tl = np.maximum(boxes[idx, :2], boxes[others, :2])
+        br = np.minimum(boxes[idx, 2:], boxes[others, 2:])
+        inter = np.prod(np.maximum(0, br-tl+1), axis=1)
+        order = others[inter / (area[idx] + area[others] - inter) <= .4]
+    return [(boxes[i], kps[i], scores[i]) for i in keep]
+
+
+@pytest.mark.parametrize("logits", [False, True], ids=["probabilities", "logits"])
+def test_decode_and_nms_anchor_levels(pipeline, logits):
+    loc = np.zeros((4200, 4), dtype=np.float32)
+    conf = np.zeros((4200, 2), dtype=np.float32)
+    landm = np.zeros((4200, 10), dtype=np.float32)
+    # Overlapping anchors at one cell (32px vs inflated 16px), a partially
+    # clipped candidate, and one face at each coarser pyramid level.
+    high = [2*(19*40+17), 2*(19*40+17)+1, 2*(36*40+4), 3200+2*(8*20+10), 4080]
+    conf[high] = [(0, .98), (.09, .91), (.2, .8), (.3, .7), (.4, .6)]
+    if logits:
+        conf[:, 0] = 2
+        conf[:, 1] = np.log(np.maximum(conf[:, 1], 1e-4) / (1 - conf[:, 1])) + 2
+    loc[high[0], 2:] = np.log(2)/.2
+    loc[high[2:]] = [0.2, -0.1, -0.4, 0.3]
+    landm[high] = np.linspace(-2, 2, 10, dtype=np.float32)
+    ptr = [array.ctypes.data_as(FLOAT) for array in (loc, conf, landm)]
+    faces = (Face * 8)()
+    args = (3840, 2160, np.float32(320/3840), 0, 70)
+    expected = retinaface_reference(loc, conf, landm, *args)
+    count = pipeline.dv_retinaface_decode_and_nms(*ptr, *args, .45, .4, faces, len(faces))
+    assert count == len(expected) == 4
+    for face, (box, kps, score) in zip(faces, expected):
+        np.testing.assert_allclose([face.x1, face.y1, face.x2, face.y2], box, atol=9e-4, rtol=0)
+        np.testing.assert_allclose(np.array(face.kps), kps, atol=9e-4, rtol=0)
+        assert face.score == pytest.approx(score)
+    assert pipeline.dv_retinaface_decode_and_nms(*ptr, *args, .45, .4, faces, 2) == 2
+
+
+
+MOCK = r"""
+static float loc[4200][4], conf[4200][2], kps[4200][10];
+static float points[468][3], flag;
+static unsigned det_calls, mesh_calls, fp16_calls, lose_next, bad_next;
+static unsigned fp16_mismatch, uint8_mesh, pass_through;
+static unsigned active[3], acquired[3];
+
+void mock_mode(unsigned mode) {
+    fp16_mismatch = mode == 1;
+    uint8_mesh = mode == 2;
+}
+void mock_reset(void) { det_calls = mesh_calls = fp16_calls = 0; }
+void mock_drop(void) { lose_next = 1; }
+void mock_nan(void) { bad_next = 1; }
+unsigned mock_det_calls(void) { return det_calls; }
+unsigned mock_mesh_calls(void) { return mesh_calls; }
+unsigned mock_fp16_calls(void) { return fp16_calls; }
+
+int rknn_init(rknn_context *ctx, void *data, uint32_t size, uint32_t flags,
+              rknn_init_extend *ext) {
+    if (size != 1 || flags || ext)
+        return -1;
+    char id = *(const char *)data;
+    if (id != 'D' && id != 'M')
+        return -1;
+    *ctx = id == 'D' ? 1 : 2;
+    active[*ctx] = 1;
+    return 0;
+}
+
+int rknn_destroy(rknn_context ctx) {
+    if (!active[ctx] || acquired[ctx])
+        abort();
+    active[ctx] = 0;
+    return 0;
+}
+
+int rknn_query(rknn_context ctx, rknn_query_cmd cmd, void *data, uint32_t size) {
+    unsigned side = ctx == 1 ? 320 : 192;
+    if (!active[ctx])
+        return -1;
+    if (cmd == RKNN_QUERY_IN_OUT_NUM && size == sizeof(rknn_input_output_num)) {
+        *(rknn_input_output_num *)data = (rknn_input_output_num){1, ctx == 1 ? 3u : 2u};
+        return 0;
+    }
+    if (size != sizeof(rknn_tensor_attr))
+        return -1;
+    rknn_tensor_attr *a = data;
+    if (cmd == RKNN_QUERY_INPUT_ATTR && a->index == 0) {
+        a->n_dims = 4;
+        a->dims[0] = 1;
+        a->dims[1] = a->dims[2] = side;
+        a->dims[3] = 3;
+        a->fmt = RKNN_TENSOR_NHWC;
+        a->type = ctx == 1 || uint8_mesh ? RKNN_TENSOR_UINT8 : RKNN_TENSOR_FLOAT16;
+        a->n_elems = side * side * 3;
+        a->size_with_stride = a->size = a->n_elems * (a->type == RKNN_TENSOR_UINT8 ? 1 : 2);
+        return 0;
+    }
+    if (cmd != RKNN_QUERY_OUTPUT_ATTR || a->index >= (ctx == 1 ? 3u : 2u))
+        return -1;
+    /* Use reordered outputs to exercise mapping by queried attributes. */
+    static const unsigned det_cols[] = {10, 2, 4};
+    a->n_dims = 3;
+    a->dims[0] = 1;
+    a->dims[1] = ctx == 1 ? 4200 : (a->index ? 468 : 1);
+    a->dims[2] = ctx == 1 ? det_cols[a->index] : (a->index ? 3 : 1);
+    a->n_elems = a->dims[1] * a->dims[2];
+    a->size = a->n_elems * sizeof(float);
+    a->type = RKNN_TENSOR_FLOAT32;
+    return 0;
+}
+
+int rknn_inputs_set(rknn_context ctx, uint32_t count, rknn_input *input) {
+    unsigned side = ctx == 1 ? 320 : 192;
+    if (!active[ctx] || count != 1 || input->index || !input->buf ||
+        input->fmt != RKNN_TENSOR_NHWC || acquired[ctx])
+        return -1;
+    pass_through = input->pass_through;
+    if (pass_through) {
+        uint16_t first = *(const uint16_t *)input->buf;
+        if (ctx != 2 || uint8_mesh || input->type != RKNN_TENSOR_FLOAT16 ||
+            input->size != side * side * 6 || first != 0x1c04)
+            return -1;
+        ++fp16_calls;
+    } else if (input->type != RKNN_TENSOR_UINT8 || input->size != side * side * 3) {
+        return -1;
+    }
+    return 0;
+}
+
+int rknn_run(rknn_context ctx, rknn_run_extend *ext) {
+    if (ext)
+        return -1;
+    if (ctx == 1)
+        ++det_calls;
+    else
+        ++mesh_calls;
+    return 0;
+}
+
+int rknn_outputs_get(rknn_context ctx, uint32_t count, rknn_output *out, rknn_output_extend *ext) {
+    if (ext || count != (ctx == 1 ? 3u : 2u) || acquired[ctx])
+        return -1;
+    for (unsigned i = 0; i < count; ++i)
+        if (!out[i].want_float || out[i].index != i || out[i].is_prealloc)
+            return -1;
+    if (ctx == 1) {
+        const unsigned anchor = 2 * (19 * 40 + 18) + 1;
+        for (unsigned i = 0; i < 4200; ++i)
+            conf[i][0] = 1;
+        conf[anchor][0] = 0.03f;
+        conf[anchor][1] = 0.97f;
+        kps[anchor][0] = -2;
+        kps[anchor][2] = 2;
+        kps[anchor][3] = 1.5f;
+        out[0].buf = kps;
+        out[0].size = sizeof(kps);
+        out[1].buf = conf;
+        out[1].size = sizeof(conf);
+        out[2].buf = loc;
+        out[2].size = sizeof(loc);
+    } else {
+        for (unsigned i = 0; i < 468; ++i) {
+            points[i][0] = 48 + i % 47;
+            points[i][1] = 60 + i % 73;
+        }
+        flag = lose_next ? -10 : 4;
+        lose_next = 0;
+        if (bad_next) {
+            points[0][2] = NAN;
+            bad_next = 0;
+        } else {
+            points[0][2] = pass_through && fp16_mismatch ? 0.002f : 0;
+        }
+        out[0].buf = &flag;
+        out[0].size = sizeof(flag);
+        out[1].buf = points;
+        out[1].size = sizeof(points);
+    }
+    acquired[ctx] = 1;
+    return 0;
+}
+
+int rknn_outputs_release(rknn_context ctx, uint32_t count, rknn_output *out) {
+    if (!acquired[ctx] || !out || count != (ctx == 1 ? 3u : 2u))
+        return -1;
+    acquired[ctx] = 0;
+    return 0;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def mock_runtime(tmp_path_factory):
+    path = tmp_path_factory.mktemp("rknn")
+    src, lib = path / "mock.c", path / "mock.so"
+    probe = (ROOT / "edge" / "rv1126b_rknn_probe.c").read_text()
+    # The mock uses the ABI from the independent probe, including platform
+    # context width and tensor attribute alignment.
+    src.write_text(probe.split("static double now_ms", 1)[0] + MOCK)
+    compile_clean(["clang", *FLAGS, src, "-o", lib])
+    det, mesh = path / "det.rknn", path / "mesh.rknn"
+    det.write_bytes(b"D")
+    mesh.write_bytes(b"M")
+    return C.CDLL(str(lib)), Config(bytes(det), bytes(mesh), bytes(lib), .45, .4, .1, True, True)
+
+
+def check_mesh_landmarks(result, roi, score):
+    assert result.face_ok
+    assert result.score == pytest.approx(score)
+    indices = np.asarray(FACE_INDICES)
+    x, y = inverse_roi(roi, 48 + indices % 47, 60 + indices % 73, 192)
+    np.testing.assert_allclose(np.array(result.points)[:15], np.column_stack((x, y)), atol=1e-6, rtol=0)
+    np.testing.assert_allclose(result.confidence[:15], 1/(1+np.exp(-4)), atol=1e-7, rtol=0)
+    assert result.confidence[15:] == [0]*10
+    assert result.glare[:15] == [1]*15
+    assert result.next_roi.valid
+    all_indices = np.arange(468)
+    u, v = inverse_roi(roi, 48 + all_indices % 47, 60 + all_indices % 73, 192)
+    assert result.next_roi.cx == pytest.approx((max(u) + min(u)) / 2)
+    assert result.next_roi.cy == pytest.approx((max(v) + min(v)) / 2)
+    assert result.next_roi.size == pytest.approx(1.5 * max(np.ptp(u), np.ptp(v)))
+    assert result.next_roi.angle == pytest.approx(
+        np.arctan2(y[:2].mean()-y[2:4].mean(), x[:2].mean()-x[2:4].mean())
+    )
+
+
+@pytest.mark.parametrize("input_mode", ["rgb", "raw10-gray", "raw10-color"])
+@pytest.mark.parametrize("mock_mode", [0, 1, 2], ids=["fp16", "fp16-diff", "uint8"])
+def test_mock_rknn_pipeline(pipeline, mock_runtime, input_mode, mock_mode):
+    mock, cfg = mock_runtime
+    raw_mode = input_mode != "rgb"
+    cfg.gray = input_mode != "raw10-color"
+    mock.mock_mode(mock_mode)
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    try:
+        err = C.create_string_buffer(128)
+        mock.mock_reset()
+        assert ops.self_check(ctx, err, len(err)) == 0
+        assert mock.mock_det_calls() == 1
+        assert mock.mock_mesh_calls() == (1 if mock_mode == 2 else 2)
+        assert mock.mock_fp16_calls() == (mock_mode != 2)
+        if mock_mode:
+            assert b"FP16 pass-through disabled" in err.value
+        else:
+            assert err.value == b""
+        mock.mock_reset()
+
+        pixels = np.full((240, 320, 3), 128, dtype=np.uint8)
+        view = pack(pixels[:, :, 0], 2, 1) if raw_mode else RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 4)
+        detect = ops.raw if raw_mode else ops.rgb
+        result = Landmarks()
+        hint = ROI(True, 145.3, 127.8, 83.1, -0.58)
+        assert detect(ctx, view, hint, True, result, None) == 0
+        assert result.full and result.width == 320 and result.height == 240 and result.timestamp == 867
+        expected_roi = ROI(True, 148, 116, 48, np.arctan2(4.8, 12.8))
+        np.testing.assert_allclose(
+            [result.used_roi.cx, result.used_roi.cy, result.used_roi.size, result.used_roi.angle],
+            [expected_roi.cx, expected_roi.cy, expected_roi.size, expected_roi.angle], atol=2e-5, rtol=0,
+        )
+        check_mesh_landmarks(result, result.used_roi, .97)
+        assert (mock.mock_det_calls(), mock.mock_mesh_calls()) == (1, 1)
+
+        assert detect(ctx, view, hint, False, result, None) == 0
+        assert not result.full
+        check_mesh_landmarks(result, hint, 1/(1+np.exp(-4)))
+        assert (mock.mock_det_calls(), mock.mock_mesh_calls()) == (1, 2)
+
+        mock.mock_drop()
+        assert detect(ctx, view, hint, False, result, None) == 0
+        assert result.full
+        check_mesh_landmarks(result, result.used_roi, .97)
+        assert (mock.mock_det_calls(), mock.mock_mesh_calls()) == (2, 4)
+        assert mock.mock_fp16_calls() == (0 if mock_mode else 4)
+
+        mock.mock_nan()
+        assert detect(ctx, view, hint, False, result, None) == 0
+        assert not result.face_ok
+        assert not result.next_roi.valid
+        assert result.confidence[:] == [0]*25
+    finally:
+        ops.destroy(ctx)

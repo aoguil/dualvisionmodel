@@ -1,0 +1,597 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "detector_ops.h"
+
+#include <dlfcn.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* RKNN Toolkit2 v2.3.2 ABI, as used by rv1126b_rknn_probe.c. */
+#ifdef __arm__
+typedef uint32_t rknn_context;
+#else
+typedef uint64_t rknn_context;
+#endif
+
+typedef enum {
+    RKNN_QUERY_IN_OUT_NUM, RKNN_QUERY_INPUT_ATTR, RKNN_QUERY_OUTPUT_ATTR
+} rknn_query_cmd;
+typedef enum {
+    RKNN_TENSOR_FLOAT32, RKNN_TENSOR_FLOAT16, RKNN_TENSOR_INT8, RKNN_TENSOR_UINT8
+} rknn_tensor_type;
+typedef enum {
+    RKNN_TENSOR_NCHW, RKNN_TENSOR_NHWC
+} rknn_tensor_format;
+typedef enum {
+    RKNN_TENSOR_QNT_NONE, RKNN_TENSOR_QNT_DFP, RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC
+} rknn_tensor_qnt_type;
+
+typedef struct {
+    uint32_t n_input, n_output;
+} rknn_input_output_num;
+
+typedef struct {
+    uint32_t index, n_dims, dims[16];
+    char name[256];
+    uint32_t n_elems, size;
+    rknn_tensor_format fmt;
+    rknn_tensor_type type;
+    rknn_tensor_qnt_type qnt_type;
+    int8_t fl;
+    int32_t zp;
+    float scale;
+    uint32_t w_stride, size_with_stride;
+    uint8_t pass_through;
+    uint32_t h_stride;
+} rknn_tensor_attr;
+
+typedef struct {
+    uint32_t index;
+    void *buf;
+    uint32_t size;
+    uint8_t pass_through;
+    rknn_tensor_type type;
+    rknn_tensor_format fmt;
+} rknn_input;
+
+typedef struct {
+    uint8_t want_float, is_prealloc;
+    uint32_t index;
+    void *buf;
+    uint32_t size;
+} rknn_output;
+
+typedef struct _rknn_init_extend rknn_init_extend;
+typedef struct _rknn_run_extend rknn_run_extend;
+typedef struct _rknn_output_extend rknn_output_extend;
+
+enum { DET_SIZE = 320, MESH_SIZE = 192, MESH_POINTS = 468, MESH_BYTES = MESH_SIZE * MESH_SIZE * 3 };
+
+typedef struct {
+    rknn_context handle;
+    bool initialized;
+    uint32_t count;
+    uint32_t elements[3];
+    unsigned index[3]; /* Logical output slot -> runtime output index. */
+    bool supports_fp16;
+} model_t;
+
+typedef struct {
+    int (*init)(rknn_context *, void *, uint32_t, uint32_t, rknn_init_extend *);
+    int (*destroy)(rknn_context);
+    int (*query)(rknn_context, rknn_query_cmd, void *, uint32_t);
+    int (*inputs_set)(rknn_context, uint32_t, rknn_input *);
+    int (*run)(rknn_context, rknn_run_extend *);
+    int (*outputs_get)(rknn_context, uint32_t, rknn_output *, rknn_output_extend *);
+    int (*outputs_release)(rknn_context, uint32_t, rknn_output *);
+} api_t;
+
+typedef struct {
+    void *library;
+    api_t api;
+    model_t det, mesh;
+    dv_detector_cfg_t cfg;
+    bool use_fp16;
+    uint16_t lut[256];
+    uint8_t det_rgb[DET_SIZE * DET_SIZE * 3];
+    uint8_t mesh_rgb[MESH_BYTES];
+    uint16_t mesh_fp16[MESH_BYTES];
+} detector_t;
+
+typedef struct {
+    const dv_raw10_view_t *raw;
+    const dv_rgb_view_t *rgb;
+    int w, h;
+    uint64_t timestamp;
+} image_t;
+
+typedef struct {
+    float xyz[MESH_POINTS][3];
+    float logit;
+} mesh_result_t;
+
+static double now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+}
+
+static bool load_api(detector_t *ctx, const char *path) {
+    ctx->library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!ctx->library) {
+        fprintf(stderr, "RKNN: %s\n", dlerror());
+        return false;
+    }
+#define LOAD(member) \
+    do { \
+        void *symbol = dlsym(ctx->library, "rknn_" #member); \
+        if (!symbol) { \
+            fprintf(stderr, "RKNN: missing rknn_%s in %s\n", #member, path); \
+            return false; \
+        } \
+        memcpy(&ctx->api.member, &symbol, sizeof(ctx->api.member)); \
+    } while (0)
+    LOAD(init);
+    LOAD(destroy);
+    LOAD(query);
+    LOAD(inputs_set);
+    LOAD(run);
+    LOAD(outputs_get);
+    LOAD(outputs_release);
+#undef LOAD
+    return true;
+}
+
+static bool load_model(detector_t *ctx, model_t *model, const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    long bytes = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
+    if (bytes <= 0 || (unsigned long)bytes > UINT32_MAX || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return false;
+    }
+    void *data = malloc((size_t)bytes);
+    bool read_ok = data && fread(data, 1, (size_t)bytes, file) == (size_t)bytes;
+    fclose(file);
+    model->initialized = read_ok && ctx->api.init(&model->handle, data, (uint32_t)bytes, 0, NULL) == 0;
+    free(data);
+    return model->initialized;
+}
+
+static bool output_shape(const rknn_tensor_attr *a, unsigned rows, unsigned cols) {
+    if (a->n_dims == 0 || a->n_dims > 16 || a->n_elems != rows * cols)
+        return false;
+    unsigned dims[16], count = 0;
+    for (unsigned i = 0; i < a->n_dims; ++i)
+        if (a->dims[i] != 1)
+            dims[count++] = a->dims[i];
+    return (count == 0 && rows * cols == 1) ||
+           (count == 1 && dims[0] == rows * cols) ||
+           (count == 2 && dims[0] == rows && dims[1] == cols);
+}
+
+static bool query_model(detector_t *ctx, model_t *model, bool mesh) {
+    unsigned side = mesh ? MESH_SIZE : DET_SIZE;
+    unsigned rows = mesh ? MESH_POINTS : 4200;
+    unsigned columns[3] = {mesh ? 3u : 4u, 2, 10};
+    model->count = mesh ? 2 : 3;
+
+    rknn_input_output_num io = {0};
+    rknn_tensor_attr input = {0};
+    if (ctx->api.query(model->handle, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)) != 0 ||
+        io.n_input != 1 || io.n_output != model->count ||
+        ctx->api.query(model->handle, RKNN_QUERY_INPUT_ATTR, &input, sizeof(input)) != 0 ||
+        input.n_dims != 4 || input.dims[0] != 1 || input.n_elems != side * side * 3)
+        return false;
+    bool nhwc = input.fmt == RKNN_TENSOR_NHWC && input.dims[1] == side &&
+                input.dims[2] == side && input.dims[3] == 3;
+    bool nchw = input.fmt == RKNN_TENSOR_NCHW && input.dims[1] == 3 &&
+                input.dims[2] == side && input.dims[3] == side;
+    if (!nhwc && !nchw)
+        return false;
+    /* Pass-through has no layout or stride conversion. UINT8 can use the
+     * runtime's conversion for models with a different native input layout. */
+    model->supports_fp16 = mesh && nhwc && input.type == RKNN_TENSOR_FLOAT16 &&
+                          input.size == MESH_BYTES * 2 &&
+                          (!input.size_with_stride || input.size_with_stride == input.size);
+
+    for (unsigned i = 0; i < model->count; ++i) {
+        rknn_tensor_attr output = {.index = i};
+        if (ctx->api.query(model->handle, RKNN_QUERY_OUTPUT_ATTR, &output, sizeof(output)) != 0)
+            return false;
+        unsigned slot = 0;
+        for (; slot < model->count; ++slot) {
+            unsigned r = mesh && slot == 1 ? 1 : rows;
+            unsigned c = mesh && slot == 1 ? 1 : columns[slot];
+            if (output_shape(&output, r, c))
+                break;
+        }
+        if (slot == model->count || model->elements[slot])
+            return false;
+        model->index[slot] = i;
+        model->elements[slot] = output.n_elems;
+    }
+    return true;
+}
+
+static void detector_destroy(void *opaque) {
+    detector_t *ctx = opaque;
+    if (!ctx)
+        return;
+    if (ctx->mesh.initialized)
+        ctx->api.destroy(ctx->mesh.handle);
+    if (ctx->det.initialized)
+        ctx->api.destroy(ctx->det.handle);
+    if (ctx->library)
+        dlclose(ctx->library);
+    free(ctx);
+}
+
+static int detector_init(void **opaque, const dv_detector_cfg_t *cfg) {
+    if (!opaque)
+        return -1;
+    *opaque = NULL;
+    if (!cfg || !memchr(cfg->rknn_lib_path, 0, sizeof(cfg->rknn_lib_path)) ||
+        !memchr(cfg->det_model_path, 0, sizeof(cfg->det_model_path)) ||
+        !memchr(cfg->mesh_model_path, 0, sizeof(cfg->mesh_model_path)) ||
+        !isfinite(cfg->det_score_thresh) || !isfinite(cfg->det_nms_thresh) ||
+        !isfinite(cfg->mesh_flag_thresh))
+        return -1;
+    detector_t *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx)
+        return -1;
+    ctx->cfg = *cfg;
+    const char *lib = cfg->rknn_lib_path[0] ? cfg->rknn_lib_path : "/oem/usr/lib/librknnrt.so";
+    if (!load_api(ctx, lib) ||
+        !load_model(ctx, &ctx->det, cfg->det_model_path) || !query_model(ctx, &ctx->det, false) ||
+        !load_model(ctx, &ctx->mesh, cfg->mesh_model_path) || !query_model(ctx, &ctx->mesh, true)) {
+        fprintf(stderr, "RKNN: unable to load or validate detector and mesh models\n");
+        detector_destroy(ctx);
+        return -1;
+    }
+    dv_raw10_build_fp16_norm_lut(ctx->lut);
+    *opaque = ctx;
+    return 0;
+}
+
+/* 0: outputs acquired, 1: invalid result, -1: runtime failure. */
+static int inference(detector_t *ctx, const model_t *model, void *data, unsigned bytes,
+                     bool fp16, rknn_output outputs[3]) {
+    rknn_input input = {0, data, bytes, fp16,
+                        fp16 ? RKNN_TENSOR_FLOAT16 : RKNN_TENSOR_UINT8, RKNN_TENSOR_NHWC};
+    for (unsigned i = 0; i < model->count; ++i)
+        outputs[i] = (rknn_output){.index = i, .want_float = 1};
+    if (ctx->api.inputs_set(model->handle, 1, &input) != 0 ||
+        ctx->api.run(model->handle, NULL) != 0 ||
+        ctx->api.outputs_get(model->handle, model->count, outputs, NULL) != 0)
+        return -1;
+    for (unsigned i = 0; i < model->count; ++i) {
+        const rknn_output *out = &outputs[model->index[i]];
+        const float *values = out->buf;
+        if (!values || out->size != model->elements[i] * sizeof(float))
+            goto invalid;
+        for (unsigned j = 0; j < model->elements[i]; ++j)
+            if (!isfinite(values[j]))
+                goto invalid;
+    }
+    return 0;
+
+invalid:
+    return ctx->api.outputs_release(model->handle, model->count, outputs) == 0 ? 1 : -1;
+}
+
+static int run_mesh(detector_t *ctx, bool fp16, mesh_result_t *result) {
+    void *data = ctx->mesh_rgb;
+    unsigned bytes = sizeof(ctx->mesh_rgb);
+    if (fp16) {
+        for (unsigned i = 0; i < MESH_BYTES; ++i)
+            ctx->mesh_fp16[i] = ctx->lut[ctx->mesh_rgb[i]];
+        data = ctx->mesh_fp16;
+        bytes = sizeof(ctx->mesh_fp16);
+    }
+    rknn_output out[3];
+    int rc = inference(ctx, &ctx->mesh, data, bytes, fp16, out);
+    if (rc)
+        return rc;
+    memcpy(result->xyz, out[ctx->mesh.index[0]].buf, sizeof(result->xyz));
+    memcpy(&result->logit, out[ctx->mesh.index[1]].buf, sizeof(result->logit));
+    return ctx->api.outputs_release(ctx->mesh.handle, ctx->mesh.count, out) == 0 ? 0 : -1;
+}
+
+static int self_check(void *opaque, char *err, size_t cap) {
+    detector_t *ctx = opaque;
+    const char *message = "";
+    int rc = -1;
+    if (!ctx) {
+        message = "RKNN detector context is null";
+        goto done;
+    }
+    ctx->use_fp16 = false;
+    memset(ctx->det_rgb, 0, sizeof(ctx->det_rgb));
+    rknn_output out[3];
+    if (inference(ctx, &ctx->det, ctx->det_rgb, sizeof(ctx->det_rgb), false, out) != 0 ||
+        ctx->api.outputs_release(ctx->det.handle, ctx->det.count, out) != 0) {
+        message = "RetinaFace self-check failed";
+        goto done;
+    }
+    memset(ctx->mesh_rgb, 128, sizeof(ctx->mesh_rgb));
+    mesh_result_t baseline, candidate;
+    if (run_mesh(ctx, false, &baseline) != 0) {
+        message = "FaceMesh UINT8 self-check failed";
+        goto done;
+    }
+    rc = 0;
+    if (ctx->cfg.use_fp16_pass_through) {
+        if (!ctx->mesh.supports_fp16) {
+            message = "FaceMesh FP16 pass-through disabled: incompatible input tensor";
+        } else if (run_mesh(ctx, true, &candidate) != 0) {
+            message = "FaceMesh FP16 pass-through disabled: self-check inference failed";
+        } else {
+            float diff = fabsf(candidate.logit - baseline.logit);
+            for (int i = 0; i < MESH_POINTS; ++i)
+                for (int j = 0; j < 3; ++j)
+                    diff = fmaxf(diff, fabsf(candidate.xyz[i][j] - baseline.xyz[i][j]));
+            ctx->use_fp16 = diff < 1e-3f;
+            if (!ctx->use_fp16)
+                message = "FaceMesh FP16 pass-through disabled: UINT8 comparison failed";
+        }
+    }
+
+done:
+    if (err && cap)
+        snprintf(err, cap, "%s", message);
+    if (*message)
+        fprintf(stderr, "RKNN: %s\n", message);
+    return rc;
+}
+
+static uint8_t luma(const uint8_t *rgb) {
+    return (uint8_t)((9798u * rgb[0] + 19235u * rgb[1] + 3735u * rgb[2] + 16384u) >> 15);
+}
+
+static void sample_rgb(const dv_rgb_view_t *rgb, double x, double y, bool gray, uint8_t dst[3]) {
+    if (x <= -1 || x >= rgb->width || y <= -1 || y >= rgb->height) {
+        dst[0] = dst[1] = dst[2] = 128;
+        return;
+    }
+    int ix = (int)floor(x), iy = (int)floor(y);
+    double fx = x - ix, fy = y - iy;
+    uint8_t pixels[4][3] = {{128, 128, 128}, {128, 128, 128},
+                            {128, 128, 128}, {128, 128, 128}};
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 2; ++i) {
+            if ((unsigned)(ix+i) < (unsigned)rgb->width &&
+                (unsigned)(iy+j) < (unsigned)rgb->height) {
+                const uint8_t *p = rgb->rgb + ((size_t)(iy+j) * rgb->width + ix+i) * 3;
+                if (gray)
+                    memset(pixels[2*j+i], luma(p), 3);
+                else
+                    memcpy(pixels[2*j+i], p, 3);
+            }
+        }
+    }
+    for (int c = 0; c < 3; ++c) {
+        double a = pixels[0][c] * (1 - fx) + pixels[1][c] * fx;
+        double b = pixels[2][c] * (1 - fx) + pixels[3][c] * fx;
+        dst[c] = (uint8_t)(a * (1 - fy) + b * fy + 0.5);
+    }
+}
+
+static int prep_detector(detector_t *ctx, const image_t *im, float *scale, int *dx, int *dy) {
+    if (im->raw && ctx->cfg.det_gray_input)
+        return dv_raw10_extract_gray_letterbox(im->raw, DET_SIZE, 114, ctx->det_rgb, scale, dx, dy);
+    double s = fmin((double)DET_SIZE / im->w, (double)DET_SIZE / im->h);
+    int w = (int)(im->w * s), h = (int)(im->h * s);
+    if (!w || !h)
+        return -1;
+    *scale = (float)s;
+    *dx = (DET_SIZE - w) / 2;
+    *dy = (DET_SIZE - h) / 2;
+    memset(ctx->det_rgb, 114, sizeof(ctx->det_rgb));
+    if (im->raw) {
+        /* Write the scaled tile tightly, then move rows backwards into the letterbox. */
+        if (dv_raw10_extract_preview_rgb(im->raw, w, h, ctx->det_rgb) != 0)
+            return -1;
+        for (int y = h - 1; y >= 0; --y) {
+            uint8_t *row = ctx->det_rgb + ((y + *dy) * DET_SIZE) * 3;
+            memmove(row + *dx * 3, ctx->det_rgb + y * w * 3, (size_t)w * 3);
+            memset(row, 114, (size_t)*dx * 3);
+            memset(row + (*dx + w) * 3, 114, (size_t)(DET_SIZE - *dx - w) * 3);
+        }
+        memset(ctx->det_rgb, 114, (size_t)*dy * DET_SIZE * 3);
+        return 0;
+    }
+    double sx = (double)im->w / w, sy = (double)im->h / h;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            sample_rgb(im->rgb, fmin(im->w - 1, fmax(0, (x + 0.5) * sx - 0.5)),
+                       fmin(im->h - 1, fmax(0, (y + 0.5) * sy - 0.5)), ctx->cfg.det_gray_input,
+                       ctx->det_rgb + ((*dy + y) * DET_SIZE + *dx + x) * 3);
+    return 0;
+}
+
+static bool valid_roi(const dv_roi_box_t *roi) {
+    return roi && roi->valid && isfinite(roi->cx) && isfinite(roi->cy) &&
+           isfinite(roi->size) && roi->size > 0 && isfinite(roi->angle_rad);
+}
+
+static dv_roi_box_t face_roi(double x0, double y0, double x1, double y1,
+                             double eye_dx, double eye_dy) {
+    dv_roi_box_t roi = {true, (float)((x0 + x1) * 0.5), (float)((y0 + y1) * 0.5),
+                       (float)(1.5 * fmax(x1 - x0, y1 - y0)), (float)atan2(eye_dy, eye_dx)};
+    roi.valid = valid_roi(&roi);
+    return roi;
+}
+
+static void inverse_roi(const dv_roi_box_t *roi, double cs, double sn,
+                        double x, double y, double *u, double *v) {
+    x = (x / (MESH_SIZE - 1) - 0.5) * roi->size;
+    y = (y / (MESH_SIZE - 1) - 0.5) * roi->size;
+    *u = roi->cx + x * cs - y * sn;
+    *v = roi->cy + x * sn + y * cs;
+}
+
+enum { MESH_OK, MESH_LOST, MESH_INVALID };
+
+static int detect_mesh(detector_t *ctx, const image_t *im, const dv_roi_box_t *roi,
+                       float score, dv_view_landmarks_t *out, dv_detect_timing_t *timing) {
+    double start = now_ms(), cs = cos(roi->angle_rad), sn = sin(roi->angle_rad);
+    if (im->raw) {
+        if (dv_raw10_extract_roi_rgb(im->raw, roi, MESH_SIZE, ctx->mesh_rgb) != 0)
+            return -1;
+    } else {
+        for (int y = 0; y < MESH_SIZE; ++y) {
+            for (int x = 0; x < MESH_SIZE; ++x) {
+                double u, v;
+                inverse_roi(roi, cs, sn, x, y, &u, &v);
+                sample_rgb(im->rgb, u, v, false, ctx->mesh_rgb + (y * MESH_SIZE + x) * 3);
+            }
+        }
+    }
+    double ready = now_ms();
+    timing->raw_to_roi_ms += ready - start;
+    mesh_result_t mesh;
+    int rc = run_mesh(ctx, ctx->use_fp16, &mesh);
+    timing->mesh_ms += now_ms() - ready;
+    if (rc) {
+        if (ctx->use_fp16) {
+            ctx->use_fp16 = false;
+            fprintf(stderr, "RKNN: FaceMesh FP16 pass-through disabled after inference failure\n");
+        }
+        return rc < 0 ? -1 : MESH_INVALID;
+    }
+    float flag = (float)(1.0 / (1.0 + exp(-(double)mesh.logit)));
+    if (flag < ctx->cfg.mesh_flag_thresh)
+        return MESH_LOST;
+
+    double uv[MESH_POINTS][2];
+    double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    for (int i = 0; i < MESH_POINTS; ++i) {
+        inverse_roi(roi, cs, sn, mesh.xyz[i][0], mesh.xyz[i][1], &uv[i][0], &uv[i][1]);
+        x0 = fmin(x0, uv[i][0]);
+        x1 = fmax(x1, uv[i][0]);
+        y0 = fmin(y0, uv[i][1]);
+        y1 = fmax(y1, uv[i][1]);
+    }
+
+    double dx = (uv[362][0] + uv[263][0] - uv[133][0] - uv[33][0]) * 0.5;
+    double dy = (uv[362][1] + uv[263][1] - uv[133][1] - uv[33][1]) * 0.5;
+    dv_roi_box_t next = face_roi(x0, y0, x1, y1, dx, dy);
+    if (!next.valid)
+        return MESH_INVALID;
+
+    static const unsigned indices[] = {362, 263, 133, 33, 6, 197, 4, 358, 129, 291, 61, 11, 175, 280, 50};
+    for (unsigned i = 0; i < sizeof(indices) / sizeof(indices[0]); ++i) {
+        double u = uv[indices[i]][0], v = uv[indices[i]][1];
+        out->pts25_uv[i][0] = u;
+        out->pts25_uv[i][1] = v;
+        out->pts25_conf[i] = flag;
+        out->pts25_glare[i] = im->raw ? dv_raw10_point_glare_weight(im->raw, u, v)
+                                     : dv_rgb_point_glare_weight(im->rgb, u, v);
+    }
+    out->face_ok = true;
+    out->face_score = score >= 0 ? score : flag;
+    out->used_roi = *roi;
+    out->next_roi_hint = next;
+    return MESH_OK;
+}
+
+static int detect_full(detector_t *ctx, const image_t *im, dv_view_landmarks_t *out,
+                       dv_detect_timing_t *timing) {
+    out->used_full_detector = true;
+    float scale;
+    int dx, dy;
+    double start = now_ms();
+    if (prep_detector(ctx, im, &scale, &dx, &dy) != 0)
+        return -1;
+    double ready = now_ms();
+    timing->raw_to_roi_ms += ready - start;
+    rknn_output outputs[3];
+    int rc = inference(ctx, &ctx->det, ctx->det_rgb, sizeof(ctx->det_rgb), false, outputs);
+    if (rc) {
+        timing->det_ms += now_ms() - ready;
+        return rc < 0 ? -1 : 0;
+    }
+    dv_face_box_t face;
+    int count = dv_retinaface_decode_and_nms(outputs[ctx->det.index[0]].buf,
+                                             outputs[ctx->det.index[1]].buf,
+                                             outputs[ctx->det.index[2]].buf, im->w, im->h,
+                                             scale, dx, dy, ctx->cfg.det_score_thresh,
+                                             ctx->cfg.det_nms_thresh, &face, 1);
+    rc = ctx->api.outputs_release(ctx->det.handle, ctx->det.count, outputs);
+    timing->det_ms += now_ms() - ready;
+    if (rc != 0 || count < 0)
+        return -1;
+    if (!count)
+        return 0;
+    dv_roi_box_t roi = face_roi(face.x1, face.y1, face.x2, face.y2,
+                                face.kps5[1][0] - face.kps5[0][0],
+                                face.kps5[1][1] - face.kps5[0][1]);
+    return roi.valid && detect_mesh(ctx, im, &roi, face.score, out, timing) < 0 ? -1 : 0;
+}
+
+static int detect(detector_t *ctx, const image_t *im, const dv_roi_box_t *hint, bool force,
+                  dv_view_landmarks_t *out, dv_detect_timing_t *timing) {
+    /* A caller may reuse out->next_roi_hint as this frame's input. */
+    dv_roi_box_t roi = {0};
+    if (hint)
+        roi = *hint;
+    dv_detect_timing_t elapsed = {0};
+    if (timing)
+        *timing = elapsed;
+    if (!out)
+        return -1;
+    *out = (dv_view_landmarks_t){.image_w = im->w, .image_h = im->h, .timestamp_us = im->timestamp};
+    if (!ctx || im->w <= 0 || im->h <= 0 ||
+        (im->rgb && (!im->rgb->rgb || SIZE_MAX / 3 / (size_t)im->w < (size_t)im->h)))
+        return -1;
+    double start = now_ms();
+    int rc = MESH_LOST;
+    if (!force && valid_roi(&roi))
+        rc = detect_mesh(ctx, im, &roi, -1, out, &elapsed);
+    if (rc == MESH_LOST)
+        rc = detect_full(ctx, im, out, &elapsed);
+    elapsed.total_ms = now_ms() - start;
+    if (timing)
+        *timing = elapsed;
+    return rc < 0 ? -1 : 0;
+}
+
+static int detect_raw10(void *ctx, const dv_raw10_view_t *raw, const dv_roi_box_t *hint,
+                        bool force, dv_view_landmarks_t *out, dv_detect_timing_t *timing) {
+    image_t im = {.raw = raw};
+    if (raw) {
+        im.w = raw->width;
+        im.h = raw->height;
+        im.timestamp = raw->timestamp_us;
+    }
+    return detect(ctx, &im, hint, force, out, timing);
+}
+
+static int detect_rgb(void *ctx, const dv_rgb_view_t *rgb, const dv_roi_box_t *hint,
+                      bool force, dv_view_landmarks_t *out, dv_detect_timing_t *timing) {
+    image_t im = {.rgb = rgb};
+    if (rgb) {
+        im.w = rgb->width;
+        im.h = rgb->height;
+        im.timestamp = rgb->timestamp_us;
+    }
+    return detect(ctx, &im, hint, force, out, timing);
+}
+
+const dv_detector_ops_t *dv_rknn_detector_ops(void) {
+    static const dv_detector_ops_t ops = {
+        .name = "rknn",
+        .init = detector_init,
+        .destroy = detector_destroy,
+        .self_check = self_check,
+        .detect_raw10 = detect_raw10,
+        .detect_rgb = detect_rgb,
+    };
+    return &ops;
+}
