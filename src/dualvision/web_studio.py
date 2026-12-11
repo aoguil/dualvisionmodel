@@ -1627,11 +1627,12 @@ class StudioSession:
                 raise ValueError("marker_mm must be positive and smaller than square_mm")
             cfg["marker_mm"] = mk
 
+        calib_sync_ms = max(float(self.max_sync_ms), 20.5)
         with FixtureFrameSource(self.board_dir, loop=False) as source:
             calib = calibrate_stereo_from_pairs(
-                (source.capture_pair(self.max_sync_ms) for _ in range(len(source))),
+                (source.capture_pair(calib_sync_ms) for _ in range(len(source))),
                 cfg,
-                max_sync_delta_ms=self.max_sync_ms,
+                max_sync_delta_ms=calib_sync_ms,
             )
         self.calib_path.parent.mkdir(parents=True, exist_ok=True)
         save_calibration(calib, self.calib_path)
