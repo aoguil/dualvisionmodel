@@ -7,10 +7,12 @@ import re
 import struct
 import subprocess
 import sys
+import time
 import zlib
 
 import numpy as np
 import pytest
+from scipy.optimize import least_squares
 
 from dualvision import spec_25pt as spec
 from dualvision.nir25_live import FACE_INDICES
@@ -97,6 +99,56 @@ def test_template_reproducibility_and_anatomical_frame(skull, tmp_path):
 def yaw(degrees):
     c, s = np.cos(np.deg2rad(degrees)), np.sin(np.deg2rad(degrees))
     return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+
+def rodrigues(w):
+    """Rotation matrix from an axis-angle vector, as update_pose() applies it."""
+    theta = np.linalg.norm(w)
+    if theta < 1e-12:
+        return np.eye(3)
+    k = w / theta
+    kx = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + np.sin(theta)*kx + (1 - np.cos(theta))*(kx @ kx)
+
+
+def similarity_fit(template, observed):
+    """Umeyama similarity fit mirroring fit_skull() (scale + rotation)."""
+    sc, pc = template - template.mean(0), observed - observed.mean(0)
+    u, singular, vh = np.linalg.svd(pc.T @ sc)
+    correction = np.diag([1, 1, np.linalg.det(u @ vh)])
+    scale = float(singular @ np.diag(correction)) / np.sum(sc**2)
+    rotation = u @ correction @ vh
+    return (scale*sc) @ rotation.T + observed.mean(0), rotation
+
+
+def refine_metric_pose(stereo, template, observed, uv, axes0, weights=None):
+    """NumPy mirror of refine_metric_skull()'s rigid metric Gauss-Newton fit.
+
+    weights=None is the legacy unweighted L2 objective; passing the anatomical
+    weights reproduces the Huber quadratic branch when every residual is
+    inside the 4 px knee.
+    """
+    centered = template - template.mean(0)
+    center0 = observed.mean(0)
+    rows = np.ones(len(template)) if weights is None else np.asarray(weights, dtype=float)
+
+    def residuals(p):
+        rotation = rodrigues(p[:3]) @ axes0
+        points = center0 + p[3:] + centered @ rotation.T
+        scale = np.sqrt(np.repeat(rows, 2))
+        return np.concatenate([scale*(stereo.project(points, cam) - uv[cam]).ravel()
+                               for cam in range(2)])
+
+    fit = least_squares(residuals, np.zeros(6), method="lm",
+                        xtol=1e-14, ftol=1e-14, gtol=1e-14, max_nfev=3000)
+    rotation = rodrigues(fit.x[:3]) @ axes0
+    return center0 + fit.x[3:], rotation, np.sqrt(np.mean(fit.fun**2))
+
+
+def eye_centers(observed, rotation):
+    """Eye-sphere centers from the triangulated canthi and the fitted axes."""
+    recess = 13*rotation[:, 2]
+    return np.array([observed[:2].mean(0) - recess, observed[2:4].mean(0) - recess])
 
 
 class StereoFixture:
@@ -394,6 +446,118 @@ def test_rmse_keeps_outliers_in_denominator(cli, stereo, skull, points):
     expected = np.sqrt(sum(np.sum((stereo.project(fitted, cam) - stereo.project(p, cam))**2)
                            for cam in range(2))/(2*len(used)))
     assert result.safety.reproj_rmse_px == pytest.approx(expected, abs=1e-7)
+
+
+def evaluate_with_template(cli, stereo, frame, template):
+    record = subprocess.check_output(
+        [cli, "--stream-bin", "--calib", str(stereo.path), "--template", str(template)],
+        input=encode(frame),
+    )
+    return decode(record)
+
+
+def test_huber_upper_face_rigid_fit_keeps_pose_and_fails_closed(cli, stereo, skull, tmp_path):
+    personal = skull * [1.12, 0.85, 1.35]
+    rotation = yaw(20) @ np.diag([1, -1, -1])
+    head = personal @ rotation.T + [0, 0, 500]
+    points = np.vstack((head, NECK))
+    frame = stereo.frame(points)
+    # Mouth corners, upper lip and chin articulate 18 px in both views, as an
+    # expression or tracker outlier would; the rigid upper face does not move.
+    for index in range(9, 13):
+        for cam in ("cam0", "cam1"):
+            frame = edit_obs(frame, cam, [index], lambda o: replace(o, u_px=o.u_px + 18))
+
+    template = tmp_path / "personal.txt"
+    np.savetxt(template, personal)
+    result = evaluate_with_template(cli, stereo, frame, template)
+    assert result.safety.reproj_valid and result.safety.skull_common_count == 19
+    assert [p.source for p in result.points[:19]] == [Source.TRIANGULATED]*19
+    # The unweighted safety contract stays honest: the expression outliers
+    # still dominate the reported RMSE and cut the laser off.
+    check_reason(result, Reason.REPROJ_RMSE_TOO_HIGH)
+    assert result.safety.reproj_rmse_px > 4.0
+
+    observed = np.array([p.xyz_cam0_mm for p in result.points[:19]])
+    uv = tuple(np.array([(o.u_px, o.v_px) for o in view.points[:19]])
+               for view in (frame.cam0, frame.cam1))
+    truth = eye_centers(np.array(head), rotation)
+    solved = np.array([result.safety.left_eye_center_cam0_mm,
+                       result.safety.right_eye_center_cam0_mm])
+    rigid_error = np.abs(solved - truth).max()
+    axis_error = np.linalg.norm((head[:2].mean(0) - solved[0])/13 - rotation[:, 2])
+
+    _, initial_rotation = similarity_fit(personal, observed)
+    _, unweighted_rotation, unweighted_rmse = refine_metric_pose(
+        stereo, personal, observed, uv, initial_rotation)
+    unweighted_error = np.abs(eye_centers(observed, unweighted_rotation) - truth).max()
+
+    # The robust fit locks the rigid upper face (P0-P8) onto the personal
+    # skull instead of tilting toward the articulated mouth landmarks.
+    assert rigid_error < 0.05
+    assert axis_error < 5e-3
+    assert unweighted_error > 0.15
+    assert unweighted_error > 5*rigid_error
+    # And the reported error is the strict unweighted RMSE of the refined
+    # pose, so it sits above the outlier-fitting L2 optimum and fails closed.
+    assert result.safety.reproj_rmse_px > unweighted_rmse + 2.0
+
+
+def test_huber_clean_frame_matches_weighted_l2_and_converges_fast(cli, stereo, skull, tmp_path):
+    personal = skull * [1.12, 0.85, 1.35]
+    enrolled = personal + np.random.default_rng(7).normal(0, 0.4, personal.shape)
+    rotation = yaw(20) @ np.diag([1, -1, -1])
+    head = personal @ rotation.T + [0, 0, 500]
+    points = np.vstack((head, NECK))
+    template = tmp_path / "enrolled.txt"
+    np.savetxt(template, enrolled)
+
+    frame = stereo.frame(points)
+    result = evaluate_with_template(cli, stereo, frame, template)
+    assert not result.safety.cutoff_laser and result.safety.reproj_valid
+    assert 0 < result.safety.reproj_rmse_px < 1.0
+
+    observed = np.array([p.xyz_cam0_mm for p in result.points[:19]])
+    uv = tuple(np.array([(o.u_px, o.v_px) for o in view.points[:19]])
+               for view in (frame.cam0, frame.cam1))
+    _, initial_rotation = similarity_fit(enrolled, observed)
+    weights = np.array([0.25 if 9 <= i <= 12 else 1.0 for i in range(19)])
+    weighted_center, weighted_rotation, _ = refine_metric_pose(
+        stereo, enrolled, observed, uv, initial_rotation, weights)
+    _, unweighted_rotation, _ = refine_metric_pose(
+        stereo, enrolled, observed, uv, initial_rotation)
+    weighted_eyes = eye_centers(observed, weighted_rotation)
+    unweighted_eyes = eye_centers(observed, unweighted_rotation)
+    solved = np.array([result.safety.left_eye_center_cam0_mm,
+                       result.safety.right_eye_center_cam0_mm])
+
+    # Every residual is inside the 4 px Huber knee, so the quadratic branch is
+    # exactly the weighted L2 objective and matches the native fit.
+    residual = np.concatenate([
+        np.linalg.norm(stereo.project(weighted_center + (enrolled - enrolled.mean(0)) @
+                                      weighted_rotation.T, cam) - uv[cam], axis=1)
+        for cam in range(2)])
+    assert residual.max() < 4.0
+    np.testing.assert_allclose(solved, weighted_eyes, atol=1e-3)
+    assert np.abs(solved - unweighted_eyes).max() < 0.05
+
+    # Refinement convergence budget: the differential cost of the personal
+    # template over plain frames stays far below 0.5 ms per frame.
+    frames = [stereo.frame(points, frame_id=10 + i) for i in range(300)]
+    wire = b"".join(map(encode, frames))
+    base = [cli, "--stream-bin", "--calib", str(stereo.path)]
+
+    def best_seconds(command):
+        best = float("inf")
+        for _ in range(3):
+            start = time.perf_counter()
+            subprocess.check_output(command, input=wire)
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    plain = best_seconds(base)
+    refined = best_seconds([*base, "--template", str(template)])
+    assert (refined - plain)/len(frames) < 0.5e-3
 
 
 def test_weighted_dlt_and_neck_pixel_rejection(cli, stereo, points):

@@ -19,6 +19,9 @@
 #include <unistd.h>
 
 #define DV_V4L2_NUM_BUFS 4u
+/* Bound the drain loop so a driver that instantly refills re-queued buffers
+ * cannot keep this call spinning; any leftovers are drained on the next poll. */
+#define DV_V4L2_MAX_DRAIN 8u
 #define DV_V4L2_DEFAULT_CAM0_DEV "/dev/video1"
 #define DV_V4L2_DEFAULT_CAM1_DEV "/dev/video12"
 #define DV_V4L2_DEFAULT_MAX_SYNC_MS 25.0
@@ -360,13 +363,35 @@ static uint64_t dv_normalize_v4l2_ts_us(dv_v4l2_dev_t *dev,
     return ts_us;
 }
 
-/* Drains all queued buffers on dev so we never accumulate latency,
- * copying only the latest valid RAW10 frame into raw_bufs[write_idx].
+static int dv_v4l2_qbuf(dv_v4l2_dev_t *dev, uint32_t index) {
+    struct v4l2_plane plane;
+    struct v4l2_buffer buf;
+    memset(&plane, 0, sizeof(plane));
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.index = index;
+    buf.m.planes = &plane;
+    buf.length = 1;
+    return dv_xioctl(dev->fd, VIDIOC_QBUF, &buf);
+}
+
+/* Drains queued buffers on dev so we never accumulate latency. The newest
+ * valid RAW10 frame stays dequeued (held by us) until the queue runs dry;
+ * superseded frames are re-queued without copying (a 4K frame is ~10.5 MB),
+ * so exactly one memcpy reaches raw_bufs[write_idx] per drain.
  * Returns number of valid frames drained (>=0), or -1 on fatal error.
+ * Every error path re-queues any held buffer so no V4L2 buffer leaks.
  */
 static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
     int drained = 0;
-    for (;;) {
+    bool have_pending = false;
+    uint32_t pending_idx = 0;
+    uint32_t pending_off = 0;
+    uint64_t pending_ts = 0;
+    uint32_t pending_seq = 0;
+
+    for (unsigned iter = 0; iter < DV_V4L2_MAX_DRAIN; ++iter) {
         struct v4l2_plane plane;
         struct v4l2_buffer buf;
         memset(&plane, 0, sizeof(plane));
@@ -380,10 +405,16 @@ static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
             if (errno == EAGAIN) {
                 break;
             }
+            if (have_pending) {
+                (void)dv_v4l2_qbuf(dev, pending_idx);
+            }
             return -1;
         }
         uint64_t dq_now_us = dv_monotonic_us();
         if (buf.index >= dev->buf_count) {
+            if (have_pending) {
+                (void)dv_v4l2_qbuf(dev, pending_idx);
+            }
             return -1;
         }
 
@@ -391,19 +422,37 @@ static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
             plane.data_offset <= plane.bytesused &&
             plane.bytesused <= dev->mmap_lens[buf.index] &&
             (plane.bytesused - plane.data_offset) >= dev->raw_size) {
-            memcpy(dev->raw_bufs[dev->write_idx],
-                   (const uint8_t *)dev->mmap_bufs[buf.index] + plane.data_offset,
-                   dev->raw_size);
-            dev->latest_ts_us = dv_normalize_v4l2_ts_us(dev, &buf, dq_now_us);
-            dev->latest_seq = buf.sequence;
-            dev->has_fresh = true;
+            /* A newer valid frame supersedes the held one: hand it straight
+             * back to the driver without copying and hold the newer buffer. */
+            if (have_pending && dv_v4l2_qbuf(dev, pending_idx) < 0) {
+                (void)dv_v4l2_qbuf(dev, buf.index);
+                return -1;
+            }
+            have_pending = true;
+            pending_idx = buf.index;
+            pending_off = plane.data_offset;
+            pending_ts = dv_normalize_v4l2_ts_us(dev, &buf, dq_now_us);
+            pending_seq = buf.sequence;
             ++drained;
             if (frame_counter) {
                 ++(*frame_counter);
             }
+        } else if (dv_xioctl(dev->fd, VIDIOC_QBUF, &buf) < 0) {
+            if (have_pending) {
+                (void)dv_v4l2_qbuf(dev, pending_idx);
+            }
+            return -1;
         }
+    }
 
-        if (dv_xioctl(dev->fd, VIDIOC_QBUF, &buf) < 0) {
+    if (have_pending) {
+        memcpy(dev->raw_bufs[dev->write_idx],
+               (const uint8_t *)dev->mmap_bufs[pending_idx] + pending_off,
+               dev->raw_size);
+        dev->latest_ts_us = pending_ts;
+        dev->latest_seq = pending_seq;
+        dev->has_fresh = true;
+        if (dv_v4l2_qbuf(dev, pending_idx) < 0) {
             return -1;
         }
     }

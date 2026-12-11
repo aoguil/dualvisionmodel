@@ -275,6 +275,25 @@ typedef struct normal_equations {
     double g[6];
 } normal_equations;
 
+/* The mouth corner/lip/chin landmarks (P9-P12) articulate independently of
+ * the rigid skull; down-weight them so expression cannot tilt the metric fit
+ * while they still contribute when the upper face is poorly observed. */
+#define METRIC_ARTICULATED_WEIGHT 0.25
+/* Huber knee for the 2D reprojection residual, in pixels. Inside the knee the
+ * objective is the exact quadratic L2 cost (scaled by 0.5); beyond it the
+ * linear tail keeps expressions and outliers from dominating the pose. */
+#define METRIC_HUBER_DELTA_PX 4.0
+
+static double metric_anatomical_weight(unsigned i)
+{
+    return (i >= 9 && i <= 12) ? METRIC_ARTICULATED_WEIGHT : 1.0;
+}
+
+/* Huber IRLS cost and normal equations for the rigid metric pose. The
+ * quadratic branch is exactly 0.5*w_anat*r^2, so with every residual inside
+ * the knee the objective is a static weighted L2 problem and the
+ * Gauss-Newton step is the exact weighted-L2 step (plain unweighted L2 when
+ * the anatomical weights are uniform). */
 static bool metric_sse(const nir25_calibration_t *c, const nir25_frame_input_t *in,
                        const metric_problem *problem, const metric_pose *pose,
                        double *sse, normal_equations *eq)
@@ -285,6 +304,7 @@ static bool metric_sse(const nir25_calibration_t *c, const nir25_frame_input_t *
         unsigned i = problem->observed[k];
         vec3 v = rotate(pose->axes, problem->centered[i]);
         vec3 point = add(pose->center, v);
+        const double w_anat = metric_anatomical_weight(i);
         for (unsigned cam = 0; cam < 2; ++cam) {
             double uv[2], jac[2][3];
             if (!(eq ? nir25_project_jac(c, cam, point, uv, jac)
@@ -292,7 +312,14 @@ static bool metric_sse(const nir25_calibration_t *c, const nir25_frame_input_t *
                 return false;
             double du = uv[0] - views[cam]->points[i].u_px;
             double dv = uv[1] - views[cam]->points[i].v_px;
-            sum += du*du + dv*dv;
+            double r = hypot(du, dv);
+            double w = w_anat;
+            if (r > METRIC_HUBER_DELTA_PX) {
+                sum += w_anat*METRIC_HUBER_DELTA_PX*(r - 0.5*METRIC_HUBER_DELTA_PX);
+                w *= METRIC_HUBER_DELTA_PX/r;
+            } else {
+                sum += 0.5*w_anat*r*r;
+            }
             if (!eq)
                 continue;
             const double residual[] = {du, dv};
@@ -302,15 +329,47 @@ static bool metric_sse(const nir25_calibration_t *c, const nir25_frame_input_t *
                 save_vec(j, cross(v, grad));
                 save_vec(j + 3, mul(grad, problem->radius));
                 for (unsigned a = 0; a < 6; ++a) {
-                    eq->g[a] += j[a]*residual[row];
+                    eq->g[a] += w*j[a]*residual[row];
                     for (unsigned b = 0; b <= a; ++b)
-                        eq->h[a][b] += j[a]*j[b];
+                        eq->h[a][b] += w*j[a]*j[b];
                 }
             }
         }
     }
     *sse = sum;
     return isfinite(sum);
+}
+
+/* Huber objective of an arbitrary set of skull points, using the same
+ * anatomical weights and knee as metric_sse(). refine_metric_skull() uses it
+ * to compare the refined pose against the legacy similarity pose it would
+ * replace, so acceptance is decided on the objective actually optimized. */
+static bool metric_huber_cost(const nir25_calibration_t *c, const nir25_frame_input_t *in,
+                              const nir25_frame_result_t *r, const vec3 *points,
+                              double *cost)
+{
+    const nir25_view_observation_t *views[] = {&in->cam0, &in->cam1};
+    double sum = 0;
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+        if (r->points[i].source != NIR25_SOURCE_TRIANGULATED)
+            continue;
+        const double w_anat = metric_anatomical_weight(i);
+        for (unsigned cam = 0; cam < 2; ++cam) {
+            double uv[2];
+            if (!nir25_project(c, cam, points[i], uv))
+                return false;
+            double du = uv[0] - views[cam]->points[i].u_px;
+            double dv = uv[1] - views[cam]->points[i].v_px;
+            double resid = hypot(du, dv);
+            sum += (resid > METRIC_HUBER_DELTA_PX)
+                 ? w_anat*METRIC_HUBER_DELTA_PX*(resid - 0.5*METRIC_HUBER_DELTA_PX)
+                 : 0.5*w_anat*resid*resid;
+        }
+    }
+    if (!isfinite(sum))
+        return false;
+    *cost = sum;
+    return true;
 }
 
 static bool equilibrate(normal_equations *eq, double diag[6], double *max_gradient)
@@ -414,14 +473,20 @@ static void refine_metric_skull(const nir25_session_t *s, const nir25_frame_inpu
         return;
 
     const nir25_calibration_t *c = &s->calibration;
+    double legacy_cost;
+    if (!metric_huber_cost(c, in, r, fit->points, &legacy_cost))
+        return;
     double cur_sse, lambda = 1e-3;
     unsigned trials = 0;
     if (!metric_sse(c, in, &problem, &pose, &cur_sse, NULL))
         return;
+    const double base_cost = cur_sse;
     for (unsigned iter = 0; iter < 10 && trials < 20; ++iter) {
         normal_equations eq = {{{0}}, {0}};
         double diag[6], max_gradient;
-        if (sqrt(cur_sse/(2*problem.count)) <= 1e-6)
+        /* Inside the Huber knee the objective is half the raw SSE, so this
+         * is the same RMS convergence threshold as the legacy L2 loop. */
+        if (sqrt(cur_sse/problem.count) <= 1e-6)
             break;
         if (!metric_sse(c, in, &problem, &pose, &cur_sse, &eq) ||
             !equilibrate(&eq, diag, &max_gradient))
@@ -461,8 +526,19 @@ static void refine_metric_skull(const nir25_session_t *s, const nir25_frame_inpu
         if (!finite_vec(candidate.points[i]))
             return;
     }
-    double candidate_rmse;
-    if (skull_rmse(c, in, r, &candidate, &candidate_rmse) && candidate_rmse < *rmse) {
+    /* Accept the refined pose only when the IRLS improved its own objective
+     * and the candidate beats the legacy similarity pose on that same robust
+     * objective (Huber + anatomical weights) -- never on raw L2 SSE, which
+     * the weighted fit does not minimize. Otherwise the legacy fit and its
+     * error are preserved untouched. The reported error is always the strict
+     * unweighted skull_rmse() over every triangulated point: articulated
+     * outliers still raise it and trip NIR25_CUTOFF_REPROJ_RMSE_TOO_HIGH,
+     * keeping the laser gate fail-closed. */
+    double candidate_cost, candidate_rmse;
+    if (cur_sse < base_cost &&
+        metric_huber_cost(c, in, r, candidate.points, &candidate_cost) &&
+        candidate_cost < legacy_cost &&
+        skull_rmse(c, in, r, &candidate, &candidate_rmse)) {
         *fit = candidate;
         *rmse = candidate_rmse;
     }
