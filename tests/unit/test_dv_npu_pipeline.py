@@ -14,7 +14,7 @@ from dualvision.nir25_live import FACE_INDICES, _glare
 
 ROOT = Path(__file__).resolve().parents[2]
 EDGE = ROOT / "edge" / "dualvisiond"
-FLAGS = ["-std=c99", "-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"]
+FLAGS = ["-std=c99", "-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-pthread"]
 SOURCES = [EDGE / "raw10_roi.c", EDGE / "rknn_detector.c"]
 U8 = C.POINTER(C.c_uint8)
 FLOAT = C.POINTER(C.c_float)
@@ -327,6 +327,17 @@ static float points[468][3], flag;
 static unsigned det_calls, mesh_calls, fp16_calls, lose_next, bad_next;
 static unsigned fp16_mismatch, uint8_mesh, pass_through;
 static unsigned active[3], acquired[3];
+static float eye_centers[4];
+static unsigned custom_eyes, crop_pixel;
+unsigned mock_crop_pixel(void) { return crop_pixel; }
+void mock_eyes(float rx, float ry, float lx, float ly) {
+    eye_centers[0] = rx;
+    eye_centers[1] = ry;
+    eye_centers[2] = lx;
+    eye_centers[3] = ly;
+    custom_eyes = 1;
+}
+void mock_default_eyes(void) { custom_eyes = 0; }
 
 void mock_mode(unsigned mode) {
     fp16_mismatch = mode == 1;
@@ -409,6 +420,8 @@ int rknn_inputs_set(rknn_context ctx, uint32_t count, rknn_input *input) {
     } else if (input->type != RKNN_TENSOR_UINT8 || input->size != side * side * 3) {
         return -1;
     }
+    if (ctx == 2 && !pass_through)
+        crop_pixel = ((const uint8_t *)input->buf)[(66 * 192 + 54) * 3];
     return 0;
 }
 
@@ -448,6 +461,13 @@ int rknn_outputs_get(rknn_context ctx, uint32_t count, rknn_output *out, rknn_ou
             points[i][0] = 48 + i % 47;
             points[i][1] = 60 + i % 73;
         }
+        if (custom_eyes) {
+            const unsigned eyes[] = {33, 133, 263, 362};
+            for (unsigned i = 0; i < 4; ++i) {
+                points[eyes[i]][0] = eye_centers[i & 2] + (i & 1 ? 3 : -3);
+                points[eyes[i]][1] = eye_centers[(i & 2) + 1];
+            }
+        }
         flag = lose_next ? -10 : 4;
         lose_next = 0;
         if (bad_next) {
@@ -483,10 +503,13 @@ def mock_runtime(tmp_path_factory):
     # context width and tensor attribute alignment.
     src.write_text(probe.split("static double now_ms", 1)[0] + MOCK)
     compile_clean(["clang", *FLAGS, src, "-o", lib])
+    lib_api = C.CDLL(str(lib))
+    lib_api.mock_eyes.argtypes = [C.c_float] * 4
+    lib_api.mock_eyes.restype = None
     det, mesh = path / "det.rknn", path / "mesh.rknn"
     det.write_bytes(b"D")
     mesh.write_bytes(b"M")
-    return C.CDLL(str(lib)), Config(bytes(det), bytes(mesh), bytes(lib), .45, .4, .1, True, True)
+    return lib_api, Config(bytes(det), bytes(mesh), bytes(lib), .45, .4, .1, True, True)
 
 
 def check_mesh_landmarks(result, roi, score):
@@ -501,12 +524,24 @@ def check_mesh_landmarks(result, roi, score):
     assert result.next_roi.valid
     all_indices = np.arange(468)
     u, v = inverse_roi(roi, 48 + all_indices % 47, 60 + all_indices % 73, 192)
-    assert result.next_roi.cx == pytest.approx((max(u) + min(u)) / 2)
-    assert result.next_roi.cy == pytest.approx((max(v) + min(v)) / 2)
-    assert result.next_roi.size == pytest.approx(1.5 * max(np.ptp(u), np.ptp(v)))
-    assert result.next_roi.angle == pytest.approx(
-        np.arctan2(y[:2].mean()-y[2:4].mean(), x[:2].mean()-x[2:4].mean())
-    )
+    # The ABI fixtures use a synthetic point cloud, so the crop falls back to bounds.
+    dx, dy = x[:2].mean() - x[2:4].mean(), y[:2].mean() - y[2:4].mean()
+    extent = max(np.ptp(u), np.ptp(v))
+    angle = np.clip(np.arctan2(dy, dx), -.85, .85) if dx > 0 and np.hypot(dx, dy) >= .15 * extent else 0
+    target = np.array([(max(u) + min(u)) / 2, (max(v) + min(v)) / 2,
+                       1.5 * extent, angle])
+    base = roi_values(roi)
+    np.testing.assert_allclose(roi_values(result.next_roi), base + .65 * (target - base), atol=2e-5)
+
+
+def roi_values(roi):
+    return np.array([roi.cx, roi.cy, roi.size, roi.angle])
+
+
+def mock_detector_roi():
+    dx, dy = 12.8, 4.8
+    return ROI(True, 145.6, 124.8, 3.5 * np.hypot(dx, dy), np.arctan2(dy, dx))
+
 
 
 @pytest.mark.parametrize("input_mode", ["rgb", "raw10-gray", "raw10-color"])
@@ -539,7 +574,7 @@ def test_mock_rknn_pipeline(pipeline, mock_runtime, input_mode, mock_mode):
         hint = ROI(True, 145.3, 127.8, 83.1, -0.58)
         assert detect(ctx, view, hint, True, result, None) == 0
         assert result.full and result.width == 320 and result.height == 240 and result.timestamp == 867
-        expected_roi = ROI(True, 148, 116, 48, np.arctan2(4.8, 12.8))
+        expected_roi = mock_detector_roi()
         np.testing.assert_allclose(
             [result.used_roi.cx, result.used_roi.cy, result.used_roi.size, result.used_roi.angle],
             [expected_roi.cx, expected_roi.cy, expected_roi.size, expected_roi.angle], atol=2e-5, rtol=0,
@@ -603,3 +638,113 @@ def test_fast_sensor_le40_tone_path(pipeline, phase, flip):
     assert pipeline.dv_raw10_extract_preview_rgb(raw, 320, 180, preview.ctypes.data_as(U8)) == 0
     assert int(preview[90, 160].mean()) > int(preview[10, 10].mean()) + 15
 
+
+def preview_rgb(pipeline, raw, width=320, height=240):
+    preview = np.empty((height, width, 3), np.uint8)
+    assert pipeline.dv_raw10_extract_preview_rgb(raw, width, height, preview.ctypes.data_as(U8)) == 0
+    return preview
+
+
+def test_tone_lut_rejects_hot_pixels_and_updates_once_per_frame(pipeline):
+    scene = np.full((480, 640), 85, dtype=np.uint8)
+    baseline = pack(scene, 0)
+    baseline.seq = 1
+    clean = preview_rgb(pipeline, baseline)
+    # Deliberately hit two of the histogram's sparse sample locations.
+    scene[0, 0] = 255
+    scene[18, 18] = 255
+    hot = pack(scene, 0)
+    hot.seq = 2
+    output = preview_rgb(pipeline, hot)
+    assert abs(output.mean() - clean.mean()) < 2.0
+
+    scene[:, 320:] = 170
+    brighter = pack(scene, 0)
+    brighter.seq = 3
+    smooth = preview_rgb(pipeline, brighter)
+    np.testing.assert_array_equal(preview_rgb(pipeline, brighter), smooth)
+    other_camera = pack(np.pad(scene, ((0, 2), (0, 0)), mode="edge"), 0)
+    other_camera.seq = 3
+    independent = preview_rgb(pipeline, other_camera)
+    brighter.seq = 1
+    reset = preview_rgb(pipeline, brighter)
+    assert int(reset[100, 100, 0]) < int(smooth[100, 100, 0]) < int(clean[100, 100, 0])
+    np.testing.assert_allclose(independent[100, 100], reset[100, 100], atol=1)
+
+
+def forward_roi(roi, native):
+    cs, sn = np.cos(roi.angle), np.sin(roi.angle)
+    return ((np.asarray(native) - [roi.cx, roi.cy]) @ [[cs, -sn], [sn, cs]]
+            / roi.size + .5) * 191
+
+
+@pytest.mark.parametrize("angle", [-.35, .35])
+@pytest.mark.parametrize("raw_mode", [False, True], ids=["rgb", "raw10"])
+def test_rotated_roi_crop_and_landmark_roundtrip(pipeline, mock_runtime, angle, raw_mode):
+    mock, cfg = mock_runtime
+    mock.mock_mode(2)
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    try:
+        roi = ROI(True, 328.5, 241.5, 165.0, angle)
+        y, x = np.indices((480, 640))
+        # High contrast between superpixels makes a nearest-neighbor crop fail.
+        mosaic = (70 + ((x // 2 + y // 2) % 2) * 75).astype(np.uint8)
+        pixels = np.repeat(mosaic[..., None], 3, axis=2)
+        view = pack(mosaic, 0) if raw_mode else RGB(pixels.ctypes.data_as(U8), 640, 480, 867, 4)
+        if raw_mode:
+            view.seq = 1
+        detect = ops.raw if raw_mode else ops.rgb
+        result = Landmarks()
+        assert detect(ctx, view, roi, False, result, None) == 0
+        native = np.array(result.points)[FACE_INDICES.index(6)]
+        assert result.face_ok and not result.full
+        np.testing.assert_allclose(forward_roi(roi, native), [54, 66], atol=1e-10)
+        # Verify the actual byte sent to RKNN at the same crop coordinate.
+        # The half-scale preview exposes the tone-mapped superpixel lattice.
+        image = preview_rgb(pipeline, view) if raw_mode else pixels
+        px, py = native / (2 if raw_mode else 1)
+        expected = bilinear_reference(image, np.asarray(px), np.asarray(py))[0]
+        assert abs(mock.mock_crop_pixel() - int(expected)) <= 1
+    finally:
+        ops.destroy(ctx)
+
+
+def test_detector_and_roi_skip_track_the_same_native_face(pipeline, mock_runtime):
+    mock, cfg = mock_runtime
+    mock.mock_mode(2)
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    pixels = np.full((240, 320, 3), 128, dtype=np.uint8)
+    view = RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 1)
+    face = mock_detector_roi()
+    eyes = [[141.6, 116], [154.4, 120.8]]
+    hint = ROI(True, face.cx + .48, face.cy - .35, face.size + .8, face.angle + .02)
+    try:
+        mock.mock_eyes(*forward_roi(face, eyes).ravel())
+        initial = Landmarks()
+        assert ops.rgb(ctx, view, None, True, initial, None) == 0
+        assert initial.face_ok and initial.full
+        np.testing.assert_allclose(roi_values(initial.used_roi), roi_values(initial.next_roi),
+                                   atol=3e-5, rtol=0)
+
+        for force in (False, True, False, True):
+            target, previous = roi_values(face), roi_values(hint)
+            expected_used = previous + .25 * (target - previous) if force else previous
+            crop = ROI(True, *expected_used)
+            mock.mock_eyes(*forward_roi(crop, eyes).ravel())
+            result = Landmarks()
+            assert ops.rgb(ctx, view, hint, force, result, None) == 0
+            assert result.face_ok and result.full == force
+            np.testing.assert_allclose(roi_values(result.used_roi), expected_used, atol=3e-5, rtol=0)
+            np.testing.assert_allclose(roi_values(result.next_roi),
+                                       expected_used + .25 * (target - expected_used),
+                                       atol=3e-5, rtol=0)
+            hint = result.next_roi
+            view.seq += 1
+            view.timestamp += 33333
+    finally:
+        mock.mock_default_eyes()
+        ops.destroy(ctx)

@@ -1,6 +1,7 @@
 #include "detector_ops.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -157,7 +158,45 @@ static inline void fast_bayer_rgb10(const dv_raw10_view_t *raw,
     }
 }
 
+typedef struct {
+    int width, height;
+    int phase;
+    uint32_t seq;
+    uint64_t timestamp;
+    const uint8_t *data;
+    double gain, balance[3];
+    uint8_t lut[3][1024];
+} sensor_tone_t;
+
+static pthread_mutex_t tone_lock = PTHREAD_MUTEX_INITIALIZER;
+static sensor_tone_t tone_slots[4];
+
+static sensor_tone_t *sensor_tone_slot(const dv_raw10_view_t *raw) {
+    sensor_tone_t *oldest = &tone_slots[0];
+    for (unsigned i = 0; i < sizeof(tone_slots) / sizeof(tone_slots[0]); ++i) {
+        sensor_tone_t *slot = &tone_slots[i];
+        if (slot->width == raw->width && slot->height == raw->height &&
+            slot->phase == raw->bayer_phase)
+            return slot;
+        if (slot->width == 0 || (oldest->width && slot->timestamp < oldest->timestamp))
+            oldest = slot;
+    }
+    *oldest = (sensor_tone_t){.width = raw->width, .height = raw->height,
+                             .phase = raw->bayer_phase};
+    return oldest;
+}
+
 static void build_sensor_tone_lut(const dv_raw10_view_t *raw, uint8_t lut[3][1024]) {
+    pthread_mutex_lock(&tone_lock);
+    sensor_tone_t *tone = sensor_tone_slot(raw);
+    /* Detector input, mesh crop and preview can all consume the same frame. */
+    if (raw->seq > 1 && tone->data == raw->data && tone->seq == raw->seq &&
+        tone->timestamp == raw->timestamp_us) {
+        memcpy(lut, tone->lut, sizeof(tone->lut));
+        pthread_mutex_unlock(&tone_lock);
+        return;
+    }
+    const bool smooth = tone->data && raw->seq > 1;
     const int bl = 64;
     const int max_x = (raw->width - 2) & ~1;
     const int max_y = (raw->height - 2) & ~1;
@@ -166,25 +205,34 @@ static void build_sensor_tone_lut(const dv_raw10_view_t *raw, uint8_t lut[3][102
     if (step_x < 2) step_x = 2;
     if (step_y < 2) step_y = 2;
 
-    unsigned sums[3] = {0, 0, 0}, samples = 0, peak = 128;
+    unsigned sums[3] = {0, 0, 0}, samples = 0, histogram[64] = {0};
     for (int y = 0; y <= max_y; y += step_y) {
         const uint8_t *r0 = raw->data + (size_t)y * (size_t)raw->stride;
         const uint8_t *r1 = r0 + (size_t)raw->stride;
         for (int x = 0; x <= max_x; x += step_x) {
             unsigned rgb[3];
             fast_bayer_rgb10(raw, r0, r1, x, rgb);
+            unsigned bright = rgb[0] > rgb[1] ? rgb[0] : rgb[1];
+            if (rgb[2] > bright) bright = rgb[2];
+            ++histogram[bright >> 4];
             for (int ch = 0; ch < 3; ++ch) {
-                if (rgb[ch] > peak) peak = rgb[ch];
                 if (rgb[ch] > (unsigned)bl) sums[ch] += rgb[ch] - (unsigned)bl;
             }
             ++samples;
         }
     }
+    unsigned rank = samples - samples / 50; /* ceil(0.98 * samples) */
+    unsigned bin = 0;
+    while (rank > histogram[bin])
+        rank -= histogram[bin++];
+    unsigned peak = bin * 16 + 8;
     double gain = fmin(5.5, fmax(1.0, 900.0 / (double)(peak > (unsigned)bl ? (peak - (unsigned)bl) : 1u)));
+    tone->gain = smooth ? 0.85 * tone->gain + 0.15 * gain : gain;
     double mean = (double)(sums[0] + sums[1] + sums[2]) / 3.0;
     for (int ch = 0; ch < 3; ++ch) {
         double balance = fmin(2.0, fmax(0.5, (mean + (double)samples) / ((double)sums[ch] + (double)samples)));
-        double scale = gain * balance / 959.0;
+        tone->balance[ch] = smooth ? 0.85 * tone->balance[ch] + 0.15 * balance : balance;
+        double scale = tone->gain * tone->balance[ch] / 959.0;
         for (int i = 0; i < 1024; ++i) {
             if (i <= bl) {
                 lut[ch][i] = 0;
@@ -198,6 +246,11 @@ static void build_sensor_tone_lut(const dv_raw10_view_t *raw, uint8_t lut[3][102
             }
         }
     }
+    tone->seq = raw->seq;
+    tone->timestamp = raw->timestamp_us;
+    tone->data = raw->data;
+    memcpy(tone->lut, lut, sizeof(tone->lut));
+    pthread_mutex_unlock(&tone_lock);
 }
 
 static bool use_fast_sensor_path(const dv_raw10_view_t *raw) {
@@ -295,7 +348,10 @@ int dv_raw10_extract_roi_rgb(const dv_raw10_view_t *raw, const dv_roi_box_t *roi
     double step = dst_size > 1 ? (double)roi->size / (dst_size - 1) : 0;
     double half = dst_size > 1 ? roi->size * 0.5 : 0;
 
-    if (use_fast_sensor_path(raw)) {
+    /* Keep 16.16 coordinates representable, including off-image endpoints. */
+    if (use_fast_sensor_path(raw) && raw->width <= 32760 && raw->height <= 32760 &&
+        dst_size <= 32760 && fabs(roi->cx) + 2 * (double)roi->size <= 32760 &&
+        fabs(roi->cy) + 2 * (double)roi->size <= 32760) {
         uint8_t lut[3][1024];
         build_sensor_tone_lut(raw, lut);
         const int max_sx = (raw->width - 2) & ~1;
@@ -315,22 +371,33 @@ int dv_raw10_extract_roi_rgb(const dv_raw10_view_t *raw, const dv_roi_box_t *roi
                     out_row[1] = 128;
                     out_row[2] = 128;
                 } else {
+                    int32_t fx = cur_x, fy = cur_y;
                     if (raw->flip_180) {
-                        sx = raw->width - 2 - sx;
-                        sy = raw->height - 2 - sy;
+                        fx = ((raw->width - 2) << 16) - fx;
+                        fy = ((raw->height - 2) << 16) - fy;
                     }
-                    if (sx < 0) sx = 0;
-                    if (sy < 0) sy = 0;
-                    if (sx > max_sx) sx = max_sx;
-                    if (sy > max_sy) sy = max_sy;
-                    sx &= ~1;
-                    sy &= ~1;
-                    const uint8_t *r0 = raw->data + (size_t)sy * (size_t)raw->stride;
-                    unsigned rgb10[3];
-                    fast_bayer_rgb10(raw, r0, r0 + (size_t)raw->stride, sx, rgb10);
-                    out_row[0] = lut[0][rgb10[0]];
-                    out_row[1] = lut[1][rgb10[1]];
-                    out_row[2] = lut[2][rgb10[2]];
+                    if (fx < 0) fx = 0;
+                    if (fy < 0) fy = 0;
+                    if (fx > (max_sx << 16)) fx = max_sx << 16;
+                    if (fy > (max_sy << 16)) fy = max_sy << 16;
+                    int sx0 = (fx >> 16) & ~1, sy0 = (fy >> 16) & ~1;
+                    int sx1 = sx0 < max_sx ? sx0 + 2 : sx0;
+                    int sy1 = sy0 < max_sy ? sy0 + 2 : sy0;
+                    unsigned wx = ((unsigned)fx >> 9) & 255u;
+                    unsigned wy = ((unsigned)fy >> 9) & 255u;
+                    size_t stride = (size_t)raw->stride;
+                    const uint8_t *top = raw->data + (size_t)sy0 * stride;
+                    const uint8_t *bot = raw->data + (size_t)sy1 * stride;
+                    unsigned tl[3], tr[3], bl[3], br[3];
+                    fast_bayer_rgb10(raw, top, top + stride, sx0, tl);
+                    fast_bayer_rgb10(raw, top, top + stride, sx1, tr);
+                    fast_bayer_rgb10(raw, bot, bot + stride, sx0, bl);
+                    fast_bayer_rgb10(raw, bot, bot + stride, sx1, br);
+                    for (int ch = 0; ch < 3; ++ch) {
+                        unsigned a = lut[ch][tl[ch]] * (256u - wx) + lut[ch][tr[ch]] * wx;
+                        unsigned b = lut[ch][bl[ch]] * (256u - wx) + lut[ch][br[ch]] * wx;
+                        out_row[ch] = (uint8_t)((a * (256u - wy) + b * wy + 32768u) >> 16);
+                    }
                 }
                 out_row += 3;
             }

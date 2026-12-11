@@ -421,11 +421,44 @@ static bool valid_roi(const dv_roi_box_t *roi) {
 }
 
 static dv_roi_box_t face_roi(double x0, double y0, double x1, double y1,
-                             double eye_dx, double eye_dy) {
+                             double right_x, double right_y, double left_x, double left_y) {
+    double extent = fmax(x1 - x0, y1 - y0);
+    double dx = left_x - right_x, dy = left_y - right_y;
+    double eye_span = hypot(dx, dy);
+    double angle = eye_span >= 0.15 * extent && dx > 0 ? atan2(dy, dx) : 0;
+    if (eye_span < 0.30 * extent)
+        angle = fmax(-0.85, fmin(0.85, angle));
+
     dv_roi_box_t roi = {true, (float)((x0 + x1) * 0.5), (float)((y0 + y1) * 0.5),
-                       (float)(1.5 * fmax(x1 - x0, y1 - y0)), (float)atan2(eye_dy, eye_dx)};
+                       (float)(1.5 * extent), (float)angle};
+    /* Both models expose eye centers. Use the same crop scale and local
+     * downward offset even when the detector box and mesh oval disagree. */
+    if (dx > 0 && eye_span >= 0.22 * extent && eye_span <= 0.65 * extent) {
+        roi.cx = (float)((right_x + left_x) * 0.5 - 0.5 * eye_span * sin(angle));
+        roi.cy = (float)((right_y + left_y) * 0.5 + 0.5 * eye_span * cos(angle));
+        roi.size = (float)(3.5 * eye_span);
+    }
     roi.valid = valid_roi(&roi);
     return roi;
+}
+
+static dv_roi_box_t blend_roi(const dv_roi_box_t *base, dv_roi_box_t next, bool detector) {
+    double dx = (double)next.cx - base->cx, dy = (double)next.cy - base->cy;
+    double ds = (double)next.size - base->size;
+    const double turn = 6.283185307179586;
+    double da = remainder((double)next.angle_rad - base->angle_rad, turn);
+    double size = base->size;
+    /* Let full detection reacquire a distant or differently sized face. */
+    if (detector && (hypot(dx, dy) > 0.25 * size || fabs(ds) > 0.45 * size || fabs(da) > 0.45))
+        return next;
+    bool small = fabs(dx) < 0.015 * size && fabs(dy) < 0.015 * size &&
+                 fabs(ds) < 0.03 * size && fabs(da) < 0.03;
+    double alpha = detector || small ? 0.25 : 0.65;
+    next.cx = (float)(base->cx + alpha * dx);
+    next.cy = (float)(base->cy + alpha * dy);
+    next.size = (float)(base->size + alpha * ds);
+    next.angle_rad = (float)remainder(base->angle_rad + alpha * da, turn);
+    return next;
 }
 
 static void inverse_roi(const dv_roi_box_t *roi, double cs, double sn,
@@ -439,7 +472,7 @@ static void inverse_roi(const dv_roi_box_t *roi, double cs, double sn,
 enum { MESH_OK, MESH_LOST, MESH_INVALID };
 
 static int detect_mesh(detector_t *ctx, const image_t *im, const dv_roi_box_t *roi,
-                       float score, dv_view_landmarks_t *out, dv_detect_timing_t *timing) {
+                       float score, bool stabilize, dv_view_landmarks_t *out, dv_detect_timing_t *timing) {
     double start = now_ms(), cs = cos(roi->angle_rad), sn = sin(roi->angle_rad);
     if (im->raw) {
         if (dv_raw10_extract_roi_rgb(im->raw, roi, MESH_SIZE, ctx->mesh_rgb) != 0)
@@ -479,9 +512,12 @@ static int detect_mesh(detector_t *ctx, const image_t *im, const dv_roi_box_t *r
         y1 = fmax(y1, uv[i][1]);
     }
 
-    double dx = (uv[362][0] + uv[263][0] - uv[133][0] - uv[33][0]) * 0.5;
-    double dy = (uv[362][1] + uv[263][1] - uv[133][1] - uv[33][1]) * 0.5;
-    dv_roi_box_t next = face_roi(x0, y0, x1, y1, dx, dy);
+    /* Image-left is the subject right eye in both RetinaFace and FaceMesh. */
+    dv_roi_box_t next = face_roi(x0, y0, x1, y1,
+                                (uv[133][0] + uv[33][0]) * 0.5,
+                                (uv[133][1] + uv[33][1]) * 0.5,
+                                (uv[362][0] + uv[263][0]) * 0.5,
+                                (uv[362][1] + uv[263][1]) * 0.5);
     if (!next.valid)
         return MESH_INVALID;
 
@@ -497,11 +533,12 @@ static int detect_mesh(detector_t *ctx, const image_t *im, const dv_roi_box_t *r
     out->face_ok = true;
     out->face_score = score >= 0 ? score : flag;
     out->used_roi = *roi;
-    out->next_roi_hint = next;
+    out->next_roi_hint = stabilize ? blend_roi(roi, next, false) : next;
     return MESH_OK;
 }
 
-static int detect_full(detector_t *ctx, const image_t *im, dv_view_landmarks_t *out,
+static int detect_full(detector_t *ctx, const image_t *im, const dv_roi_box_t *hint,
+                       dv_view_landmarks_t *out,
                        dv_detect_timing_t *timing) {
     out->used_full_detector = true;
     float scale;
@@ -530,9 +567,12 @@ static int detect_full(detector_t *ctx, const image_t *im, dv_view_landmarks_t *
     if (!count)
         return 0;
     dv_roi_box_t roi = face_roi(face.x1, face.y1, face.x2, face.y2,
-                                face.kps5[1][0] - face.kps5[0][0],
-                                face.kps5[1][1] - face.kps5[0][1]);
-    return roi.valid && detect_mesh(ctx, im, &roi, face.score, out, timing) < 0 ? -1 : 0;
+                                face.kps5[0][0], face.kps5[0][1],
+                                face.kps5[1][0], face.kps5[1][1]);
+    bool stabilize = valid_roi(hint);
+    if (roi.valid && stabilize)
+        roi = blend_roi(hint, roi, true);
+    return roi.valid && detect_mesh(ctx, im, &roi, face.score, stabilize, out, timing) < 0 ? -1 : 0;
 }
 
 static int detect(detector_t *ctx, const image_t *im, const dv_roi_box_t *hint, bool force,
@@ -553,9 +593,9 @@ static int detect(detector_t *ctx, const image_t *im, const dv_roi_box_t *hint, 
     double start = now_ms();
     int rc = MESH_LOST;
     if (!force && valid_roi(&roi))
-        rc = detect_mesh(ctx, im, &roi, -1, out, &elapsed);
+        rc = detect_mesh(ctx, im, &roi, -1, true, out, &elapsed);
     if (rc == MESH_LOST)
-        rc = detect_full(ctx, im, out, &elapsed);
+        rc = detect_full(ctx, im, &roi, out, &elapsed);
     elapsed.total_ms = now_ms() - start;
     if (timing)
         *timing = elapsed;
