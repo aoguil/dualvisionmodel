@@ -27,14 +27,19 @@
 #define DV_HTTP_MAX_REQ_BYTES        (64u * 1024u)
 #define DV_HTTP_BACKLOG              64
 /* 6 workers matches the browser's per-origin connection cap: two preview
- * streams + /api/status polling fit with headroom, while keeping the BMP
- * pool small enough for RV1126B (8 x 389 KB x 2 cams ~= 6.2 MB at 480x270). */
+ * streams + /api/status polling fit with headroom. Preview frames are now
+ * encoded off the vision thread into a JPEG pool of 8 x 64 KB per camera
+ * (< 1 MB total) instead of the old 8 x 389 KB BMP pool (~6.2 MB). */
 #define DV_HTTP_WORKERS              6
 #define DV_HTTP_QUEUE_CAP            64
-#define DV_HTTP_BMP_POOL_SLOTS       8
-#if DV_HTTP_BMP_POOL_SLOTS < (DV_HTTP_WORKERS + 2)
-#error "DV_HTTP_BMP_POOL_SLOTS must be >= DV_HTTP_WORKERS + 2 (readers + active + encoding slot)"
+#define DV_HTTP_PREVIEW_POOL_SLOTS   8
+#if DV_HTTP_PREVIEW_POOL_SLOTS < (DV_HTTP_WORKERS + 2)
+#error "DV_HTTP_PREVIEW_POOL_SLOTS must be >= DV_HTTP_WORKERS + 2 (readers + active + encoding slot)"
 #endif
+#define DV_HTTP_JPEG_QUALITY         75
+#define DV_HTTP_JPEG_SLOT_INIT       (32u * 1024u)
+#define DV_HTTP_JPEG_SLOT_MAX        (64u * 1024u)
+#define DV_HTTP_JPEG_WAIT_MS         250
 #define DV_HTTP_IO_TIMEOUT_MS        2000
 #define DV_HTTP_KEEPALIVE_IDLE_MS    1500
 #define DV_HTTP_KEEPALIVE_MAX_REQS   200
@@ -42,7 +47,7 @@
 #define DV_HTTP_SEND_CHUNK_BYTES     65536u
 #define DV_HTTP_SNDBUF_BYTES         (512 * 1024)
 
-typedef struct dv_bmp_buf {
+typedef struct dv_preview_buf {
     uint8_t *data;
     size_t cap;
     size_t len;
@@ -51,11 +56,23 @@ typedef struct dv_bmp_buf {
     uint64_t seq;
     int refcnt;
     bool valid;
-} dv_bmp_buf_t;
+} dv_preview_buf_t;
 
 typedef struct dv_preview_cam {
-    dv_bmp_buf_t pool[DV_HTTP_BMP_POOL_SLOTS];
-    dv_bmp_buf_t *active;
+    /* Latest encoded JPEG frames, swapped atomically by the encoder thread. */
+    dv_preview_buf_t pool[DV_HTTP_PREVIEW_POOL_SLOTS];
+    dv_preview_buf_t *active;
+    /* Latest raw RGB888 frame. dv_http_publish_preview_rgb() only memcpy()s
+     * into this staging slot (vision thread stays at < 0.2 ms); the dedicated
+     * preview-encoder thread copies it out and encodes the JPEG. */
+    uint8_t *stage_rgb;
+    size_t stage_cap;
+    int stage_w;
+    int stage_h;
+    uint64_t stage_seq;
+    bool stage_valid;
+    uint64_t stage_gen;       /* bumped on every publish */
+    uint64_t encoded_gen;     /* last generation picked up by the encoder */
 } dv_preview_cam_t;
 
 struct dv_http_server {
@@ -67,11 +84,16 @@ struct dv_http_server {
     bool thread_started;
     pthread_t workers[DV_HTTP_WORKERS];
     int workers_started;
-    pthread_mutex_t *mu;          /* protects snapshot, last_preview_req_us, preview[] */
+    pthread_mutex_t *mu;          /* protects snapshot, last_preview_req_us, preview[], enc_stop */
     pthread_mutex_t queue_mu;     /* protects q_fds, q_head, q_tail, q_count, stop */
     bool queue_mu_init;
     pthread_cond_t queue_cv;
     bool queue_cv_init;
+    pthread_cond_t preview_cv;    /* signals new staging frame / active JPEG swap / shutdown */
+    bool preview_cv_init;
+    pthread_t preview_enc_thread;
+    bool preview_enc_started;
+    bool enc_stop;                /* protected by mu */
     int q_fds[DV_HTTP_QUEUE_CAP];
     int q_head;
     int q_tail;
@@ -95,6 +117,16 @@ static uint64_t dv_http_now_us(void) {
         return 0;
     }
     return (uint64_t)ts.tv_sec * UINT64_C(1000000) + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static void dv_abs_deadline_ms(struct timespec *ts, int ms) {
+    (void)clock_gettime(CLOCK_REALTIME, ts);
+    ts->tv_sec += ms / 1000;
+    ts->tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
 }
 
 static bool dv_sb_reserve(dv_sb_t *sb, size_t extra) {
@@ -371,29 +403,24 @@ static void dv_put_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-/* Encodes packed RGB888 directly into a pre-allocated bottom-up 24-bit BMP buffer. */
-static bool dv_encode_rgb_into_bmp(dv_bmp_buf_t *slot,
+/* Encodes packed RGB888 into a caller-provided bottom-up 24-bit BMP buffer.
+ * Used only for the backward-compatible on-demand `?fmt=bmp` preview path. */
+static bool dv_encode_rgb_into_bmp(uint8_t *bmp,
+                                   size_t bmp_cap,
                                    const uint8_t *rgb,
                                    int w,
                                    int h,
-                                   uint64_t seq) {
-    if (!slot || !rgb || w <= 0 || h <= 0) {
+                                   size_t *out_len) {
+    if (!bmp || !rgb || !out_len || w <= 0 || h <= 0) {
         return false;
     }
     size_t row_bytes = (((size_t)w * 3u + 3u) / 4u) * 4u;
     size_t img_bytes = row_bytes * (size_t)h;
     size_t total_bytes = 54u + img_bytes;
-
-    if (slot->cap < total_bytes) {
-        uint8_t *buf = (uint8_t *)realloc(slot->data, total_bytes);
-        if (!buf) {
-            return false;
-        }
-        slot->data = buf;
-        slot->cap = total_bytes;
+    if (bmp_cap < total_bytes) {
+        return false;
     }
 
-    uint8_t *bmp = slot->data;
     memset(bmp, 0, 54u);
 
     /* BITMAPFILEHEADER (14 bytes) */
@@ -439,10 +466,591 @@ static bool dv_encode_rgb_into_bmp(dv_bmp_buf_t *slot,
         }
     }
 
-    slot->len = total_bytes;
-    slot->width = w;
-    slot->height = h;
-    slot->seq = seq;
+    *out_len = total_bytes;
+    return true;
+}
+
+/* ==================================================================== */
+/* Zero-dependency baseline JPEG encoder                                */
+/*   JFIF APP0, Annex-K quant tables scaled to q=75, SOF0 4:2:0 YCbCr,  */
+/*   standard Annex-K Huffman tables, integer Loeffler/AAN 8x8 FDCT.    */
+/* ==================================================================== */
+
+static const uint8_t dv_jpeg_zigzag[64] = {
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
+};
+
+/* JPEG Annex-K base luminance quantization table (natural order). */
+static const uint8_t dv_jpeg_qt_luma_base[64] = {
+    16, 11, 10, 16, 24, 40, 51, 61,
+    12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77,
+    24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103, 99
+};
+
+/* JPEG Annex-K base chrominance quantization table (natural order). */
+static const uint8_t dv_jpeg_qt_chroma_base[64] = {
+    17, 18, 24, 47, 99, 99, 99, 99,
+    18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99,
+    47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99
+};
+
+/* Standard Annex-K Huffman tables: bits[1..16] = code count per length. */
+static const uint8_t dv_jpeg_dc_luma_bits[17] = {
+    0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0
+};
+static const uint8_t dv_jpeg_dc_luma_vals[12] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+};
+static const uint8_t dv_jpeg_dc_chroma_bits[17] = {
+    0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0
+};
+static const uint8_t dv_jpeg_dc_chroma_vals[12] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+};
+static const uint8_t dv_jpeg_ac_luma_bits[17] = {
+    0, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d
+};
+static const uint8_t dv_jpeg_ac_luma_vals[162] = {
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+    0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+    0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+    0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+    0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+    0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+    0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+    0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa
+};
+static const uint8_t dv_jpeg_ac_chroma_bits[17] = {
+    0, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77
+};
+static const uint8_t dv_jpeg_ac_chroma_vals[162] = {
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
+    0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+    0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
+    0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
+    0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
+    0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
+    0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+    0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa
+};
+
+typedef struct dv_jpeg_huff {
+    uint16_t code[256];
+    uint8_t size[256];
+} dv_jpeg_huff_t;
+
+typedef struct dv_jpeg_bw {
+    uint8_t *buf;
+    size_t cap;
+    size_t len;
+    uint32_t acc;
+    int nbits;
+    bool overflow;
+} dv_jpeg_bw_t;
+
+typedef bool (*dv_jpeg_abort_fn)(void *ctx);
+
+static void dv_jpeg_raw_u8(dv_jpeg_bw_t *bw, uint8_t v) {
+    if (bw->len >= bw->cap) {
+        bw->overflow = true;
+        return;
+    }
+    bw->buf[bw->len++] = v;
+}
+
+static void dv_jpeg_raw_u16(dv_jpeg_bw_t *bw, uint16_t v) {
+    dv_jpeg_raw_u8(bw, (uint8_t)(v >> 8));
+    dv_jpeg_raw_u8(bw, (uint8_t)(v & 0xFFu));
+}
+
+/* Entropy-coded bytes must be byte-stuffed after every 0xFF. */
+static void dv_jpeg_entropy_u8(dv_jpeg_bw_t *bw, uint8_t v) {
+    dv_jpeg_raw_u8(bw, v);
+    if (v == 0xFFu) {
+        dv_jpeg_raw_u8(bw, 0x00u);
+    }
+}
+
+static void dv_jpeg_write_bits(dv_jpeg_bw_t *bw, uint32_t code, int nbits) {
+    if (nbits <= 0) {
+        return;
+    }
+    bw->acc = (bw->acc << nbits) | (code & ((UINT32_C(1) << nbits) - 1u));
+    bw->nbits += nbits;
+    while (bw->nbits >= 8) {
+        dv_jpeg_entropy_u8(bw, (uint8_t)((bw->acc >> (bw->nbits - 8)) & 0xFFu));
+        bw->nbits -= 8;
+    }
+}
+
+static void dv_jpeg_flush_bits(dv_jpeg_bw_t *bw) {
+    if (bw->nbits > 0) {
+        int pad = 8 - bw->nbits;
+        dv_jpeg_write_bits(bw, (UINT32_C(1) << pad) - 1u, pad);
+    }
+}
+
+static void dv_jpeg_build_huff(dv_jpeg_huff_t *h,
+                               const uint8_t bits[17],
+                               const uint8_t *vals,
+                               int nvals) {
+    memset(h, 0, sizeof(*h));
+    int code = 0;
+    int k = 0;
+    for (int len = 1; len <= 16; ++len) {
+        for (int i = 0; i < (int)bits[len]; ++i) {
+            if (k < nvals) {
+                h->code[vals[k]] = (uint16_t)code;
+                h->size[vals[k]] = (uint8_t)len;
+                ++k;
+            }
+            ++code;
+        }
+        code <<= 1;
+    }
+}
+
+/* Integer Loeffler-Ligtenberg-Moschytz (LL&M) forward DCT, 11 multiplies per
+ * 1-D pass. Input: centered samples [-128,127]. Output: true DCT scaled by 8. */
+#define DV_FDCT_CONST_BITS       13
+#define DV_FDCT_PASS1_BITS       2
+#define DV_FDCT_FIX_0_298631336  2446   /* FIX(0.298631336) */
+#define DV_FDCT_FIX_0_390180644  3196   /* FIX(0.390180644) */
+#define DV_FDCT_FIX_0_541196100  4433   /* FIX(0.541196100) */
+#define DV_FDCT_FIX_0_899976223  7373   /* FIX(0.899976223) */
+#define DV_FDCT_FIX_1_175875602  9633   /* FIX(1.175875602) */
+#define DV_FDCT_FIX_1_306562965 10703   /* FIX(1.306562965) */
+#define DV_FDCT_FIX_1_501321110 12299   /* FIX(1.501321110) */
+#define DV_FDCT_FIX_1_961570560 16069   /* FIX(1.961570560) */
+#define DV_FDCT_FIX_2_053119869 16819   /* FIX(2.053119869) */
+#define DV_FDCT_FIX_2_562915447 20995   /* FIX(2.562915447) */
+#define DV_FDCT_FIX_3_072711026 25172   /* FIX(3.072711026) */
+
+static int32_t dv_fdct_descale(int32_t x, int n) {
+    return (x + (INT32_C(1) << (n - 1))) >> n;
+}
+
+static void dv_fdct_8x8(int16_t blk[64]) {
+    int32_t tmp0, tmp1, tmp2, tmp3, tmp4, tmp5, tmp6, tmp7;
+    int32_t tmp10, tmp11, tmp12, tmp13;
+    int32_t z1, z2, z3, z4, z5;
+
+    /* Pass 1: rows. */
+    for (int i = 0; i < 8; ++i) {
+        int16_t *p = blk + i * 8;
+        tmp0 = (int32_t)p[0] + p[7];
+        tmp7 = (int32_t)p[0] - p[7];
+        tmp1 = (int32_t)p[1] + p[6];
+        tmp6 = (int32_t)p[1] - p[6];
+        tmp2 = (int32_t)p[2] + p[5];
+        tmp5 = (int32_t)p[2] - p[5];
+        tmp3 = (int32_t)p[3] + p[4];
+        tmp4 = (int32_t)p[3] - p[4];
+
+        tmp10 = tmp0 + tmp3;
+        tmp13 = tmp0 - tmp3;
+        tmp11 = tmp1 + tmp2;
+        tmp12 = tmp1 - tmp2;
+
+        p[0] = (int16_t)((tmp10 + tmp11) << DV_FDCT_PASS1_BITS);
+        p[4] = (int16_t)((tmp10 - tmp11) << DV_FDCT_PASS1_BITS);
+
+        /* Even rotator: sqrt(2) * (c2*e2 +/- c6*e3). */
+        z1 = tmp13 * DV_FDCT_FIX_1_306562965 + tmp12 * DV_FDCT_FIX_0_541196100;
+        z2 = tmp13 * DV_FDCT_FIX_0_541196100 - tmp12 * DV_FDCT_FIX_1_306562965;
+        p[2] = (int16_t)dv_fdct_descale(z1, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
+        p[6] = (int16_t)dv_fdct_descale(z2, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
+
+        /* Odd part per LL&M figure 8 (cK = cos(K*pi/16)). */
+        z1 = tmp4 + tmp7;
+        z2 = tmp5 + tmp6;
+        z3 = tmp4 + tmp6;
+        z4 = tmp5 + tmp7;
+        z5 = (z3 + z4) * DV_FDCT_FIX_1_175875602; /* sqrt(2) * c3 */
+
+        tmp4 = tmp4 * DV_FDCT_FIX_0_298631336;
+        tmp5 = tmp5 * DV_FDCT_FIX_2_053119869;
+        tmp6 = tmp6 * DV_FDCT_FIX_3_072711026;
+        tmp7 = tmp7 * DV_FDCT_FIX_1_501321110;
+        z1 = z1 * -DV_FDCT_FIX_0_899976223;
+        z2 = z2 * -DV_FDCT_FIX_2_562915447;
+        z3 = z3 * -DV_FDCT_FIX_1_961570560;
+        z4 = z4 * -DV_FDCT_FIX_0_390180644;
+
+        z3 += z5;
+        z4 += z5;
+
+        p[7] = (int16_t)dv_fdct_descale(tmp4 + z1 + z3, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
+        p[5] = (int16_t)dv_fdct_descale(tmp5 + z2 + z4, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
+        p[3] = (int16_t)dv_fdct_descale(tmp6 + z2 + z3, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
+        p[1] = (int16_t)dv_fdct_descale(tmp7 + z1 + z4, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
+    }
+
+    /* Pass 2: columns. */
+    for (int i = 0; i < 8; ++i) {
+        int16_t *p = blk + i;
+        tmp0 = (int32_t)p[0] + p[56];
+        tmp7 = (int32_t)p[0] - p[56];
+        tmp1 = (int32_t)p[8] + p[48];
+        tmp6 = (int32_t)p[8] - p[48];
+        tmp2 = (int32_t)p[16] + p[40];
+        tmp5 = (int32_t)p[16] - p[40];
+        tmp3 = (int32_t)p[24] + p[32];
+        tmp4 = (int32_t)p[24] - p[32];
+
+        tmp10 = tmp0 + tmp3;
+        tmp13 = tmp0 - tmp3;
+        tmp11 = tmp1 + tmp2;
+        tmp12 = tmp1 - tmp2;
+
+        p[0] = (int16_t)dv_fdct_descale(tmp10 + tmp11, DV_FDCT_PASS1_BITS);
+        p[32] = (int16_t)dv_fdct_descale(tmp10 - tmp11, DV_FDCT_PASS1_BITS);
+
+        z1 = tmp13 * DV_FDCT_FIX_1_306562965 + tmp12 * DV_FDCT_FIX_0_541196100;
+        z2 = tmp13 * DV_FDCT_FIX_0_541196100 - tmp12 * DV_FDCT_FIX_1_306562965;
+        p[16] = (int16_t)dv_fdct_descale(z1, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
+        p[48] = (int16_t)dv_fdct_descale(z2, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
+
+        z1 = tmp4 + tmp7;
+        z2 = tmp5 + tmp6;
+        z3 = tmp4 + tmp6;
+        z4 = tmp5 + tmp7;
+        z5 = (z3 + z4) * DV_FDCT_FIX_1_175875602;
+
+        tmp4 = tmp4 * DV_FDCT_FIX_0_298631336;
+        tmp5 = tmp5 * DV_FDCT_FIX_2_053119869;
+        tmp6 = tmp6 * DV_FDCT_FIX_3_072711026;
+        tmp7 = tmp7 * DV_FDCT_FIX_1_501321110;
+        z1 = z1 * -DV_FDCT_FIX_0_899976223;
+        z2 = z2 * -DV_FDCT_FIX_2_562915447;
+        z3 = z3 * -DV_FDCT_FIX_1_961570560;
+        z4 = z4 * -DV_FDCT_FIX_0_390180644;
+
+        z3 += z5;
+        z4 += z5;
+
+        p[56] = (int16_t)dv_fdct_descale(tmp4 + z1 + z3, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
+        p[40] = (int16_t)dv_fdct_descale(tmp5 + z2 + z4, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
+        p[24] = (int16_t)dv_fdct_descale(tmp6 + z2 + z3, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
+        p[8] = (int16_t)dv_fdct_descale(tmp7 + z1 + z4, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
+    }
+}
+
+static void dv_jpeg_build_qtables(int quality, int qt_luma[64], int qt_chroma[64]) {
+    if (quality < 1) {
+        quality = 1;
+    } else if (quality > 100) {
+        quality = 100;
+    }
+    int scale = (quality < 50) ? (5000 / quality) : (200 - quality * 2);
+    for (int i = 0; i < 64; ++i) {
+        int l = ((int)dv_jpeg_qt_luma_base[i] * scale + 50) / 100;
+        int c = ((int)dv_jpeg_qt_chroma_base[i] * scale + 50) / 100;
+        if (l < 1) l = 1;
+        if (l > 255) l = 255;
+        if (c < 1) c = 1;
+        if (c > 255) c = 255;
+        qt_luma[i] = l;
+        qt_chroma[i] = c;
+    }
+}
+
+static int dv_jpeg_bit_len(int v) {
+    int n = 0;
+    while (v) {
+        ++n;
+        v >>= 1;
+    }
+    return n;
+}
+
+static void dv_jpeg_emit_amp(dv_jpeg_bw_t *bw, int v, int nbits) {
+    if (nbits <= 0) {
+        return;
+    }
+    if (v < 0) {
+        v += (1 << nbits) - 1;
+    }
+    dv_jpeg_write_bits(bw, (uint32_t)v, nbits);
+}
+
+static int dv_jpeg_quantize(int coef, int q) {
+    int div = q * 8; /* integer FDCT output is scaled up by 8 */
+    if (coef < 0) {
+        return -((-coef + div / 2) / div);
+    }
+    return (coef + div / 2) / div;
+}
+
+static void dv_jpeg_encode_block(dv_jpeg_bw_t *bw,
+                                 const dv_jpeg_huff_t *dc,
+                                 const dv_jpeg_huff_t *ac,
+                                 const int16_t blk[64],
+                                 const int qt[64],
+                                 int *prev_dc) {
+    int q[64];
+    for (int i = 0; i < 64; ++i) {
+        q[i] = dv_jpeg_quantize(blk[i], qt[i]);
+    }
+
+    int diff = q[0] - *prev_dc;
+    *prev_dc = q[0];
+    int cat = dv_jpeg_bit_len(diff < 0 ? -diff : diff);
+    dv_jpeg_write_bits(bw, dc->code[cat], dc->size[cat]);
+    dv_jpeg_emit_amp(bw, diff, cat);
+
+    int run = 0;
+    for (int k = 1; k < 64; ++k) {
+        int val = q[dv_jpeg_zigzag[k]];
+        if (val == 0) {
+            ++run;
+            continue;
+        }
+        while (run > 15) {
+            dv_jpeg_write_bits(bw, ac->code[0xF0], ac->size[0xF0]);
+            run -= 16;
+        }
+        cat = dv_jpeg_bit_len(val < 0 ? -val : val);
+        int sym = (run << 4) | cat;
+        dv_jpeg_write_bits(bw, ac->code[sym], ac->size[sym]);
+        dv_jpeg_emit_amp(bw, val, cat);
+        run = 0;
+    }
+    if (run > 0) {
+        dv_jpeg_write_bits(bw, ac->code[0x00], ac->size[0x00]);
+    }
+}
+
+static void dv_jpeg_write_dht(dv_jpeg_bw_t *bw, uint8_t class_id,
+                              const uint8_t bits[17], const uint8_t *vals, int nvals) {
+    dv_jpeg_raw_u8(bw, 0xFF);
+    dv_jpeg_raw_u8(bw, 0xC4);
+    dv_jpeg_raw_u16(bw, (uint16_t)(2 + 1 + 16 + nvals));
+    dv_jpeg_raw_u8(bw, class_id);
+    for (int i = 1; i <= 16; ++i) {
+        dv_jpeg_raw_u8(bw, bits[i]);
+    }
+    for (int i = 0; i < nvals; ++i) {
+        dv_jpeg_raw_u8(bw, vals[i]);
+    }
+}
+
+/* Encodes packed RGB888 as a baseline 4:2:0 JFIF JPEG into dst.
+ * Returns false on invalid input, buffer overflow, or cooperative abort. */
+static bool dv_jpeg_encode_rgb(const uint8_t *rgb, int w, int h, int quality,
+                               uint8_t *dst, size_t dst_cap, size_t *out_len,
+                               dv_jpeg_abort_fn abort_fn, void *abort_ctx) {
+    if (!rgb || !dst || !out_len || w <= 0 || h <= 0) {
+        return false;
+    }
+    *out_len = 0;
+
+    int qt_luma[64];
+    int qt_chroma[64];
+    dv_jpeg_build_qtables(quality, qt_luma, qt_chroma);
+
+    dv_jpeg_huff_t dc_luma, ac_luma, dc_chroma, ac_chroma;
+    dv_jpeg_build_huff(&dc_luma, dv_jpeg_dc_luma_bits, dv_jpeg_dc_luma_vals, 12);
+    dv_jpeg_build_huff(&ac_luma, dv_jpeg_ac_luma_bits, dv_jpeg_ac_luma_vals, 162);
+    dv_jpeg_build_huff(&dc_chroma, dv_jpeg_dc_chroma_bits, dv_jpeg_dc_chroma_vals, 12);
+    dv_jpeg_build_huff(&ac_chroma, dv_jpeg_ac_chroma_bits, dv_jpeg_ac_chroma_vals, 162);
+
+    dv_jpeg_bw_t bw;
+    memset(&bw, 0, sizeof(bw));
+    bw.buf = dst;
+    bw.cap = dst_cap;
+
+    /* SOI + JFIF APP0. */
+    dv_jpeg_raw_u8(&bw, 0xFF);
+    dv_jpeg_raw_u8(&bw, 0xD8);
+    dv_jpeg_raw_u8(&bw, 0xFF);
+    dv_jpeg_raw_u8(&bw, 0xE0);
+    dv_jpeg_raw_u16(&bw, 16);
+    dv_jpeg_raw_u8(&bw, 'J');
+    dv_jpeg_raw_u8(&bw, 'F');
+    dv_jpeg_raw_u8(&bw, 'I');
+    dv_jpeg_raw_u8(&bw, 'F');
+    dv_jpeg_raw_u8(&bw, 0x00);
+    dv_jpeg_raw_u8(&bw, 1); /* major */
+    dv_jpeg_raw_u8(&bw, 1); /* minor */
+    dv_jpeg_raw_u8(&bw, 0); /* density units */
+    dv_jpeg_raw_u16(&bw, 1);
+    dv_jpeg_raw_u16(&bw, 1);
+    dv_jpeg_raw_u8(&bw, 0);
+    dv_jpeg_raw_u8(&bw, 0);
+
+    /* DQT: luminance table 0, chrominance table 1. */
+    dv_jpeg_raw_u8(&bw, 0xFF);
+    dv_jpeg_raw_u8(&bw, 0xDB);
+    dv_jpeg_raw_u16(&bw, 2 + 65 + 65);
+    dv_jpeg_raw_u8(&bw, 0x00);
+    for (int i = 0; i < 64; ++i) {
+        dv_jpeg_raw_u8(&bw, (uint8_t)qt_luma[dv_jpeg_zigzag[i]]);
+    }
+    dv_jpeg_raw_u8(&bw, 0x01);
+    for (int i = 0; i < 64; ++i) {
+        dv_jpeg_raw_u8(&bw, (uint8_t)qt_chroma[dv_jpeg_zigzag[i]]);
+    }
+
+    /* SOF0: 8-bit, 3 components, Y 2x2, Cb/Cr 1x1 (4:2:0). */
+    dv_jpeg_raw_u8(&bw, 0xFF);
+    dv_jpeg_raw_u8(&bw, 0xC0);
+    dv_jpeg_raw_u16(&bw, 17);
+    dv_jpeg_raw_u8(&bw, 8);
+    dv_jpeg_raw_u16(&bw, (uint16_t)h);
+    dv_jpeg_raw_u16(&bw, (uint16_t)w);
+    dv_jpeg_raw_u8(&bw, 3);
+    dv_jpeg_raw_u8(&bw, 1);
+    dv_jpeg_raw_u8(&bw, 0x22);
+    dv_jpeg_raw_u8(&bw, 0);
+    dv_jpeg_raw_u8(&bw, 2);
+    dv_jpeg_raw_u8(&bw, 0x11);
+    dv_jpeg_raw_u8(&bw, 1);
+    dv_jpeg_raw_u8(&bw, 3);
+    dv_jpeg_raw_u8(&bw, 0x11);
+    dv_jpeg_raw_u8(&bw, 1);
+
+    /* DHT: standard Annex-K tables. */
+    dv_jpeg_write_dht(&bw, 0x00, dv_jpeg_dc_luma_bits, dv_jpeg_dc_luma_vals, 12);
+    dv_jpeg_write_dht(&bw, 0x10, dv_jpeg_ac_luma_bits, dv_jpeg_ac_luma_vals, 162);
+    dv_jpeg_write_dht(&bw, 0x01, dv_jpeg_dc_chroma_bits, dv_jpeg_dc_chroma_vals, 12);
+    dv_jpeg_write_dht(&bw, 0x11, dv_jpeg_ac_chroma_bits, dv_jpeg_ac_chroma_vals, 162);
+
+    /* SOS. */
+    dv_jpeg_raw_u8(&bw, 0xFF);
+    dv_jpeg_raw_u8(&bw, 0xDA);
+    dv_jpeg_raw_u16(&bw, 12);
+    dv_jpeg_raw_u8(&bw, 3);
+    dv_jpeg_raw_u8(&bw, 1);
+    dv_jpeg_raw_u8(&bw, 0x00);
+    dv_jpeg_raw_u8(&bw, 2);
+    dv_jpeg_raw_u8(&bw, 0x11);
+    dv_jpeg_raw_u8(&bw, 3);
+    dv_jpeg_raw_u8(&bw, 0x11);
+    dv_jpeg_raw_u8(&bw, 0);
+    dv_jpeg_raw_u8(&bw, 63);
+    dv_jpeg_raw_u8(&bw, 0);
+
+    if (bw.overflow) {
+        return false;
+    }
+
+    int prev_dc[3] = {0, 0, 0};
+    int mcu_w = (w + 15) / 16;
+    int mcu_h = (h + 15) / 16;
+    int16_t yblk[4][64];
+    int16_t cbblk[64];
+    int16_t crblk[64];
+
+    for (int my = 0; my < mcu_h; ++my) {
+        if (abort_fn && (my & 3) == 0 && abort_fn(abort_ctx)) {
+            return false;
+        }
+        for (int mx = 0; mx < mcu_w; ++mx) {
+            memset(cbblk, 0, sizeof(cbblk));
+            memset(crblk, 0, sizeof(crblk));
+
+            for (int yy = 0; yy < 16; ++yy) {
+                int sy = my * 16 + yy;
+                if (sy >= h) {
+                    sy = h - 1;
+                }
+                const uint8_t *row = rgb + (size_t)sy * (size_t)w * 3u;
+                for (int xx = 0; xx < 16; ++xx) {
+                    int sx = mx * 16 + xx;
+                    if (sx >= w) {
+                        sx = w - 1;
+                    }
+                    const uint8_t *px = row + (size_t)sx * 3u;
+                    int r = px[0];
+                    int g = px[1];
+                    int b = px[2];
+                    int yv = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+                    int cbv = (-11059 * r - 21709 * g + 32768 * b + 8421376) >> 16;
+                    int crv = (32768 * r - 27439 * g - 5329 * b + 8421376) >> 16;
+                    if (yv < 0) yv = 0; else if (yv > 255) yv = 255;
+                    if (cbv < 0) cbv = 0; else if (cbv > 255) cbv = 255;
+                    if (crv < 0) crv = 0; else if (crv > 255) crv = 255;
+
+                    int bi = ((yy >> 3) << 1) | (xx >> 3);
+                    int bo = (yy & 7) * 8 + (xx & 7);
+                    yblk[bi][bo] = (int16_t)(yv - 128);
+                    int ci = (yy >> 1) * 8 + (xx >> 1);
+                    cbblk[ci] = (int16_t)(cbblk[ci] + cbv);
+                    crblk[ci] = (int16_t)(crblk[ci] + crv);
+                }
+            }
+            for (int i = 0; i < 64; ++i) {
+                /* 2x2 chroma average, then level-shift to signed samples. */
+                cbblk[i] = (int16_t)(((cbblk[i] + 2) >> 2) - 128);
+                crblk[i] = (int16_t)(((crblk[i] + 2) >> 2) - 128);
+            }
+
+            for (int bi = 0; bi < 4; ++bi) {
+                dv_fdct_8x8(yblk[bi]);
+                dv_jpeg_encode_block(&bw, &dc_luma, &ac_luma, yblk[bi], qt_luma, &prev_dc[0]);
+            }
+            dv_fdct_8x8(cbblk);
+            dv_jpeg_encode_block(&bw, &dc_chroma, &ac_chroma, cbblk, qt_chroma, &prev_dc[1]);
+            dv_fdct_8x8(crblk);
+            dv_jpeg_encode_block(&bw, &dc_chroma, &ac_chroma, crblk, qt_chroma, &prev_dc[2]);
+
+            if (bw.overflow) {
+                return false;
+            }
+        }
+    }
+
+    dv_jpeg_flush_bits(&bw);
+    dv_jpeg_raw_u8(&bw, 0xFF);
+    dv_jpeg_raw_u8(&bw, 0xD9); /* EOI */
+    if (bw.overflow) {
+        return false;
+    }
+    *out_len = bw.len;
     return true;
 }
 
@@ -826,8 +1434,10 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                       !dv_server_stopping_or_busy(srv, true);
 
         char *qmark = strchr(raw_path, '?');
+        const char *query = "";
         if (qmark) {
             *qmark = '\0';
+            query = qmark + 1;
         }
 
         int send_rc = 0;
@@ -895,41 +1505,121 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                    (strcmp(raw_path, "/api/preview/cam0") == 0 ||
                     strcmp(raw_path, "/api/preview/cam1") == 0)) {
             int cam_idx = (raw_path[strlen(raw_path) - 1] == '1') ? 1 : 0;
-            dv_bmp_buf_t *buf = NULL;
-            size_t bmp_len = 0;
-            uint64_t seq = 0;
+            bool want_bmp = dv_ci_contains(query, strlen(query), "fmt=bmp");
+            dv_preview_cam_t *cam = &srv->preview[cam_idx];
+            int fail_status = 0;
+            const char *fail_msg = NULL;
 
             pthread_mutex_lock(srv->mu);
             uint64_t req_now_us = dv_http_now_us();
             if (req_now_us > srv->last_preview_req_us) {
                 srv->last_preview_req_us = req_now_us;
             }
-            dv_bmp_buf_t *active = srv->preview[cam_idx].active;
-            if (active && active->valid && active->data && active->len > 0) {
-                active->refcnt++;
-                buf = active;
-                bmp_len = active->len;
-                seq = active->seq;
-            }
-            pthread_mutex_unlock(srv->mu);
 
-            if (!buf) {
-                const char *err = "{\"ok\":false,\"error\":\"no preview frame published yet\"}";
-                send_rc = dv_send_response(srv, cfd,503, "Service Unavailable", "application/json",
-                                           NULL, err, strlen(err), 0, use_ka);
+            if (want_bmp) {
+                /* Backward-compatible path: encode BMP on demand from the raw
+                 * staging copy so the vision thread never touches BMP again. */
+                if (!cam->stage_valid || !cam->stage_rgb) {
+                    fail_status = 503;
+                    fail_msg = "{\"ok\":false,\"error\":\"no preview frame published yet\"}";
+                    pthread_mutex_unlock(srv->mu);
+                } else {
+                    int w = cam->stage_w;
+                    int h = cam->stage_h;
+                    uint64_t seq = cam->stage_seq;
+                    size_t rgb_bytes = (size_t)w * (size_t)h * 3u;
+                    uint8_t *rgb_copy = (uint8_t *)malloc(rgb_bytes);
+                    if (!rgb_copy) {
+                        fail_status = 500;
+                        fail_msg = "{\"ok\":false,\"error\":\"oom\"}";
+                        pthread_mutex_unlock(srv->mu);
+                    } else {
+                        memcpy(rgb_copy, cam->stage_rgb, rgb_bytes);
+                        pthread_mutex_unlock(srv->mu);
+
+                        size_t row_bytes = (((size_t)w * 3u + 3u) / 4u) * 4u;
+                        size_t bmp_cap = 54u + row_bytes * (size_t)h;
+                        uint8_t *bmp = (uint8_t *)malloc(bmp_cap);
+                        size_t bmp_len = 0;
+                        bool bmp_ok = bmp &&
+                            dv_encode_rgb_into_bmp(bmp, bmp_cap, rgb_copy, w, h, &bmp_len);
+                        free(rgb_copy);
+                        if (!bmp_ok) {
+                            free(bmp);
+                            fail_status = 500;
+                            fail_msg = "{\"ok\":false,\"error\":\"bmp encode failed\"}";
+                        } else {
+                            char extra[192];
+                            snprintf(extra, sizeof(extra),
+                                     "X-DV-Seq: %" PRIu64 "\r\n"
+                                     "X-Frame-Seq: %" PRIu64 "\r\n"
+                                     "Access-Control-Expose-Headers: X-DV-Seq, X-Frame-Seq\r\n",
+                                     seq, seq);
+                            send_rc = dv_send_response(srv, cfd,200, "OK", "image/bmp", extra,
+                                                       is_head ? NULL : bmp,
+                                                       is_head ? 0 : bmp_len, bmp_len, use_ka);
+                            free(bmp);
+                        }
+                    }
+                }
             } else {
-                char extra[192];
-                snprintf(extra, sizeof(extra),
-                         "X-DV-Seq: %" PRIu64 "\r\n"
-                         "X-Frame-Seq: %" PRIu64 "\r\n"
-                         "Access-Control-Expose-Headers: X-DV-Seq, X-Frame-Seq\r\n",
-                         seq, seq);
-                send_rc = dv_send_response(srv, cfd,200, "OK", "image/bmp", extra,
-                                           is_head ? NULL : buf->data,
-                                           is_head ? 0 : bmp_len, bmp_len, use_ka);
-                pthread_mutex_lock(srv->mu);
-                buf->refcnt--;
-                pthread_mutex_unlock(srv->mu);
+                /* Default path: async-encoded JPEG. Wait briefly for the
+                 * encoder to catch up with the latest published seq so a GET
+                 * right after a publish always returns that exact frame. */
+                bool have_stage = cam->stage_valid && cam->stage_rgb != NULL;
+                if (!have_stage &&
+                    (!cam->active || !cam->active->valid || cam->active->len == 0)) {
+                    fail_status = 503;
+                    fail_msg = "{\"ok\":false,\"error\":\"no preview frame published yet\"}";
+                    pthread_mutex_unlock(srv->mu);
+                } else {
+                    uint64_t want_seq = cam->stage_seq;
+                    struct timespec deadline;
+                    dv_abs_deadline_ms(&deadline, DV_HTTP_JPEG_WAIT_MS);
+                    while (!srv->enc_stop) {
+                        dv_preview_buf_t *cur = cam->active;
+                        if (cur && cur->valid && cur->len > 0 &&
+                            (!have_stage || cur->seq >= want_seq)) {
+                            break;
+                        }
+                        if (pthread_cond_timedwait(&srv->preview_cv, srv->mu, &deadline) != 0) {
+                            break;
+                        }
+                    }
+                    dv_preview_buf_t *cur = cam->active;
+                    if (cur && cur->valid && cur->data && cur->len > 0) {
+                        cur->refcnt++;
+                        const uint8_t *jpeg = cur->data;
+                        size_t jpeg_len = cur->len;
+                        uint64_t seq = cur->seq;
+                        pthread_mutex_unlock(srv->mu);
+
+                        char extra[192];
+                        snprintf(extra, sizeof(extra),
+                                 "X-DV-Seq: %" PRIu64 "\r\n"
+                                 "X-Frame-Seq: %" PRIu64 "\r\n"
+                                 "Access-Control-Expose-Headers: X-DV-Seq, X-Frame-Seq\r\n",
+                                 seq, seq);
+                        send_rc = dv_send_response(srv, cfd,200, "OK", "image/jpeg", extra,
+                                                   is_head ? NULL : jpeg,
+                                                   is_head ? 0 : jpeg_len, jpeg_len, use_ka);
+                        pthread_mutex_lock(srv->mu);
+                        cur->refcnt--;
+                        pthread_mutex_unlock(srv->mu);
+                    } else {
+                        fail_status = 503;
+                        fail_msg = "{\"ok\":false,\"error\":\"no preview frame published yet\"}";
+                        pthread_mutex_unlock(srv->mu);
+                    }
+                }
+            }
+
+            if (fail_status != 0) {
+                send_rc = dv_send_response(srv, cfd, fail_status,
+                                           fail_status == 503 ? "Service Unavailable"
+                                                              : "Internal Server Error",
+                                           "application/json", NULL,
+                                           fail_msg, strlen(fail_msg), 0, use_ka);
             }
         } else {
             const char *not_found = "{\"ok\":false,\"error\":\"not found\"}";
@@ -1045,6 +1735,155 @@ static void dv_set_nonblock(int fd) {
     }
 }
 
+static bool dv_preview_enc_abort(void *ctx) {
+    dv_http_server_t *srv = (dv_http_server_t *)ctx;
+    pthread_mutex_lock(srv->mu);
+    bool stop = srv->enc_stop;
+    pthread_mutex_unlock(srv->mu);
+    return stop;
+}
+
+/* Encodes one staged frame into a free JPEG pool slot and atomically swaps it
+ * in as the camera's active frame. Runs only on the preview-encoder thread. */
+static void dv_preview_enc_one(dv_http_server_t *srv, int cam_idx,
+                               const uint8_t *rgb, int w, int h, uint64_t seq) {
+    dv_preview_cam_t *cam = &srv->preview[cam_idx];
+
+    dv_preview_buf_t *slot = NULL;
+    pthread_mutex_lock(srv->mu);
+    if (!srv->enc_stop) {
+        for (int i = 0; i < DV_HTTP_PREVIEW_POOL_SLOTS; ++i) {
+            if (cam->pool[i].refcnt == 0) {
+                slot = &cam->pool[i];
+                slot->refcnt = 1;
+                slot->valid = false;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(srv->mu);
+    if (!slot) {
+        return; /* every slot is referenced by an in-flight response */
+    }
+
+    if (slot->cap < DV_HTTP_JPEG_SLOT_INIT) {
+        uint8_t *p = (uint8_t *)realloc(slot->data, DV_HTTP_JPEG_SLOT_INIT);
+        if (!p) {
+            pthread_mutex_lock(srv->mu);
+            slot->refcnt--;
+            pthread_mutex_unlock(srv->mu);
+            return;
+        }
+        slot->data = p;
+        slot->cap = DV_HTTP_JPEG_SLOT_INIT;
+    }
+
+    size_t out_len = 0;
+    bool ok = dv_jpeg_encode_rgb(rgb, w, h, DV_HTTP_JPEG_QUALITY,
+                                 slot->data, slot->cap, &out_len,
+                                 dv_preview_enc_abort, srv);
+    if (!ok && slot->cap < DV_HTTP_JPEG_SLOT_MAX) {
+        /* A busy scene may exceed the initial slot; grow once to the hard cap. */
+        pthread_mutex_lock(srv->mu);
+        bool stopping = srv->enc_stop;
+        pthread_mutex_unlock(srv->mu);
+        if (!stopping) {
+            uint8_t *p = (uint8_t *)realloc(slot->data, DV_HTTP_JPEG_SLOT_MAX);
+            if (p) {
+                slot->data = p;
+                slot->cap = DV_HTTP_JPEG_SLOT_MAX;
+                ok = dv_jpeg_encode_rgb(rgb, w, h, DV_HTTP_JPEG_QUALITY,
+                                        slot->data, slot->cap, &out_len,
+                                        dv_preview_enc_abort, srv);
+            }
+        }
+    }
+
+    pthread_mutex_lock(srv->mu);
+    if (ok) {
+        dv_preview_buf_t *prev = cam->active;
+        slot->len = out_len;
+        slot->width = w;
+        slot->height = h;
+        slot->seq = seq;
+        slot->valid = true;
+        cam->active = slot; /* writer's refcnt=1 becomes the active reference */
+        if (prev) {
+            prev->refcnt--;
+        }
+        pthread_cond_broadcast(&srv->preview_cv);
+    } else {
+        slot->refcnt--;
+    }
+    pthread_mutex_unlock(srv->mu);
+}
+
+/* Dedicated background preview encoder. Coalesces frames: it always encodes
+ * the latest staged RGB for each camera and drops intermediate generations. */
+static void *dv_preview_encoder_main(void *arg) {
+    dv_http_server_t *srv = (dv_http_server_t *)arg;
+    uint8_t *work[2] = {NULL, NULL};
+    size_t work_cap[2] = {0u, 0u};
+    int next_cam = 0;
+
+    for (;;) {
+        int cam_idx = -1;
+        int w = 0;
+        int h = 0;
+        uint64_t seq = 0;
+
+        pthread_mutex_lock(srv->mu);
+        for (;;) {
+            if (srv->enc_stop) {
+                break;
+            }
+            for (int i = 0; i < 2; ++i) {
+                int c = (next_cam + i) & 1;
+                dv_preview_cam_t *cam = &srv->preview[c];
+                if (cam->stage_valid && cam->stage_gen > cam->encoded_gen) {
+                    cam_idx = c;
+                    break;
+                }
+            }
+            if (cam_idx >= 0) {
+                break;
+            }
+            pthread_cond_wait(&srv->preview_cv, srv->mu);
+        }
+        if (srv->enc_stop || cam_idx < 0) {
+            pthread_mutex_unlock(srv->mu);
+            break;
+        }
+
+        dv_preview_cam_t *cam = &srv->preview[cam_idx];
+        size_t need = (size_t)cam->stage_w * (size_t)cam->stage_h * 3u;
+        if (work_cap[cam_idx] < need) {
+            uint8_t *p = (uint8_t *)realloc(work[cam_idx], need);
+            if (!p) {
+                cam->encoded_gen = cam->stage_gen; /* drop frame, keep serving */
+                pthread_mutex_unlock(srv->mu);
+                next_cam = cam_idx ^ 1;
+                continue;
+            }
+            work[cam_idx] = p;
+            work_cap[cam_idx] = need;
+        }
+        memcpy(work[cam_idx], cam->stage_rgb, need);
+        w = cam->stage_w;
+        h = cam->stage_h;
+        seq = cam->stage_seq;
+        cam->encoded_gen = cam->stage_gen;
+        pthread_mutex_unlock(srv->mu);
+        next_cam = cam_idx ^ 1;
+
+        dv_preview_enc_one(srv, cam_idx, work[cam_idx], w, h, seq);
+    }
+
+    free(work[0]);
+    free(work[1]);
+    return NULL;
+}
+
 dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
     dv_http_server_t *srv = (dv_http_server_t *)calloc(1, sizeof(*srv));
     if (!srv) {
@@ -1087,6 +1926,17 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
         return NULL;
     }
     srv->queue_cv_init = true;
+    if (pthread_cond_init(&srv->preview_cv, NULL) != 0) {
+        pthread_cond_destroy(&srv->queue_cv);
+        srv->queue_cv_init = false;
+        pthread_mutex_destroy(&srv->queue_mu);
+        srv->queue_mu_init = false;
+        pthread_mutex_destroy(srv->mu);
+        free(srv->mu);
+        free(srv);
+        return NULL;
+    }
+    srv->preview_cv_init = true;
 
     if (pipe(srv->wake_pipe) != 0) {
         dv_http_stop(srv);
@@ -1138,6 +1988,12 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
         srv->workers_started++;
     }
 
+    if (pthread_create(&srv->preview_enc_thread, NULL, dv_preview_encoder_main, srv) != 0) {
+        dv_http_stop(srv);
+        return NULL;
+    }
+    srv->preview_enc_started = true;
+
     if (pthread_create(&srv->thread, NULL, dv_http_thread_main, srv) != 0) {
         dv_http_stop(srv);
         return NULL;
@@ -1185,7 +2041,8 @@ void dv_http_publish_preview_rgb(dv_http_server_t *srv,
                                  int width,
                                  int height,
                                  uint64_t seq) {
-    if (!srv || !srv->mu || !rgb || (cam_idx != 0 && cam_idx != 1)) {
+    if (!srv || !srv->mu || !srv->preview_cv_init || !rgb ||
+        (cam_idx != 0 && cam_idx != 1)) {
         return;
     }
     if (width <= 0 || height <= 0 ||
@@ -1193,40 +2050,30 @@ void dv_http_publish_preview_rgb(dv_http_server_t *srv,
         return;
     }
 
-    /* Acquire an unreferenced BMP pool slot under a <0.01 ms lock hold. */
-    dv_bmp_buf_t *slot = NULL;
+    /* Vision-thread fast path: copy the RGB frame into the staging slot and
+     * wake the encoder. JPEG/BMP encoding never happens on this thread. */
+    size_t need = (size_t)width * (size_t)height * 3u;
     pthread_mutex_lock(srv->mu);
     dv_preview_cam_t *cam = &srv->preview[cam_idx];
-    for (int i = 0; i < DV_HTTP_BMP_POOL_SLOTS; ++i) {
-        if (cam->pool[i].refcnt == 0) {
-            slot = &cam->pool[i];
-            slot->refcnt = 1;
-            slot->valid = false;
-            break;
+    if (cam->stage_cap < need) {
+        uint8_t *p = (uint8_t *)realloc(cam->stage_rgb, need);
+        if (!p) {
+            pthread_mutex_unlock(srv->mu);
+            return;
         }
+        cam->stage_rgb = p;
+        cam->stage_cap = need;
     }
-    pthread_mutex_unlock(srv->mu);
-
-    if (!slot) {
-        return;
-    }
-
-    /* Encode RGB -> 24-bit BMP outside any mutex, reusing pre-allocated slot memory. */
-    if (!dv_encode_rgb_into_bmp(slot, rgb, width, height, seq)) {
-        pthread_mutex_lock(srv->mu);
-        slot->refcnt--;
-        pthread_mutex_unlock(srv->mu);
-        return;
-    }
-
-    /* Atomically swap active BMP pointer under a <0.01 ms lock hold. */
-    pthread_mutex_lock(srv->mu);
-    dv_bmp_buf_t *prev = cam->active;
-    slot->valid = true;
-    cam->active = slot; /* transfers writer's refcnt=1 to active slot */
-    if (prev) {
-        prev->refcnt--;
-    }
+    memcpy(cam->stage_rgb, rgb, need);
+    cam->stage_w = width;
+    cam->stage_h = height;
+    cam->stage_seq = seq;
+    cam->stage_valid = true;
+    cam->stage_gen++;
+    /* Broadcast, not signal: the same condvar also parks HTTP workers waiting
+     * for a fresh JPEG, and a signal could wake a worker instead of the
+     * encoder, leaving the encoder asleep until the next publish. */
+    pthread_cond_broadcast(&srv->preview_cv);
     pthread_mutex_unlock(srv->mu);
 }
 
@@ -1242,6 +2089,14 @@ void dv_http_stop(dv_http_server_t *srv) {
         }
         pthread_mutex_unlock(&srv->queue_mu);
     }
+    /* Wake the preview encoder and any worker waiting for a fresh JPEG so the
+     * shutdown path never waits out DV_HTTP_JPEG_WAIT_MS. */
+    if (srv->mu && srv->preview_cv_init) {
+        pthread_mutex_lock(srv->mu);
+        srv->enc_stop = true;
+        pthread_cond_broadcast(&srv->preview_cv);
+        pthread_mutex_unlock(srv->mu);
+    }
     if (srv->wake_pipe[1] >= 0) {
         char b = 1;
         ssize_t ignored = write(srv->wake_pipe[1], &b, 1u);
@@ -1250,6 +2105,10 @@ void dv_http_stop(dv_http_server_t *srv) {
     if (srv->thread_started) {
         pthread_join(srv->thread, NULL);
         srv->thread_started = false;
+    }
+    if (srv->preview_enc_started) {
+        pthread_join(srv->preview_enc_thread, NULL);
+        srv->preview_enc_started = false;
     }
     if (srv->queue_mu_init && srv->queue_cv_init) {
         pthread_mutex_lock(&srv->queue_mu);
@@ -1282,10 +2141,17 @@ void dv_http_stop(dv_http_server_t *srv) {
     }
     for (int c = 0; c < 2; ++c) {
         srv->preview[c].active = NULL;
-        for (int i = 0; i < DV_HTTP_BMP_POOL_SLOTS; ++i) {
+        for (int i = 0; i < DV_HTTP_PREVIEW_POOL_SLOTS; ++i) {
             free(srv->preview[c].pool[i].data);
             srv->preview[c].pool[i].data = NULL;
         }
+        free(srv->preview[c].stage_rgb);
+        srv->preview[c].stage_rgb = NULL;
+        srv->preview[c].stage_cap = 0;
+    }
+    if (srv->preview_cv_init) {
+        pthread_cond_destroy(&srv->preview_cv);
+        srv->preview_cv_init = false;
     }
     if (srv->queue_cv_init) {
         pthread_cond_destroy(&srv->queue_cv);

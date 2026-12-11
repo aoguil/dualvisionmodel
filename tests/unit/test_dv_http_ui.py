@@ -1,4 +1,4 @@
-"""Offline compilation, HTTP/JSON, BMP preview, and thin-UI tests for dualvisiond Lane C."""
+"""Offline compilation, HTTP/JSON, async JPEG/BMP preview, and thin-UI tests for dualvisiond Lane C."""
 
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -199,6 +199,33 @@ int main(void) {
             }
             printf("OK\n");
             fflush(stdout);
+        } else if (strncmp(line, "PUBLISH_TIMED", 13) == 0) {
+            int cam_idx = 0, w = 0, h = 0;
+            unsigned long long seq = 0;
+            if (sscanf(line + 13, "%d %d %d %llu", &cam_idx, &w, &h, &seq) == 4) {
+                size_t nbytes = (size_t)w * (size_t)h * 3u;
+                uint8_t *rgb = (uint8_t *)malloc(nbytes);
+                if (rgb) {
+                    for (int y = 0; y < h; ++y) {
+                        for (int x = 0; x < w; ++x) {
+                            size_t off = ((size_t)y * (size_t)w + (size_t)x) * 3u;
+                            rgb[off + 0] = (uint8_t)((x * 3) & 255);
+                            rgb[off + 1] = (uint8_t)((y * 5) & 255);
+                            rgb[off + 2] = (uint8_t)(cam_idx ? 200 : 100);
+                        }
+                    }
+                    rgb[0] = 250; rgb[1] = 120; rgb[2] = 40;
+                    size_t br = ((size_t)(h - 1) * (size_t)w + (size_t)(w - 1)) * 3u;
+                    rgb[br + 0] = 10; rgb[br + 1] = 200; rgb[br + 2] = 90;
+
+                    uint64_t t0 = now_us();
+                    dv_http_publish_preview_rgb(srv, cam_idx, rgb, w, h, (uint64_t)seq);
+                    uint64_t t1 = now_us();
+                    printf("PUBLISH_NS %llu\n", (unsigned long long)((t1 - t0) * 1000ull));
+                    free(rgb);
+                }
+            }
+            fflush(stdout);
         } else if (strncmp(line, "CHECK_PREVIEW_REQ", 17) == 0) {
             unsigned long long offset_us = 0;
             sscanf(line + 17, "%llu", &offset_us);
@@ -223,6 +250,16 @@ int main(void) {
             printf("V4L2_STUB %d %d %llu\n", cam == NULL ? 1 : 0, pr,
                    (unsigned long long)stats.pairs_emitted);
             fflush(stdout);
+        } else if (strncmp(line, "STOP_TIMED", 10) == 0) {
+            /* Times dv_http_stop() itself (encoder join included), then exits
+             * without calling dv_http_stop() a second time. */
+            uint64_t t0 = now_us();
+            dv_http_stop(srv);
+            uint64_t t1 = now_us();
+            printf("STOP_NS %llu\n", (unsigned long long)((t1 - t0) * 1000ull));
+            fflush(stdout);
+            pthread_mutex_destroy(&st.mu);
+            return 0;
         }
     }
 
@@ -556,7 +593,20 @@ def test_preview_bmp_and_ondemand_request_flag(http_harness):
     assert cmd("PUBLISH_PREVIEW 0 65 37 101") == "OK"
     assert cmd("PUBLISH_PREVIEW 1 64 36 102") == "OK"
 
-    status, headers, bmp = _http_get(f"{base_url}/api/preview/cam0?t=123456")
+    # Default preview format is now async JPEG for odd/non-aligned dimensions too.
+    status, headers, jpeg = _http_get(f"{base_url}/api/preview/cam0?t=123456")
+    assert status == 200
+    assert "image/jpeg" in headers.get("Content-Type", "")
+    assert headers.get("X-Frame-Seq") == "101"
+    assert headers.get("X-DV-Seq") == "101"
+    assert jpeg[:2] == b"\xff\xd8" and jpeg[-2:] == b"\xff\xd9"
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    decoded = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None and decoded.shape == (37, 65, 3)
+
+    # Explicit ?fmt=bmp keeps the legacy 24-bit BMP path (row padding included).
+    status, headers, bmp = _http_get(f"{base_url}/api/preview/cam0?fmt=bmp&t=123456")
     assert status == 200
     assert "image/bmp" in headers.get("Content-Type", "")
     assert headers.get("X-Frame-Seq") == "101"
@@ -580,7 +630,7 @@ def test_preview_bmp_and_ondemand_request_flag(http_harness):
     # Row padding byte is 0
     assert bmp[54 + 65 * 3] == 0
 
-    status1, headers1, bmp1 = _http_get(f"{base_url}/api/preview/cam1")
+    status1, headers1, bmp1 = _http_get(f"{base_url}/api/preview/cam1?fmt=bmp")
     assert status1 == 200
     assert "image/bmp" in headers1.get("Content-Type", "")
     assert bmp1[:2] == b"BM"
@@ -656,7 +706,8 @@ def test_head_root_and_health_endpoints(http_harness):
 
 
 def test_concurrent_full_bmp_preview_and_status_nonblocking(http_harness):
-    """Concurrent 480x270 BMP previews and /api/status succeed cleanly even with an idle preconnect socket."""
+    """Concurrent 480x270 legacy BMP previews and /api/status succeed cleanly even
+    with an idle preconnect socket."""
     base_url, cmd = http_harness
     assert cmd("PUBLISH_SAMPLE") == "OK"
     assert cmd("PUBLISH_PREVIEW 0 480 270 501") == "OK"
@@ -668,7 +719,7 @@ def test_concurrent_full_bmp_preview_and_status_nonblocking(http_harness):
         t0 = time.monotonic()
 
         def fetch_cam(cam_idx: int):
-            st, hdrs, bmp = _http_get(f"{base_url}/api/preview/cam{cam_idx}?t={cam_idx}")
+            st, hdrs, bmp = _http_get(f"{base_url}/api/preview/cam{cam_idx}?fmt=bmp&t={cam_idx}")
             assert st == 200
             assert "image/bmp" in hdrs.get("Content-Type", "")
             assert bmp[:2] == b"BM"
@@ -704,8 +755,8 @@ def test_concurrent_full_bmp_preview_and_status_nonblocking(http_harness):
 
 
 def test_preview_x_dv_seq_header_and_localhost_latency(http_harness):
-    """Preview responses carry X-DV-Seq for the exact published frame and serve a
-    valid 24-bit BMP in < 15 ms median on localhost (pre-encoded once per publish)."""
+    """Default JPEG previews carry X-DV-Seq for the exact published frame and serve
+    in < 15 ms median on localhost; ?fmt=bmp keeps the legacy BMP contract."""
     base_url, cmd = http_harness
     parsed = urllib.parse.urlparse(base_url)
     host, port = parsed.hostname, parsed.port
@@ -714,13 +765,28 @@ def test_preview_x_dv_seq_header_and_localhost_latency(http_harness):
     assert cmd("PUBLISH_PREVIEW 1 480 270 778") == "OK"
 
     for cam_idx, expected_seq in ((0, 777), (1, 778)):
-        status, headers, bmp, _ = _raw_http_get(host, port, f"/api/preview/cam{cam_idx}")
+        # Default: image/jpeg with matching seq headers.
+        status, headers, jpeg, _ = _raw_http_get(host, port, f"/api/preview/cam{cam_idx}")
         assert status == 200
         assert headers.get("x-dv-seq") == str(expected_seq)
         assert headers.get("x-frame-seq") == str(expected_seq)
-        assert "x-dv-seq" in headers.get("access-control-expose-headers", "").lower()
-        assert "image/bmp" in headers.get("content-type", "")
-        assert int(headers["content-length"]) == len(bmp)
+        expose = headers.get("access-control-expose-headers", "").lower()
+        assert "x-dv-seq" in expose and "x-frame-seq" in expose
+        assert headers.get("cache-control", "").lower() == "no-store"
+        assert "image/jpeg" in headers.get("content-type", "")
+        assert int(headers["content-length"]) == len(jpeg)
+        assert jpeg[:2] == b"\xff\xd8" and jpeg[-2:] == b"\xff\xd9"
+        assert len(jpeg) < 45 * 1024
+
+        # Backward-compatible ?fmt=bmp still serves the exact 24-bit BMP.
+        b_status, b_headers, bmp, _ = _raw_http_get(
+            host, port, f"/api/preview/cam{cam_idx}?fmt=bmp"
+        )
+        assert b_status == 200
+        assert b_headers.get("x-dv-seq") == str(expected_seq)
+        assert b_headers.get("x-frame-seq") == str(expected_seq)
+        assert "image/bmp" in b_headers.get("content-type", "")
+        assert int(b_headers["content-length"]) == len(bmp)
         assert bmp[:2] == b"BM"
         dib_size, w, h, planes, bpp = struct.unpack("<IiiHH", bmp[14:30])
         assert (dib_size, w, h, planes, bpp) == (40, 480, 270, 1, 24)
@@ -732,15 +798,30 @@ def test_preview_x_dv_seq_header_and_localhost_latency(http_harness):
         assert warm_status == 200
     samples = []
     for _ in range(9):
-        status, headers, bmp, elapsed_ms = _raw_http_get(host, port, "/api/preview/cam0")
+        status, headers, jpeg, elapsed_ms = _raw_http_get(host, port, "/api/preview/cam0")
         assert status == 200
         assert headers.get("x-dv-seq") == "777"
-        assert len(bmp) == 54 + 480 * 3 * 270
+        assert jpeg[:2] == b"\xff\xd8" and len(jpeg) < 45 * 1024
         samples.append(elapsed_ms)
     samples.sort()
     median_ms = samples[len(samples) // 2]
     assert median_ms < 15.0, (
-        f"localhost BMP preview median {median_ms:.2f} ms exceeds 15 ms: {samples}"
+        f"localhost JPEG preview median {median_ms:.2f} ms exceeds 15 ms: {samples}"
+    )
+
+    # The on-demand BMP fallback must stay responsive too (encoded per request
+    # from the raw staging copy, never on the vision thread).
+    bmp_samples = []
+    for _ in range(5):
+        b_status, _, bmp, elapsed_ms = _raw_http_get(
+            host, port, "/api/preview/cam0?fmt=bmp"
+        )
+        assert b_status == 200 and len(bmp) == 54 + 480 * 3 * 270
+        bmp_samples.append(elapsed_ms)
+    bmp_samples.sort()
+    bmp_median_ms = bmp_samples[len(bmp_samples) // 2]
+    assert bmp_median_ms < 50.0, (
+        f"localhost on-demand BMP median {bmp_median_ms:.2f} ms too slow: {bmp_samples}"
     )
 
 
@@ -760,9 +841,9 @@ def test_concurrent_eight_request_burst_zero_errors(http_harness):
         "/api/preview/cam1",
         "/api/status",
         "/api/preview/cam0",
-        "/api/preview/cam1",
+        "/api/preview/cam1?fmt=bmp",
         "/api/status",
-        "/api/preview/cam0",
+        "/api/preview/cam0?fmt=bmp",
     ]
     expected_bmp_len = 54 + 480 * 3 * 270
 
@@ -771,12 +852,16 @@ def test_concurrent_eight_request_burst_zero_errors(http_harness):
         assert status == 200, f"{path} -> HTTP {status}"
         if path == "/api/status":
             assert json.loads(body.decode("utf-8"))["seq"] == 42
-        elif path.endswith("cam0"):
-            assert headers.get("x-dv-seq") == "901"
+            return elapsed_ms
+        is_cam0 = "cam0" in path
+        assert headers.get("x-dv-seq") == ("901" if is_cam0 else "902")
+        if "fmt=bmp" in path:
+            assert "image/bmp" in headers.get("content-type", "")
             assert body[:2] == b"BM" and len(body) == expected_bmp_len
         else:
-            assert headers.get("x-dv-seq") == "902"
-            assert body[:2] == b"BM" and len(body) == expected_bmp_len
+            assert "image/jpeg" in headers.get("content-type", "")
+            assert body[:2] == b"\xff\xd8" and body[-2:] == b"\xff\xd9"
+            assert len(body) < 45 * 1024
         return elapsed_ms
 
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -800,6 +885,12 @@ def test_thin_ui_x_dv_seq_sync_ring_deadband_and_smoothing(http_harness, tmp_pat
     scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.DOTALL | re.IGNORECASE)
     assert len(scripts) == 1
     js = scripts[0]
+
+    # Preview pipeline is format-agnostic (default JPEG and legacy BMP both flow
+    # through blob() -> createImageBitmap/Image): no hardcoded BMP MIME or
+    # fmt=bmp request anywhere in the thin UI.
+    assert "image/bmp" not in html.lower()
+    assert "fmt=bmp" not in js
 
     # fetch() -> X-DV-Seq -> blob() -> createImageBitmap() atomic swap with a
     # decode() fallback that never mutates the active display image's .src.
@@ -937,4 +1028,265 @@ void dv_stm32_close(dv_stm32_uart_t *u) { (void)u; }
     assert "dualvisiond (RV1126B Standalone C99 Daemon)" in res.stdout
     assert "MOCK (30fps synthetic)" in res.stdout
     assert "http://127.0.0.1:" in res.stdout
+
+
+def test_preview_default_jpeg_quality_size_color_and_latency(http_harness):
+    """Default /api/preview/camN serves a standard 4:2:0 baseline JPEG that decodes
+    to the exact 480x270 frame with MAE < 12, weighs < 45 KB, matches X-DV-Seq,
+    and answers in < 15 ms median on localhost."""
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    base_url, cmd = http_harness
+    parsed = urllib.parse.urlparse(base_url)
+    host, port = parsed.hostname, parsed.port
+
+    w, h = 480, 270
+    yy, xx = np.mgrid[0:h, 0:w]
+    assert cmd(f"PUBLISH_PREVIEW 0 {w} {h} 6001") == "OK"
+    assert cmd(f"PUBLISH_PREVIEW 1 {w} {h} 6002") == "OK"
+
+    for cam_idx, expected_seq in ((0, 6001), (1, 6002)):
+        status, headers, jpeg, _ = _raw_http_get(
+            host, port, f"/api/preview/cam{cam_idx}"
+        )
+        assert status == 200
+        assert "image/jpeg" in headers.get("content-type", "")
+        assert headers.get("x-dv-seq") == str(expected_seq)
+        assert headers.get("x-frame-seq") == str(expected_seq)
+        expose = headers.get("access-control-expose-headers", "").lower()
+        assert "x-dv-seq" in expose and "x-frame-seq" in expose
+        assert headers.get("cache-control", "").lower() == "no-store"
+        assert int(headers["content-length"]) == len(jpeg)
+
+        # Standard JFIF baseline JPEG container: SOI, APP0/JFIF, DQT, SOF0,
+        # DHT, SOS, EOI. Entropy-coded bytes are stuffed, so marker scans are safe.
+        assert jpeg[:2] == b"\xff\xd8", "missing JPEG SOI"
+        assert jpeg[-2:] == b"\xff\xd9", "missing JPEG EOI"
+        assert jpeg[2:4] == b"\xff\xe0" and jpeg[6:11] == b"JFIF\x00"
+        assert b"\xff\xdb" in jpeg, "missing DQT"
+        assert b"\xff\xc0" in jpeg, "missing baseline SOF0"
+        assert b"\xff\xc4" in jpeg, "missing DHT"
+        assert b"\xff\xda" in jpeg, "missing SOS"
+
+        # 388 KB BMP -> < 45 KB JPEG for the same frame.
+        assert len(jpeg) < 45 * 1024, f"JPEG {len(jpeg)} bytes exceeds 45 KB"
+
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        assert img is not None, "cv2.imdecode rejected the JPEG"
+        assert img.shape == (h, w, 3), f"decoded shape {img.shape} != {(h, w, 3)}"
+
+        # Reconstruct the synthetic pattern in OpenCV BGR order and require
+        # accurate colors (mean absolute error < 12 per channel).
+        ref = np.empty((h, w, 3), dtype=np.uint8)
+        ref[:, :, 0] = 200 if cam_idx else 100  # B
+        ref[:, :, 1] = (yy * 5) & 255           # G
+        ref[:, :, 2] = (xx * 3) & 255           # R
+        mae = float(
+            np.abs(img.astype(np.int16) - ref.astype(np.int16)).mean()
+        )
+        assert mae < 12.0, f"cam{cam_idx} JPEG color MAE {mae:.2f} >= 12"
+
+    # Warm the loopback path, then measure request -> full-body latency.
+    for _ in range(3):
+        warm_status, _, _, _ = _raw_http_get(host, port, "/api/preview/cam0")
+        assert warm_status == 200
+    samples = []
+    for _ in range(9):
+        status, headers, jpeg, elapsed_ms = _raw_http_get(
+            host, port, "/api/preview/cam0"
+        )
+        assert status == 200 and headers.get("x-dv-seq") == "6001"
+        samples.append(elapsed_ms)
+    samples.sort()
+    median_ms = samples[len(samples) // 2]
+    assert median_ms < 15.0, (
+        f"localhost JPEG preview median {median_ms:.2f} ms exceeds 15 ms: {samples}"
+    )
+
+
+def test_preview_bmp_backward_compat_exact_bytes_and_seq(http_harness):
+    """GET /api/preview/camN?fmt=bmp keeps the legacy contract: a valid
+    388,854-byte 24-bit bottom-up BMP with the published X-DV-Seq."""
+    base_url, cmd = http_harness
+    parsed = urllib.parse.urlparse(base_url)
+    host, port = parsed.hostname, parsed.port
+
+    w, h = 480, 270
+    expected_bytes = 54 + w * 3 * h
+    assert expected_bytes == 388854  # exactly the legacy BMP size
+    assert cmd(f"PUBLISH_PREVIEW 0 {w} {h} 7001") == "OK"
+    assert cmd(f"PUBLISH_PREVIEW 1 {w} {h} 7002") == "OK"
+
+    for cam_idx, expected_seq, path in (
+        (0, 7001, "/api/preview/cam0?fmt=bmp"),
+        (1, 7002, "/api/preview/cam1?t=9&fmt=bmp"),
+    ):
+        status, headers, bmp, _ = _raw_http_get(host, port, path)
+        assert status == 200
+        assert "image/bmp" in headers.get("content-type", "")
+        assert headers.get("x-dv-seq") == str(expected_seq)
+        assert headers.get("x-frame-seq") == str(expected_seq)
+        assert int(headers["content-length"]) == len(bmp) == expected_bytes
+
+        file_size, _, _, data_off = struct.unpack("<IHHI", bmp[2:14])
+        dib_size, bw, bh, planes, bpp, comp, img_size = struct.unpack(
+            "<IiiHHII", bmp[14:38]
+        )
+        assert (file_size, data_off) == (expected_bytes, 54)
+        assert (dib_size, bw, bh, planes, bpp, comp) == (40, w, h, 1, 24, 0)
+        assert img_size == w * 3 * h
+
+        # Exact 24-bit bottom-up pixels: (0,0) marker and (w-1,h-1) marker.
+        row_bytes = w * 3
+        tl_off = 54 + (h - 1) * row_bytes
+        assert tuple(bmp[tl_off:tl_off + 3]) == (40, 120, 250)
+        br_off = 54 + (w - 1) * 3
+        assert tuple(bmp[br_off:br_off + 3]) == (90, 200, 10)
+
+
+def test_async_preview_publish_nonblocking_burst_and_stop_latency(http_harness):
+    """dv_http_publish_preview_rgb() only stages + signals the encoder
+    (median < 0.2 ms, never a synchronous JPEG/BMP encode), an 8-request burst
+    of mixed JPEG/BMP/status succeeds, and dv_http_stop() joins the encoder in
+    < 250 ms."""
+    parsed = urllib.parse.urlparse(http_harness.base_url)
+    host = parsed.hostname
+    proc, port = _spawn_harness(http_harness.bin_path)
+
+    def cmd(text: str) -> str:
+        proc.stdin.write(text + "\n")
+        proc.stdin.flush()
+        return proc.stdout.readline().strip()
+
+    try:
+        # Five timed 480x270 publishes; a synchronous encode would cost
+        # milliseconds, so a sub-0.2 ms median proves the vision thread only
+        # copies into the staging slot.
+        publish_ns = []
+        for i in range(5):
+            line = cmd(f"PUBLISH_TIMED 0 480 270 {8000 + i}")
+            assert line.startswith("PUBLISH_NS "), line
+            publish_ns.append(int(line.split()[1]))
+        publish_ns.sort()
+        median_ns = publish_ns[len(publish_ns) // 2]
+        assert median_ns < 200_000, (
+            f"publish median {median_ns} ns >= 0.2 ms: JPEG encoded on vision thread?"
+        )
+        assert publish_ns[-1] < 5_000_000, f"publish tail {publish_ns[-1]} ns"
+
+        line = cmd("PUBLISH_TIMED 1 480 270 8100")
+        assert line.startswith("PUBLISH_NS "), line
+
+        paths = [
+            "/api/status",
+            "/api/preview/cam0",
+            "/api/preview/cam1",
+            "/api/preview/cam0?fmt=bmp",
+            "/api/preview/cam1?fmt=bmp",
+            "/api/status",
+            "/api/preview/cam0",
+            "/api/preview/cam1",
+        ]
+
+        def fetch(path: str):
+            status, headers, body, elapsed_ms = _raw_http_get(host, port, path)
+            assert status == 200, f"{path} -> HTTP {status}"
+            if path == "/api/status":
+                return elapsed_ms
+            is_cam0 = "cam0" in path
+            assert headers.get("x-dv-seq") == ("8004" if is_cam0 else "8100")
+            if "fmt=bmp" in path:
+                assert "image/bmp" in headers.get("content-type", "")
+                assert body[:2] == b"BM" and len(body) == 54 + 480 * 3 * 270
+            else:
+                assert "image/jpeg" in headers.get("content-type", "")
+                assert body[:2] == b"\xff\xd8" and body[-2:] == b"\xff\xd9"
+                assert len(body) < 45 * 1024
+            return elapsed_ms
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(fetch, path) for path in paths]
+            latencies = sorted(f.result(timeout=10) for f in futures)
+        assert len(latencies) == 8
+
+        line = cmd("STOP_TIMED")
+        assert line.startswith("STOP_NS "), line
+        stop_ns = int(line.split()[1])
+        rc = proc.wait(timeout=5)
+        stderr_out = proc.stderr.read()
+        assert rc == 0, f"harness rc={rc}, stderr={stderr_out}"
+        assert stop_ns < 250_000_000, (
+            f"dv_http_stop took {stop_ns / 1e6:.1f} ms (encoder join too slow)"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_thread_sanitizer_async_preview_no_races(tmp_path, http_harness):
+    """Best-effort TSan run: concurrent publishes, JPEG/BMP preview fetches and
+    shutdown must report zero ThreadSanitizer races (skipped if TSan is
+    unavailable in the host toolchain)."""
+    harness_src = tmp_path / "harness_tsan.c"
+    harness_src.write_text(HARNESS_C, encoding="utf-8")
+    tsan_bin = tmp_path / "harness_tsan"
+    compile_res = subprocess.run(
+        [
+            *HOST_CC,
+            "-O1",
+            "-g",
+            "-fsanitize=thread",
+            str(harness_src),
+            str(DV_DIR / "http_server.c"),
+            str(DV_DIR / "v4l2_stereo.c"),
+            "-lm",
+            "-o",
+            str(tsan_bin),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if compile_res.returncode != 0:
+        pytest.skip(f"ThreadSanitizer unavailable: {compile_res.stderr.strip()[:300]}")
+
+    proc, port = _spawn_harness(tsan_bin)
+
+    def cmd(text: str) -> str:
+        proc.stdin.write(text + "\n")
+        proc.stdin.flush()
+        return proc.stdout.readline().strip()
+
+    try:
+        for i in range(4):
+            assert cmd(f"PUBLISH_PREVIEW 0 480 270 {9000 + i}") == "OK"
+            assert cmd(f"PUBLISH_PREVIEW 1 480 270 {9100 + i}") == "OK"
+
+        paths = [
+            "/api/preview/cam0",
+            "/api/preview/cam1",
+            "/api/preview/cam0?fmt=bmp",
+            "/api/preview/cam1?fmt=bmp",
+            "/api/preview/cam0",
+            "/api/status",
+        ]
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [
+                pool.submit(_raw_http_get, "127.0.0.1", port, path) for path in paths
+            ]
+            results = [f.result(timeout=30) for f in futures]
+        assert all(status == 200 for status, _, _, _ in results)
+
+        proc.stdin.write("QUIT\n")
+        proc.stdin.flush()
+        rc = proc.wait(timeout=30)
+        stderr_out = proc.stderr.read()
+        assert rc == 0, f"TSan harness rc={rc}, stderr={stderr_out[:2000]}"
+        assert "ThreadSanitizer" not in stderr_out, (
+            f"ThreadSanitizer reported races:\n{stderr_out[:4000]}"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
