@@ -23,8 +23,8 @@
 #include "tracker_core.h"
 #include "v4l2_stereo.h"
 
-#define DV_PREVIEW_W 320
-#define DV_PREVIEW_H 180
+#define DV_PREVIEW_W 480
+#define DV_PREVIEW_H 270
 
 static volatile sig_atomic_t g_stop = 0;
 
