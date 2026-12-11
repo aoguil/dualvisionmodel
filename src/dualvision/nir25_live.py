@@ -368,9 +368,15 @@ class Nir25LiveTracker:
         )
         tmpl = self.skull_template if use_personal else DEFAULT_SKULL_TEMPLATE
         obj = np.asarray(tmpl[:15][mask], dtype=np.float64)
-        ok, rvec, _ = cv2.solvePnP(obj, uv, cam.K, cam.dist_coeffs, flags=cv2.SOLVEPNP_EPNP)
+        ok, rvec, tvec = cv2.solvePnP(obj, uv, cam.K, cam.dist_coeffs, flags=cv2.SOLVEPNP_EPNP)
         if not ok or not np.isfinite(rvec).all():
             return None
+        ok_it, rvec_it, _ = cv2.solvePnP(
+            obj, uv, cam.K, cam.dist_coeffs, rvec, tvec,
+            useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if ok_it and np.isfinite(rvec_it).all():
+            rvec = rvec_it
         R_mat = cv2.Rodrigues(rvec)[0]
         forward = R_mat[:, 2]
         yaw = float(np.degrees(np.arctan2(forward[0], -forward[2])))

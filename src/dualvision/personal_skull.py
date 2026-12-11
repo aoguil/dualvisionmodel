@@ -751,27 +751,30 @@ def enroll_personal_skull_multiview_ba(
 
     bin_counts = {name: len(members) for name, members in bins.items()}
     if require_profile_bins and len(frames) >= 6 and any(bin_counts[name] < 2 for name in POSE_BINS[:3]):
-        # Desk-mounted cameras naturally look up/down 12-25 deg at the face, and live PnP vs
-        # BA PnP can differ by 2-5 deg across the 15..22 deg dead zone. Compensate neutral
-        # frontal pitch tilt and close the 16..22 deg yaw dead zone when real yaw diversity exists.
+        # Desk-mounted cameras naturally tilt 10-25 deg in pitch and 3-10 deg in neutral yaw,
+        # and live monocular EPNP vs stereo BA PnP can differ by 4-8 deg. When real left-right
+        # yaw diversity exists (>= 22 deg span), compensate neutral yaw/pitch offsets cleanly.
         solved_angles = [_multiview_angles(f.pose[:3]) for f in frames]
         raw_yaws = [a[0] for a in solved_angles]
-        if max(raw_yaws) - min(raw_yaws) >= 28.0:
-            near_front_pitches = [p for y, p in solved_angles if abs(y) <= 18.0]
+        if max(raw_yaws) - min(raw_yaws) >= 22.0:
+            near_front_yaws = [y for y, _ in solved_angles if abs(y) <= 18.0]
+            yaw_zero = float(np.clip(np.median(near_front_yaws), -10.0, 10.0)) if near_front_yaws else 0.0
+            near_front_pitches = [p for y, p in solved_angles if abs(y - yaw_zero) <= 18.0]
             pitch_zero = float(np.median(near_front_pitches)) if near_front_pitches else 0.0
             bins = {name: [] for name in POSE_BINS}
             rebinned = []
             for k, (frame, (yk, pk)) in enumerate(zip(frames, solved_angles)):
+                y_rel = yk - yaw_zero
                 p_rel = pk - pitch_zero
-                if abs(yk) <= 16.0 and abs(p_rel) <= 22.0:
+                if abs(y_rel) <= 12.0 and abs(p_rel) <= 22.0:
                     b = "front"
-                elif 16.0 < yk <= 75.0:
+                elif 12.0 < y_rel <= 75.0:
                     b = "left"
-                elif -75.0 <= yk < -16.0:
+                elif -75.0 <= y_rel < -12.0:
                     b = "right"
-                elif abs(yk) <= 25.0 and p_rel >= 12.0:
+                elif abs(y_rel) <= 25.0 and p_rel >= 10.0:
                     b = "up"
-                elif abs(yk) <= 25.0 and p_rel <= -12.0:
+                elif abs(y_rel) <= 25.0 and p_rel <= -10.0:
                     b = "down"
                 else:
                     b = None
@@ -782,9 +785,11 @@ def enroll_personal_skull_multiview_ba(
             bin_counts = {name: len(members) for name, members in bins.items()}
 
     if require_profile_bins and (len(frames) < 6 or any(bin_counts[name] < 2 for name in POSE_BINS[:3])):
+        solved_yaws = [_multiview_angles(f.pose[:3])[0] for f in frames] if frames else []
+        yrange = f", yaw_range=[{min(solved_yaws):.1f}, {max(solved_yaws):.1f}]" if solved_yaws else ""
         raise ValueError(
             "Need at least two usable observations in each front, left and right pose bin "
-            f"(got front={bin_counts['front']}, left={bin_counts['left']}, right={bin_counts['right']})"
+            f"(got front={bin_counts['front']}, left={bin_counts['left']}, right={bin_counts['right']}{yrange})"
         )
     if len(frames) < 3:
         raise ValueError("Need at least three usable stereo skull observations")
