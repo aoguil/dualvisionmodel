@@ -137,8 +137,16 @@ def pack(mosaic, phase, flip=0):
     groups = np.pad(samples, ((0, 0), (0, -w % 4))).reshape(h, -1, 4)
     packed = np.full((h, groups.shape[1] * 5 + 7), 0xdf, dtype=np.uint8)
     blocks = packed[:, :-7].reshape(h, -1, 5)
-    blocks[:, :, :4] = groups >> 2
-    blocks[:, :, 4] = np.sum((groups & 3) << (2*np.arange(4)), axis=2)
+    # Rockchip RKCIF compact RAW10 LE40 layout: p0[0..9], p1[10..19], p2[20..29], p3[30..39].
+    p0 = groups[:, :, 0]
+    p1 = groups[:, :, 1]
+    p2 = groups[:, :, 2]
+    p3 = groups[:, :, 3]
+    blocks[:, :, 0] = p0 & 0xff
+    blocks[:, :, 1] = ((p0 >> 8) & 0x03) | ((p1 & 0x3f) << 2)
+    blocks[:, :, 2] = ((p1 >> 6) & 0x0f) | ((p2 & 0x0f) << 4)
+    blocks[:, :, 3] = ((p2 >> 4) & 0x3f) | ((p3 & 0x03) << 6)
+    blocks[:, :, 4] = (p3 >> 2) & 0xff
     raw = Raw(packed.ctypes.data_as(U8), packed.nbytes, w, h, packed.shape[1],
               phase, flip, 867, 4)
     raw.owner = packed

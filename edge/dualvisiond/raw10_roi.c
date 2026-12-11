@@ -30,8 +30,18 @@ static bool valid_output(int w, int h, const uint8_t *dst) {
     return dst && w > 0 && h > 0 && SIZE_MAX / 3 / (size_t)w >= (size_t)h;
 }
 
+/* Rockchip RKCIF compact RAW10 packs 4 10-bit pixels into 5 bytes (LE40):
+ * bits [0..9]=p0, [10..19]=p1, [20..29]=p2, [30..39]=p3. Match rv1126b_live_stream.c. */
 static int raw_pixel(const uint8_t *row, int x) {
-    return row[(size_t)(x / 4) * 5 + (x & 3)];
+    const uint8_t *g = row + (size_t)(x >> 2) * 5u;
+    unsigned v10;
+    switch (x & 3) {
+        case 0: v10 = (unsigned)g[0] | (((unsigned)g[1] & 0x03u) << 8); break;
+        case 1: v10 = ((unsigned)g[1] >> 2) | (((unsigned)g[2] & 0x0fu) << 6); break;
+        case 2: v10 = ((unsigned)g[2] >> 4) | (((unsigned)g[3] & 0x3fu) << 4); break;
+        default: v10 = ((unsigned)g[3] >> 6) | ((unsigned)g[4] << 2); break;
+    }
+    return (int)(v10 >> 2);
 }
 
 /* Reflect the one-pixel Bayer stencil at sensor edges to preserve phase. */
