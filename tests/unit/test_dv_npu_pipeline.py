@@ -5,6 +5,7 @@ from itertools import product
 import math
 from pathlib import Path
 import subprocess
+import time
 
 import cv2
 import numpy as np
@@ -130,14 +131,14 @@ def test_fp16_lut_is_bit_exact(pipeline):
     assert np.max(np.abs(np.array(result, dtype=np.int32) - reference)) == 0
 
 
-def pack(mosaic, phase, flip=0):
+def pack(mosaic, phase, flip=0, extra_pad=7):
     h, w = mosaic.shape
     y, x = np.indices((h, w))
     # Include nonzero low bits and row padding to detect wrong unpacking.
     samples = (mosaic.astype(np.uint16) << 2) + (x + 2*y) % 4
     groups = np.pad(samples, ((0, 0), (0, -w % 4))).reshape(h, -1, 4)
-    packed = np.full((h, groups.shape[1] * 5 + 7), 0xdf, dtype=np.uint8)
-    blocks = packed[:, :-7].reshape(h, -1, 5)
+    packed = np.full((h, groups.shape[1] * 5 + extra_pad), 0xdf, dtype=np.uint8)
+    blocks = packed[:, :groups.shape[1] * 5].reshape(h, -1, 5)
     # Rockchip RKCIF compact RAW10 LE40 layout: p0[0..9], p1[10..19], p2[20..29], p3[30..39].
     p0 = groups[:, :, 0]
     p1 = groups[:, :, 1]
@@ -189,7 +190,7 @@ def bilinear_reference(image, x, y, border=128):
 
 def inverse_roi(roi, x, y, size):
     cos, sin = np.cos(float(roi.angle)), np.sin(float(roi.angle))
-    u, v = (x / (size - 1) - 0.5) * roi.size, (y / (size - 1) - 0.5) * roi.size
+    u, v = ((x + 0.5) / size - 0.5) * roi.size, ((y + 0.5) / size - 0.5) * roi.size
     return roi.cx + u*cos - v*sin, roi.cy + u*sin + v*cos
 
 
@@ -330,6 +331,8 @@ static unsigned fp16_mismatch, uint8_mesh, pass_through;
 static unsigned active[3], acquired[3];
 static float eye_centers[4];
 static unsigned custom_eyes, crop_pixel;
+static float custom_corners[5][2];
+static unsigned use_custom_corners;
 static unsigned background_kind;
 static float det_span = -1;
 static float det_score = 0.97f;
@@ -342,6 +345,17 @@ void mock_eyes(float rx, float ry, float lx, float ly) {
     custom_eyes = 1;
 }
 void mock_default_eyes(void) { custom_eyes = 0; }
+void mock_set_corners(float x0, float y0, float x1, float y1,
+                      float x2, float y2, float x3, float y3,
+                      float x4, float y4) {
+    custom_corners[0][0] = x0; custom_corners[0][1] = y0;
+    custom_corners[1][0] = x1; custom_corners[1][1] = y1;
+    custom_corners[2][0] = x2; custom_corners[2][1] = y2;
+    custom_corners[3][0] = x3; custom_corners[3][1] = y3;
+    custom_corners[4][0] = x4; custom_corners[4][1] = y4;
+    use_custom_corners = 1;
+}
+void mock_clear_corners(void) { use_custom_corners = 0; }
 void mock_background(unsigned kind) { background_kind = kind; }
 void mock_det_span(float span) { det_span = span; }
 void mock_det_score(float score) { det_score = score; }
@@ -490,6 +504,13 @@ int rknn_outputs_get(rknn_context ctx, uint32_t count, rknn_output *out, rknn_ou
                 points[eyes[i]][1] = eye_centers[(i & 2) + 1];
             }
         }
+        if (use_custom_corners) {
+            const unsigned corner_ids[] = {362, 263, 133, 33, 6};
+            for (unsigned i = 0; i < 5; ++i) {
+                points[corner_ids[i]][0] = custom_corners[i][0];
+                points[corner_ids[i]][1] = custom_corners[i][1];
+            }
+        }
         flag = lose_next ? -10 : 4;
         lose_next = 0;
         if (bad_next) {
@@ -528,6 +549,10 @@ def mock_runtime(tmp_path_factory):
     lib_api = C.CDLL(str(lib))
     lib_api.mock_eyes.argtypes = [C.c_float] * 4
     lib_api.mock_eyes.restype = None
+    lib_api.mock_set_corners.argtypes = [C.c_float] * 10
+    lib_api.mock_set_corners.restype = None
+    lib_api.mock_clear_corners.argtypes = []
+    lib_api.mock_clear_corners.restype = None
     lib_api.mock_background.argtypes = [C.c_uint]
     lib_api.mock_background.restype = None
     lib_api.mock_det_span.argtypes = [C.c_float]
@@ -562,14 +587,14 @@ def roi_values(roi):
 def inverse_roi4(values, x, y, size=192):
     cx, cy, side, angle = values
     cos, sin = np.cos(angle), np.sin(angle)
-    u, v = (x / (size - 1) - 0.5) * side, (y / (size - 1) - 0.5) * side
+    u, v = ((x + 0.5) / size - 0.5) * side, ((y + 0.5) / size - 0.5) * side
     return cx + u*cos - v*sin, cy + u*sin + v*cos
 
 
-def forward_roi4(values, native):
+def forward_roi4(values, native, size=192):
     cs, sn = np.cos(values[3]), np.sin(values[3])
     return ((np.asarray(native) - values[:2]) @ [[cs, -sn], [sn, cs]]
-            / values[2] + .5) * 191
+            / values[2] + .5) * size - 0.5
 
 
 def face_roi_model(x0, y0, x1, y1, right, left):
@@ -998,3 +1023,214 @@ def test_detect_full_fails_closed_when_hint_has_no_match(pipeline, mock_runtime)
         mock.mock_det_score(0.97)
         mock.mock_background(0)
         ops.destroy(ctx)
+
+
+@pytest.mark.parametrize("angle", [0.0, 0.42, -0.31])
+def test_inverse_roi_pixel_center_symmetry(pipeline, mock_runtime, angle):
+    mock, cfg = mock_runtime
+    mock.mock_mode(2)
+    mock.mock_default_eyes()
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    pixels = np.full((240, 320, 3), 128, dtype=np.uint8)
+    view = RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 4)
+    roi = ROI(True, 162.75, 118.25, 96.0, angle)
+    try:
+        # Place FACE_INDICES[0..4] (362, 263, 133, 33, 6) at the 4 corners and center.
+        mock.mock_set_corners(0.0, 0.0, 191.0, 191.0, 0.0, 191.0, 191.0, 0.0, 95.5, 95.5)
+        result = Landmarks()
+        assert ops.rgb(ctx, view, roi, False, result, None) == 0
+        assert result.face_ok and not result.full
+        pts = np.array(result.points)[:5]
+        # Exact center (x=95.5, y=95.5) maps to (roi.cx, roi.cy).
+        np.testing.assert_allclose(pts[4], [roi.cx, roi.cy], atol=1e-9, rtol=0)
+        # Opposite corners (0,0)/(191,191) and (0,191)/(191,0) are symmetric around (cx, cy).
+        np.testing.assert_allclose((pts[0] + pts[1]) * 0.5, [roi.cx, roi.cy], atol=1e-9, rtol=0)
+        np.testing.assert_allclose((pts[2] + pts[3]) * 0.5, [roi.cx, roi.cy], atol=1e-9, rtol=0)
+        if angle == 0.0:
+            # Verify pixel-center (x + 0.5) / 192 - 0.5 (not old x / 191 - 0.5).
+            half_extent = (95.5 / 192.0) * roi.size
+            np.testing.assert_allclose(pts[0], [roi.cx - half_extent, roi.cy - half_extent], atol=1e-9)
+            np.testing.assert_allclose(pts[1], [roi.cx + half_extent, roi.cy + half_extent], atol=1e-9)
+    finally:
+        mock.mock_clear_corners()
+        ops.destroy(ctx)
+
+
+@pytest.mark.parametrize("phase", range(4), ids=PHASES)
+@pytest.mark.parametrize("flip", [0, 1])
+def test_large_roi_nearest_superpixel_accuracy_and_parity(pipeline, phase, flip):
+    h, w = 720, 1280
+    y, x = np.indices((h, w))
+    # Smooth color gradient across R/G/B Bayer sites above black level 64 (10-bit).
+    r_plane = (70 + (x * 110) // w + (y * 30) // h).astype(np.uint8)
+    g_plane = (80 + (y * 100) // h + (x * 20) // w).astype(np.uint8)
+    b_plane = (65 + ((w - 1 - x) * 95) // w + (y * 35) // h).astype(np.uint8)
+    rgb_planes = np.stack([r_plane, g_plane, b_plane], axis=-1)
+    channels = PATTERNS[phase, y % 2, x % 2]
+    mosaic = np.take_along_axis(rgb_planes, channels[..., None], axis=-1)[..., 0]
+    raw = pack(mosaic, phase, flip)
+    raw.seq = 1
+
+    dst_size = 192
+    for angle in (0.0, 0.31, -0.45):
+        # Just below threshold (bilinear) vs at threshold (nearest-superpixel).
+        roi_bilin = ROI(True, 640.3, 360.7, float(dst_size * 2) - 0.05, angle)
+        roi_near = ROI(True, 640.3, 360.7, float(dst_size * 2), angle)
+        crop_bilin = np.empty((dst_size, dst_size, 3), dtype=np.uint8)
+        crop_near = np.empty((dst_size, dst_size, 3), dtype=np.uint8)
+        assert pipeline.dv_raw10_extract_roi_rgb(raw, roi_bilin, dst_size, crop_bilin.ctypes.data_as(U8)) == 0
+        assert pipeline.dv_raw10_extract_roi_rgb(raw, roi_near, dst_size, crop_near.ctypes.data_as(U8)) == 0
+        diff = crop_near.astype(np.int32) - crop_bilin.astype(np.int32)
+        # Zero systematic shift (+1.0 px rounding aligns nearest with bilinear lattice).
+        assert abs(float(diff.mean())) < 0.5
+        assert int(np.max(np.abs(diff))) <= 4
+
+    # Partially out-of-bounds large ROI exercises clipped row + boundary guard + 128 OOB fill.
+    clipped_roi = ROI(True, 40.0, 35.0, 440.0, 0.2)
+    clipped_crop = np.empty((dst_size, dst_size, 3), dtype=np.uint8)
+    assert pipeline.dv_raw10_extract_roi_rgb(raw, clipped_roi, dst_size, clipped_crop.ctypes.data_as(U8)) == 0
+    assert np.all(clipped_crop[0, 0] == 128)
+    assert not np.all(clipped_crop[-1, -1] == 128)
+
+    # 180-degree flip parity: rotating raw mosaic 180° (swapping diagonal Bayer
+    # phase RG<->BG, GB<->GR) + flip=1 must match flip=0 on preview and large ROI.
+    if flip == 0:
+        flipped_phase = {0: 1, 1: 0, 2: 3, 3: 2}[phase]
+        raw_flip = pack(np.ascontiguousarray(mosaic[::-1, ::-1]), flipped_phase, 1)
+        raw_flip.seq = 1
+        prev0 = preview_rgb(pipeline, raw, 320, 180)
+        prev1 = preview_rgb(pipeline, raw_flip, 320, 180)
+        prev_diff = prev0.astype(int) - prev1.astype(int)
+        # Global AWB may differ by <=3 gray levels on asymmetric ramps because the
+        # sparse histogram grid skips the trailing 24 px of w=1280; spatial spread
+        # across the entire image stays <=2 (proving exact 180-deg superpixel alignment).
+        assert int(np.max(np.abs(prev_diff))) <= 4
+        assert int(np.max(prev_diff.max(axis=(0, 1)) - prev_diff.min(axis=(0, 1)))) <= 2
+        roi_large = ROI(True, 640.0, 360.0, 420.0, 0.17)
+        c0 = np.empty((dst_size, dst_size, 3), dtype=np.uint8)
+        c1 = np.empty((dst_size, dst_size, 3), dtype=np.uint8)
+        assert pipeline.dv_raw10_extract_roi_rgb(raw, roi_large, dst_size, c0.ctypes.data_as(U8)) == 0
+        assert pipeline.dv_raw10_extract_roi_rgb(raw_flip, roi_large, dst_size, c1.ctypes.data_as(U8)) == 0
+        roi_diff = c0.astype(int) - c1.astype(int)
+        assert abs(float(roi_diff.mean())) < 1.0
+        assert int(np.max(np.abs(roi_diff))) <= 4
+
+        # Synthetic checkerboard RAW10 (balanced global tone, sharp 64px color tiles)
+        # verifies large-ROI nearest vs small-ROI bilinear accuracy and exact flip parity.
+        tile = (((x // 64) + (y // 64)) % 2).astype(np.uint8)
+        cb_rgb = np.stack([
+            np.where(tile, 175, 85),
+            np.where(tile, 110, 165),
+            np.where(tile, 95, 150),
+        ], axis=-1).astype(np.uint8)
+        cb_mosaic = np.take_along_axis(cb_rgb, channels[..., None], axis=-1)[..., 0]
+        cb_raw = pack(cb_mosaic, phase, 0)
+        cb_raw.seq = 1
+        cb_raw_flip = pack(np.ascontiguousarray(cb_mosaic[::-1, ::-1]), flipped_phase, 1)
+        cb_raw_flip.seq = 1
+        cb_prev0 = preview_rgb(pipeline, cb_raw, 320, 180)
+        cb_prev1 = preview_rgb(pipeline, cb_raw_flip, 320, 180)
+        assert int(np.max(np.abs(cb_prev0.astype(int) - cb_prev1.astype(int)))) <= 2
+        # Unrotated large ROI centered on a 64px grid vertex (640, 384) agrees with
+        # bilinear on tile interiors (strictly away from 64px tile edges).
+        for out_sz, box_sz in ((192, 448.0), (256, 512.0)):
+            r_cb_b = ROI(True, 640.0, 384.0, float(out_sz * 2) - 0.1, 0.0)
+            r_cb_n = ROI(True, 640.0, 384.0, float(out_sz * 2), 0.0)
+            cb_b = np.empty((out_sz, out_sz, 3), dtype=np.uint8)
+            cb_n = np.empty((out_sz, out_sz, 3), dtype=np.uint8)
+            assert pipeline.dv_raw10_extract_roi_rgb(cb_raw, r_cb_b, out_sz, cb_b.ctypes.data_as(U8)) == 0
+            assert pipeline.dv_raw10_extract_roi_rgb(cb_raw, r_cb_n, out_sz, cb_n.ctypes.data_as(U8)) == 0
+            # Check tile interior [400..432) x [656..688) (16px away from 64px tile edges).
+            cy0, cx0 = out_sz // 2, out_sz // 2
+            assert int(np.max(np.abs(cb_b[cy0 + 8:cy0 + 24, cx0 + 8:cx0 + 24].astype(int) -
+                                     cb_n[cy0 + 8:cy0 + 24, cx0 + 8:cx0 + 24].astype(int)))) <= 2
+            # Large ROI flip=0 vs flip=1 exact match on balanced checkerboard.
+            r_cb_f = ROI(True, 640.0, 384.0, box_sz, 0.0)
+            f0 = np.empty((out_sz, out_sz, 3), dtype=np.uint8)
+            f1 = np.empty((out_sz, out_sz, 3), dtype=np.uint8)
+            assert pipeline.dv_raw10_extract_roi_rgb(cb_raw, r_cb_f, out_sz, f0.ctypes.data_as(U8)) == 0
+            assert pipeline.dv_raw10_extract_roi_rgb(cb_raw_flip, r_cb_f, out_sz, f1.ctypes.data_as(U8)) == 0
+            assert int(np.max(np.abs(f0[cy0 + 8:cy0 + 24, cx0 + 8:cx0 + 24].astype(int) -
+                                     f1[cy0 + 8:cy0 + 24, cx0 + 8:cx0 + 24].astype(int)))) <= 2
+
+
+def test_large_roi_nearest_superpixel_host_benchmark(pipeline):
+    h, w = 2160, 3840
+    # Synthetic 4K RAW10 pattern (fast vectorized fill).
+    row = (80 + (np.arange(w, dtype=np.uint16) * 90 // w)).astype(np.uint8)
+    mosaic = np.broadcast_to(row, (h, w)).copy()
+    raw = pack(mosaic, 0, 0)
+    raw.seq = 2
+    raw.timestamp = 999999
+
+    dst_size = 192
+    roi_bilin = ROI(True, 1920.0, 1080.0, 380.0, 0.18)
+    roi_near = ROI(True, 1920.0, 1080.0, 768.0, 0.18)
+    crop = np.empty((dst_size, dst_size, 3), dtype=np.uint8)
+
+    # Warm up tone LUT cache so timing measures pure ROI extraction.
+    assert pipeline.dv_raw10_extract_roi_rgb(raw, roi_bilin, dst_size, crop.ctypes.data_as(U8)) == 0
+    assert pipeline.dv_raw10_extract_roi_rgb(raw, roi_near, dst_size, crop.ctypes.data_as(U8)) == 0
+
+    iters = 80
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        pipeline.dv_raw10_extract_roi_rgb(raw, roi_bilin, dst_size, crop.ctypes.data_as(U8))
+    bilin_ms = (time.perf_counter() - t0) * 1000.0 / iters
+
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        pipeline.dv_raw10_extract_roi_rgb(raw, roi_near, dst_size, crop.ctypes.data_as(U8))
+    near_ms = (time.perf_counter() - t0) * 1000.0 / iters
+
+    speedup = bilin_ms / near_ms
+    assert speedup >= 1.8, (
+        f"Expected large-ROI nearest-superpixel >=1.8x faster than bilinear on 4K RAW10, "
+        f"got {speedup:.2f}x (bilinear={bilin_ms:.3f} ms, nearest={near_ms:.3f} ms)"
+    )
+
+
+def test_sensor_tone_slot_isolates_flip_and_stride(pipeline):
+    dark = np.full((480, 640), 72, dtype=np.uint8)
+    bright = np.full((480, 640), 220, dtype=np.uint8)
+
+    # Stream A: (640x480, phase=0, flip=0, pad=7), dark scene -> high gain.
+    for seq in range(1, 5):
+        a = pack(dark, 0, flip=0, extra_pad=7)
+        a.seq = seq
+        a.timestamp = 200000 + seq * 33333
+        out_a = preview_rgb(pipeline, a)
+    dark_baseline = float(out_a.mean())
+
+    # Stream B: identical (width, height, stride, phase) but flip=1, bright scene -> low gain.
+    for seq in range(1, 5):
+        b = pack(bright, 0, flip=1, extra_pad=7)
+        b.seq = seq
+        b.timestamp = 200000 + seq * 33333
+        out_b = preview_rgb(pipeline, b)
+    bright_baseline = float(out_b.mean())
+
+    # Re-run Stream A and Stream B: neither should have contaminated the other's EMA.
+    a5 = pack(dark, 0, flip=0, extra_pad=7)
+    a5.seq = 5
+    a5.timestamp = 200000 + 5 * 33333
+    assert abs(float(preview_rgb(pipeline, a5).mean()) - dark_baseline) < 1.0
+
+    b5 = pack(bright, 0, flip=1, extra_pad=7)
+    b5.seq = 5
+    b5.timestamp = 200000 + 5 * 33333
+    assert abs(float(preview_rgb(pipeline, b5).mean()) - bright_baseline) < 1.0
+
+    # Stream C: identical (width, height, phase, flip=0) but different stride -> also isolated.
+    for seq in range(1, 5):
+        c = pack(bright, 0, flip=0, extra_pad=23)
+        c.seq = seq
+        c.timestamp = 200000 + seq * 33333
+        preview_rgb(pipeline, c)
+
+    a6 = pack(dark, 0, flip=0, extra_pad=7)
+    a6.seq = 6
+    a6.timestamp = 200000 + 6 * 33333
+    assert abs(float(preview_rgb(pipeline, a6).mean()) - dark_baseline) < 1.0

@@ -120,47 +120,57 @@ static void sample(const dv_raw10_view_t *raw, double x, double y, bool gray, ui
 /* Fast LE40 2x2 Bayer superpixel + auto-gain/AWB/gamma-2.2 tone LUT for real
  * RV1126B camera frames (width >= 640, height >= 480). Matches rv1126b_live_stream.c.
  * Eliminates 36x Bayer stencil overhead in full-res RAW10 downsampling and rotated ROIs. */
-static inline unsigned bayer_pair_le40(const uint8_t *row, int sx) {
-    const uint8_t *g = row + (size_t)(sx >> 2) * 5u;
-    if (sx & 2)
-        return ((unsigned)g[2] >> 4) | ((unsigned)g[3] << 4) | ((unsigned)g[4] << 12);
-    return (unsigned)g[0] | ((unsigned)g[1] << 8) | (((unsigned)g[2] & 15u) << 16);
+#if defined(__GNUC__) || defined(__clang__)
+#define DV_ALWAYS_INLINE static inline __attribute__((always_inline))
+#define DV_NOINLINE __attribute__((noinline))
+#else
+#define DV_ALWAYS_INLINE static inline
+#define DV_NOINLINE
+#endif
+
+static inline bool bayer_row_swap(int phase) {
+    return phase == DV_BAYER_GB10 || phase == DV_BAYER_GR10;
 }
 
-static inline void fast_bayer_rgb10(const dv_raw10_view_t *raw,
-                                    const uint8_t *r0, const uint8_t *r1,
-                                    int sx_even, unsigned rgb10[3]) {
-    unsigned top = bayer_pair_le40(r0, sx_even);
-    unsigned bot = bayer_pair_le40(r1, sx_even);
-    unsigned p00 = top & 1023u, p01 = top >> 10;
-    unsigned p10 = bot & 1023u, p11 = bot >> 10;
-    switch (raw->bayer_phase) {
-        case DV_BAYER_BG10:
-            rgb10[0] = p11;
-            rgb10[1] = (p01 + p10) >> 1;
-            rgb10[2] = p00;
-            break;
-        case DV_BAYER_GB10:
-            rgb10[0] = p10;
-            rgb10[1] = (p00 + p11) >> 1;
-            rgb10[2] = p01;
-            break;
-        case DV_BAYER_GR10:
-            rgb10[0] = p01;
-            rgb10[1] = (p00 + p11) >> 1;
-            rgb10[2] = p10;
-            break;
-        default: /* DV_BAYER_RG10 */
-            rgb10[0] = p00;
-            rgb10[1] = (p01 + p10) >> 1;
-            rgb10[2] = p11;
-            break;
+static inline bool bayer_rb_swap(int phase) {
+    return phase == DV_BAYER_BG10 || phase == DV_BAYER_GR10;
+}
+
+/* Read two packed LE40 10-bit pixels at an even column offset (no branch). */
+DV_ALWAYS_INLINE unsigned bayer_pair_off(const uint8_t *row, size_t off, unsigned sh) {
+    const uint8_t *p = row + off;
+    unsigned v24 = (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16);
+    return v24 >> sh;
+}
+
+DV_ALWAYS_INLINE unsigned bayer_pair_le40(const uint8_t *row, int sx_even) {
+    const unsigned half_pair = (unsigned)(sx_even & 2);
+    const size_t off = (size_t)(sx_even >> 2) * 5u + (size_t)half_pair;
+    return bayer_pair_off(row, off, half_pair << 1);
+}
+
+/* After row_swap (GB10/GR10 swap r0<->r1), all 4 Bayer phases reduce to two
+ * canonical layouts: RG10-like (rb_swap=false: R=q00, B=q11) and BG10-like
+ * (rb_swap=true: R=q11, B=q00), both with G=(q01 + q10) >> 1. */
+DV_ALWAYS_INLINE void bayer_canon_rgb10(bool rb_swap, unsigned top, unsigned bot,
+                                        unsigned *out_r, unsigned *out_g, unsigned *out_b) {
+    unsigned q00 = top & 1023u, q01 = (top >> 10) & 1023u;
+    unsigned q10 = bot & 1023u, q11 = (bot >> 10) & 1023u;
+    *out_g = (q01 + q10) >> 1;
+    if (rb_swap) {
+        *out_r = q11;
+        *out_b = q00;
+    } else {
+        *out_r = q00;
+        *out_b = q11;
     }
 }
 
 typedef struct {
     int width, height;
+    int stride;
     int phase;
+    int flip_180;
     uint32_t seq;                  /* last frame served to any consumer */
     uint64_t timestamp;
     const uint8_t *data;
@@ -174,7 +184,7 @@ typedef struct {
 static pthread_mutex_t tone_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t gamma_once = PTHREAD_ONCE_INIT;
 static uint8_t gamma_lut[1024];
-static sensor_tone_t tone_slots[4];
+static sensor_tone_t tone_slots[8];
 
 /* One-time normalized linear -> gamma-1/2.2 table. Rebuilding the per-channel
  * tone LUT then needs zero pow() calls, which is what keeps the live ROI crop
@@ -190,17 +200,24 @@ static bool tone_changed(double now, double built) {
 }
 
 static sensor_tone_t *sensor_tone_slot(const dv_raw10_view_t *raw) {
+    const int flip = raw->flip_180 ? 1 : 0;
     sensor_tone_t *oldest = &tone_slots[0];
     for (unsigned i = 0; i < sizeof(tone_slots) / sizeof(tone_slots[0]); ++i) {
         sensor_tone_t *slot = &tone_slots[i];
         if (slot->width == raw->width && slot->height == raw->height &&
-            slot->phase == raw->bayer_phase)
+            slot->stride == raw->stride && slot->phase == raw->bayer_phase &&
+            slot->flip_180 == flip)
             return slot;
         if (slot->width == 0 || (oldest->width && slot->timestamp < oldest->timestamp))
             oldest = slot;
     }
-    *oldest = (sensor_tone_t){.width = raw->width, .height = raw->height,
-                             .phase = raw->bayer_phase};
+    *oldest = (sensor_tone_t){
+        .width = raw->width,
+        .height = raw->height,
+        .stride = raw->stride,
+        .phase = raw->bayer_phase,
+        .flip_180 = flip,
+    };
     return oldest;
 }
 
@@ -223,21 +240,35 @@ static void build_sensor_tone_lut(const dv_raw10_view_t *raw, uint8_t lut[3][102
     if (step_x < 2) step_x = 2;
     if (step_y < 2) step_y = 2;
 
+    const bool row_swap = bayer_row_swap(raw->bayer_phase);
+    const bool rb_swap = bayer_rb_swap(raw->bayer_phase);
+    const size_t stride = (size_t)raw->stride;
+    const uint8_t *data_a = row_swap ? raw->data + stride : raw->data;
+    const ptrdiff_t row_delta = row_swap ? -(ptrdiff_t)stride : (ptrdiff_t)stride;
+
     unsigned sums[3] = {0, 0, 0}, samples = 0, histogram[64] = {0};
     for (int y = 0; y <= max_y; y += step_y) {
-        const uint8_t *r0 = raw->data + (size_t)y * (size_t)raw->stride;
-        const uint8_t *r1 = r0 + (size_t)raw->stride;
+        const uint8_t *ra = data_a + (size_t)y * stride;
+        const uint8_t *rb = ra + row_delta;
         for (int x = 0; x <= max_x; x += step_x) {
-            unsigned rgb[3];
-            fast_bayer_rgb10(raw, r0, r1, x, rgb);
-            unsigned bright = rgb[0] > rgb[1] ? rgb[0] : rgb[1];
-            if (rgb[2] > bright) bright = rgb[2];
+            unsigned top = bayer_pair_le40(ra, x);
+            unsigned bot = bayer_pair_le40(rb, x);
+            unsigned c0 = top & 1023u;
+            unsigned c1 = (((top >> 10) & 1023u) + (bot & 1023u)) >> 1;
+            unsigned c2 = (bot >> 10) & 1023u;
+            unsigned bright = c0 > c1 ? c0 : c1;
+            if (c2 > bright) bright = c2;
             ++histogram[bright >> 4];
-            for (int ch = 0; ch < 3; ++ch) {
-                if (rgb[ch] > (unsigned)bl) sums[ch] += rgb[ch] - (unsigned)bl;
-            }
+            if (c0 > (unsigned)bl) sums[0] += c0 - (unsigned)bl;
+            if (c1 > (unsigned)bl) sums[1] += c1 - (unsigned)bl;
+            if (c2 > (unsigned)bl) sums[2] += c2 - (unsigned)bl;
             ++samples;
         }
+    }
+    if (rb_swap) {
+        unsigned tmp = sums[0];
+        sums[0] = sums[2];
+        sums[2] = tmp;
     }
     unsigned rank = samples - samples / 50; /* ceil(0.98 * samples) */
     unsigned bin = 0;
@@ -295,47 +326,120 @@ static bool use_fast_sensor_path(const dv_raw10_view_t *raw) {
     return raw->width >= 640 && raw->height >= 480;
 }
 
-static void resize_raw_fast(const dv_raw10_view_t *raw, int w, int h, int stride_px,
-                            bool gray, uint8_t *dst) {
+DV_ALWAYS_INLINE void resize_row_color_canon(bool rb_swap, const uint8_t *ra,
+                                             const uint8_t *rb, const uint32_t *col_spec,
+                                             int tile_w, const uint8_t lut[3][1024],
+                                             uint8_t *out_row) {
+    const uint8_t *lut0 = lut[0], *lut1 = lut[1], *lut2 = lut[2];
+    for (int i = 0; i < tile_w; ++i) {
+        uint32_t spec = col_spec[i];
+        size_t off = (size_t)(spec >> 1);
+        unsigned sh = (spec & 1u) << 2;
+        unsigned top = bayer_pair_off(ra, off, sh);
+        unsigned bot = bayer_pair_off(rb, off, sh);
+        unsigned r10, g10, b10;
+        bayer_canon_rgb10(rb_swap, top, bot, &r10, &g10, &b10);
+        out_row[0] = lut0[r10];
+        out_row[1] = lut1[g10];
+        out_row[2] = lut2[b10];
+        out_row += 3;
+    }
+}
+
+static DV_NOINLINE void resize_row_color_rg(const uint8_t *ra, const uint8_t *rb,
+                                            const uint32_t *col_spec, int tile_w,
+                                            const uint8_t lut[3][1024], uint8_t *out_row) {
+    resize_row_color_canon(false, ra, rb, col_spec, tile_w, lut, out_row);
+}
+
+static DV_NOINLINE void resize_row_color_bg(const uint8_t *ra, const uint8_t *rb,
+                                            const uint32_t *col_spec, int tile_w,
+                                            const uint8_t lut[3][1024], uint8_t *out_row) {
+    resize_row_color_canon(true, ra, rb, col_spec, tile_w, lut, out_row);
+}
+
+static DV_NOINLINE void resize_row_gray(const uint8_t *ra, const uint8_t *rb,
+                                        const uint32_t *col_spec, int tile_w,
+                                        const uint8_t *lut_q00, const uint8_t *lut1,
+                                        const uint8_t *lut_q11, unsigned c00, unsigned c11,
+                                        uint8_t *out_row) {
+    for (int i = 0; i < tile_w; ++i) {
+        uint32_t spec = col_spec[i];
+        size_t off = (size_t)(spec >> 1);
+        unsigned sh = (spec & 1u) << 2;
+        unsigned top = bayer_pair_off(ra, off, sh);
+        unsigned bot = bayer_pair_off(rb, off, sh);
+        unsigned q00 = top & 1023u;
+        unsigned g10 = (((top >> 10) & 1023u) + (bot & 1023u)) >> 1;
+        unsigned q11 = (bot >> 10) & 1023u;
+        uint8_t Y = (uint8_t)((c00 * lut_q00[q00] + 150u * lut1[g10] + c11 * lut_q11[q11]) >> 8);
+        out_row[0] = Y;
+        out_row[1] = Y;
+        out_row[2] = Y;
+        out_row += 3;
+    }
+}
+
+static DV_NOINLINE void resize_raw_fast(const dv_raw10_view_t *raw, int w, int h, int stride_px,
+                                        bool gray, uint8_t *dst) {
+    enum { COL_TILE = 1024 };
     uint8_t lut[3][1024];
+    uint32_t col_spec[COL_TILE];
     build_sensor_tone_lut(raw, lut);
+
     const int max_sx = (raw->width - 2) & ~1;
     const int max_sy = (raw->height - 2) & ~1;
-    const uint32_t step_x = (uint32_t)(((uint64_t)(unsigned)raw->width << 16) / (unsigned)w);
-    const uint32_t step_y = (uint32_t)(((uint64_t)(unsigned)raw->height << 16) / (unsigned)h);
+    const uint64_t step_x = ((uint64_t)(unsigned)raw->width << 16) / (unsigned)w;
+    const uint64_t step_y = ((uint64_t)(unsigned)raw->height << 16) / (unsigned)h;
+    const bool flip = raw->flip_180 != 0;
+    const bool row_swap = bayer_row_swap(raw->bayer_phase);
+    const bool rb_swap = bayer_rb_swap(raw->bayer_phase);
+    const size_t stride = (size_t)raw->stride;
+    const uint8_t *data_a = row_swap ? raw->data + stride : raw->data;
+    const ptrdiff_t row_delta = row_swap ? -(ptrdiff_t)stride : (ptrdiff_t)stride;
+    const uint8_t *lut_q00 = rb_swap ? lut[2] : lut[0];
+    const uint8_t *lut_q11 = rb_swap ? lut[0] : lut[2];
+    const unsigned c00 = rb_swap ? 29u : 77u;
+    const unsigned c11 = rb_swap ? 77u : 29u;
 
-    for (int y = 0; y < h; ++y) {
-        int sy = (int)(((uint64_t)(unsigned)y * step_y + (step_y >> 1)) >> 16);
-        if (raw->flip_180) sy = raw->height - 2 - sy;
-        if (sy < 0) sy = 0;
-        if (sy > max_sy) sy = max_sy;
-        sy &= ~1;
-        const uint8_t *r0 = raw->data + (size_t)sy * (size_t)raw->stride;
-        const uint8_t *r1 = r0 + (size_t)raw->stride;
-        uint8_t *out_row = dst + (size_t)y * (size_t)stride_px * 3u;
-        uint32_t acc_x = step_x >> 1;
-        for (int x = 0; x < w; ++x, acc_x += step_x) {
-            int sx = (int)(acc_x >> 16);
-            if (raw->flip_180) sx = raw->width - 2 - sx;
-            if (sx < 0) sx = 0;
-            if (sx > max_sx) sx = max_sx;
+    for (int x0 = 0; x0 < w; x0 += COL_TILE) {
+        int tile_w = w - x0;
+        if (tile_w > COL_TILE)
+            tile_w = COL_TILE;
+        for (int i = 0; i < tile_w; ++i) {
+            int sx = (int)(((uint64_t)(unsigned)(x0 + i) * step_x + (step_x >> 1)) >> 16);
+            if (flip)
+                sx = raw->width - 1 - sx;
+            if (sx < 0)
+                sx = 0;
+            if (sx > max_sx)
+                sx = max_sx;
             sx &= ~1;
-            unsigned rgb10[3];
-            fast_bayer_rgb10(raw, r0, r1, sx, rgb10);
-            uint8_t R = lut[0][rgb10[0]];
-            uint8_t G = lut[1][rgb10[1]];
-            uint8_t B = lut[2][rgb10[2]];
+            unsigned half_pair = (unsigned)(sx & 2);
+            size_t off = (size_t)(sx >> 2) * 5u + (size_t)half_pair;
+            col_spec[i] = (uint32_t)((off << 1) | (size_t)(half_pair >> 1));
+        }
+
+        for (int y = 0; y < h; ++y) {
+            int sy = (int)(((uint64_t)(unsigned)y * step_y + (step_y >> 1)) >> 16);
+            if (flip)
+                sy = raw->height - 1 - sy;
+            if (sy < 0)
+                sy = 0;
+            if (sy > max_sy)
+                sy = max_sy;
+            sy &= ~1;
+            const uint8_t *ra = data_a + (size_t)sy * stride;
+            const uint8_t *rb = ra + row_delta;
+            uint8_t *out_row = dst + ((size_t)y * (size_t)stride_px + (size_t)x0) * 3u;
             if (gray) {
-                uint8_t Y = (uint8_t)((77u * R + 150u * G + 29u * B) >> 8);
-                out_row[0] = Y;
-                out_row[1] = Y;
-                out_row[2] = Y;
+                resize_row_gray(ra, rb, col_spec, tile_w, lut_q00, lut[1], lut_q11,
+                                c00, c11, out_row);
+            } else if (rb_swap) {
+                resize_row_color_bg(ra, rb, col_spec, tile_w, lut, out_row);
             } else {
-                out_row[0] = R;
-                out_row[1] = G;
-                out_row[2] = B;
+                resize_row_color_rg(ra, rb, col_spec, tile_w, lut, out_row);
             }
-            out_row += 3;
         }
     }
 }
@@ -376,6 +480,203 @@ int dv_raw10_extract_gray_letterbox(const dv_raw10_view_t *raw, int dst_size,
     return 0;
 }
 
+DV_ALWAYS_INLINE void roi_bilinear_4tap_off(bool rb_swap,
+                                            const uint8_t *top_a, const uint8_t *top_b,
+                                            const uint8_t *bot_a, const uint8_t *bot_b,
+                                            size_t off0, unsigned sh0, size_t off1, unsigned sh1,
+                                            unsigned wx, unsigned wy,
+                                            const uint8_t *lut0, const uint8_t *lut1,
+                                            const uint8_t *lut2, uint8_t out_row[3]) {
+    unsigned tlr, tlg, tlb, trr, trg, trb, blr, blg, blb, brr, brg, brb;
+    bayer_canon_rgb10(rb_swap, bayer_pair_off(top_a, off0, sh0),
+                      bayer_pair_off(top_b, off0, sh0), &tlr, &tlg, &tlb);
+    bayer_canon_rgb10(rb_swap, bayer_pair_off(top_a, off1, sh1),
+                      bayer_pair_off(top_b, off1, sh1), &trr, &trg, &trb);
+    bayer_canon_rgb10(rb_swap, bayer_pair_off(bot_a, off0, sh0),
+                      bayer_pair_off(bot_b, off0, sh0), &blr, &blg, &blb);
+    bayer_canon_rgb10(rb_swap, bayer_pair_off(bot_a, off1, sh1),
+                      bayer_pair_off(bot_b, off1, sh1), &brr, &brg, &brb);
+    const unsigned iwx = 256u - wx;
+    const unsigned iwy = 256u - wy;
+    unsigned a0 = lut0[tlr] * iwx + lut0[trr] * wx;
+    unsigned b0 = lut0[blr] * iwx + lut0[brr] * wx;
+    out_row[0] = (uint8_t)((a0 * iwy + b0 * wy + 32768u) >> 16);
+    unsigned a1 = lut1[tlg] * iwx + lut1[trg] * wx;
+    unsigned b1 = lut1[blg] * iwx + lut1[brg] * wx;
+    out_row[1] = (uint8_t)((a1 * iwy + b1 * wy + 32768u) >> 16);
+    unsigned a2 = lut2[tlb] * iwx + lut2[trb] * wx;
+    unsigned b2 = lut2[blb] * iwx + lut2[brb] * wx;
+    out_row[2] = (uint8_t)((a2 * iwy + b2 * wy + 32768u) >> 16);
+}
+
+/* Large-ROI nearest-superpixel interior row kernel: 1 superpixel load/px,
+ * zero phase switch, +1.0 px (+0.5 superpixel) rounding pre-added to fx/fy. */
+DV_ALWAYS_INLINE void roi_row_nearest_canon(bool rb_swap,
+                                            const uint8_t *data_a, size_t stride,
+                                            ptrdiff_t row_delta,
+                                            int32_t fx, int32_t fy, int32_t dfx, int32_t dfy,
+                                            int dst_size, const uint8_t lut[3][1024],
+                                            uint8_t *out_row) {
+    const uint8_t *lut0 = lut[0], *lut1 = lut[1], *lut2 = lut[2];
+    fx += (1 << 16);
+    fy += (1 << 16);
+    int prev_sy0 = (fy >> 16) & ~1;
+    const uint8_t *ra = data_a + (size_t)prev_sy0 * stride;
+    const uint8_t *rb = ra + row_delta;
+    for (int x = 0; x < dst_size; ++x, fx += dfx, fy += dfy) {
+        int sy0 = (fy >> 16) & ~1;
+        if (sy0 != prev_sy0) {
+            ra = data_a + (size_t)sy0 * stride;
+            rb = ra + row_delta;
+            prev_sy0 = sy0;
+        }
+        unsigned half_pair = ((unsigned)fx >> 16) & 2u;
+        size_t off = (size_t)((unsigned)fx >> 18) * 5u + (size_t)half_pair;
+        unsigned sh = half_pair << 1;
+        unsigned r10, g10, b10;
+        bayer_canon_rgb10(rb_swap, bayer_pair_off(ra, off, sh),
+                          bayer_pair_off(rb, off, sh), &r10, &g10, &b10);
+        out_row[0] = lut0[r10];
+        out_row[1] = lut1[g10];
+        out_row[2] = lut2[b10];
+        out_row += 3;
+    }
+}
+
+static DV_NOINLINE void roi_row_nearest_rg(const uint8_t *data_a, size_t stride,
+                                           ptrdiff_t row_delta,
+                                           int32_t fx, int32_t fy, int32_t dfx, int32_t dfy,
+                                           int dst_size, const uint8_t lut[3][1024],
+                                           uint8_t *out_row) {
+    roi_row_nearest_canon(false, data_a, stride, row_delta, fx, fy, dfx, dfy,
+                          dst_size, lut, out_row);
+}
+
+static DV_NOINLINE void roi_row_nearest_bg(const uint8_t *data_a, size_t stride,
+                                           ptrdiff_t row_delta,
+                                           int32_t fx, int32_t fy, int32_t dfx, int32_t dfy,
+                                           int dst_size, const uint8_t lut[3][1024],
+                                           uint8_t *out_row) {
+    roi_row_nearest_canon(true, data_a, stride, row_delta, fx, fy, dfx, dfy,
+                          dst_size, lut, out_row);
+}
+
+/* Small-ROI 4-tap bilinear superpixel interior row kernel: zero phase switch,
+ * single LE40 column offset computation shared across all 4 rows. */
+DV_ALWAYS_INLINE void roi_row_bilinear_canon(bool rb_swap,
+                                             const uint8_t *data_a, size_t stride,
+                                             ptrdiff_t row_delta,
+                                             int32_t fx, int32_t fy, int32_t dfx, int32_t dfy,
+                                             int dst_size, const uint8_t lut[3][1024],
+                                             uint8_t *out_row) {
+    const uint8_t *lut0 = lut[0], *lut1 = lut[1], *lut2 = lut[2];
+    int prev_sy0 = (fy >> 16) & ~1;
+    const uint8_t *top_a = data_a + (size_t)prev_sy0 * stride;
+    const uint8_t *top_b = top_a + row_delta;
+    const uint8_t *bot_a = top_a + 2 * stride;
+    const uint8_t *bot_b = top_b + 2 * stride;
+    for (int x = 0; x < dst_size; ++x, fx += dfx, fy += dfy) {
+        int sy0 = (fy >> 16) & ~1;
+        if (sy0 != prev_sy0) {
+            top_a = data_a + (size_t)sy0 * stride;
+            top_b = top_a + row_delta;
+            bot_a = top_a + 2 * stride;
+            bot_b = top_b + 2 * stride;
+            prev_sy0 = sy0;
+        }
+        unsigned half_pair = ((unsigned)fx >> 16) & 2u;
+        size_t off0 = (size_t)((unsigned)fx >> 18) * 5u + (size_t)half_pair;
+        unsigned sh0 = half_pair << 1;
+        size_t off1 = off0 + 2u + (size_t)(half_pair >> 1);
+        unsigned sh1 = 4u - sh0;
+        unsigned wx = ((unsigned)fx >> 9) & 255u;
+        unsigned wy = ((unsigned)fy >> 9) & 255u;
+        roi_bilinear_4tap_off(rb_swap, top_a, top_b, bot_a, bot_b,
+                              off0, sh0, off1, sh1, wx, wy,
+                              lut0, lut1, lut2, out_row);
+        out_row += 3;
+    }
+}
+
+static DV_NOINLINE void roi_row_bilinear_rg(const uint8_t *data_a, size_t stride,
+                                            ptrdiff_t row_delta,
+                                            int32_t fx, int32_t fy, int32_t dfx, int32_t dfy,
+                                            int dst_size, const uint8_t lut[3][1024],
+                                            uint8_t *out_row) {
+    roi_row_bilinear_canon(false, data_a, stride, row_delta, fx, fy, dfx, dfy,
+                           dst_size, lut, out_row);
+}
+
+static DV_NOINLINE void roi_row_bilinear_bg(const uint8_t *data_a, size_t stride,
+                                            ptrdiff_t row_delta,
+                                            int32_t fx, int32_t fy, int32_t dfx, int32_t dfy,
+                                            int dst_size, const uint8_t lut[3][1024],
+                                            uint8_t *out_row) {
+    roi_row_bilinear_canon(true, data_a, stride, row_delta, fx, fy, dfx, dfy,
+                           dst_size, lut, out_row);
+}
+
+/* Cold clipped/boundary row path: OOB 128 fill, interior fast path, and
+ * clamped 4-tap bilinear boundary guard. Kept out-of-line for L1 I-cache. */
+static DV_NOINLINE void roi_row_clipped(const dv_raw10_view_t *raw,
+                                        const uint8_t *data_a, size_t stride,
+                                        ptrdiff_t row_delta, bool rb_swap, bool use_nearest,
+                                        int32_t cur_x, int32_t cur_y, int32_t du_x, int32_t du_y,
+                                        int dst_size, const uint8_t lut[3][1024],
+                                        uint8_t *out_row) {
+    const int max_sx = (raw->width - 2) & ~1;
+    const int max_sy = (raw->height - 2) & ~1;
+    const int32_t max_sx_fp = (int32_t)max_sx << 16;
+    const int32_t max_sy_fp = (int32_t)max_sy << 16;
+    const uint32_t lim_x = (uint32_t)raw->width << 16;
+    const uint32_t lim_y = (uint32_t)raw->height << 16;
+    const bool flip = raw->flip_180 != 0;
+    const uint8_t *lut0 = lut[0], *lut1 = lut[1], *lut2 = lut[2];
+
+    for (int x = 0; x < dst_size; ++x, cur_x += du_x, cur_y += du_y, out_row += 3) {
+        if ((uint32_t)cur_x >= lim_x || (uint32_t)cur_y >= lim_y) {
+            out_row[0] = 128;
+            out_row[1] = 128;
+            out_row[2] = 128;
+            continue;
+        }
+        int32_t fx = flip ? ((raw->width - 2) << 16) - cur_x : cur_x;
+        int32_t fy = flip ? ((raw->height - 2) << 16) - cur_y : cur_y;
+        if (use_nearest && (uint32_t)fx < (uint32_t)max_sx_fp &&
+            (uint32_t)fy < (uint32_t)max_sy_fp) {
+            int sy0 = ((fy + (1 << 16)) >> 16) & ~1;
+            int sx0 = ((fx + (1 << 16)) >> 16) & ~1;
+            const uint8_t *ra = data_a + (size_t)sy0 * stride;
+            const uint8_t *rb = ra + row_delta;
+            unsigned r10, g10, b10;
+            bayer_canon_rgb10(rb_swap, bayer_pair_le40(ra, sx0),
+                              bayer_pair_le40(rb, sx0), &r10, &g10, &b10);
+            out_row[0] = lut0[r10];
+            out_row[1] = lut1[g10];
+            out_row[2] = lut2[b10];
+            continue;
+        }
+        if (fx < 0) fx = 0;
+        if (fy < 0) fy = 0;
+        if (fx > max_sx_fp) fx = max_sx_fp;
+        if (fy > max_sy_fp) fy = max_sy_fp;
+        int sx0 = (fx >> 16) & ~1, sy0 = (fy >> 16) & ~1;
+        int sx1 = sx0 < max_sx ? sx0 + 2 : sx0;
+        int sy1 = sy0 < max_sy ? sy0 + 2 : sy0;
+        unsigned hp0 = (unsigned)(sx0 & 2), hp1 = (unsigned)(sx1 & 2);
+        size_t off0 = (size_t)(sx0 >> 2) * 5u + (size_t)hp0;
+        size_t off1 = (size_t)(sx1 >> 2) * 5u + (size_t)hp1;
+        unsigned wx = ((unsigned)fx >> 9) & 255u;
+        unsigned wy = ((unsigned)fy >> 9) & 255u;
+        const uint8_t *top_a = data_a + (size_t)sy0 * stride;
+        const uint8_t *bot_a = data_a + (size_t)sy1 * stride;
+        roi_bilinear_4tap_off(rb_swap, top_a, top_a + row_delta,
+                              bot_a, bot_a + row_delta,
+                              off0, hp0 << 1, off1, hp1 << 1, wx, wy,
+                              lut0, lut1, lut2, out_row);
+    }
+}
+
 int dv_raw10_extract_roi_rgb(const dv_raw10_view_t *raw, const dv_roi_box_t *roi,
                              int dst_size, uint8_t *dst_rgb_hwc) {
     if (!valid_raw(raw) || !valid_output(dst_size, dst_size, dst_rgb_hwc) ||
@@ -383,8 +684,8 @@ int dv_raw10_extract_roi_rgb(const dv_raw10_view_t *raw, const dv_roi_box_t *roi
         !isfinite(roi->size) || roi->size <= 0 || !isfinite(roi->angle_rad))
         return -1;
     double cs = cos(roi->angle_rad), sn = sin(roi->angle_rad);
-    double step = dst_size > 1 ? (double)roi->size / (dst_size - 1) : 0;
-    double half = dst_size > 1 ? roi->size * 0.5 : 0;
+    double step = (double)roi->size / dst_size;
+    double half = 0.5 * ((double)roi->size - step);
 
     /* Keep 16.16 coordinates representable, including off-image endpoints. */
     if (use_fast_sensor_path(raw) && raw->width <= 32760 && raw->height <= 32760 &&
@@ -392,94 +693,67 @@ int dv_raw10_extract_roi_rgb(const dv_raw10_view_t *raw, const dv_roi_box_t *roi
         fabs(roi->cy) + 2 * (double)roi->size <= 32760) {
         uint8_t lut[3][1024];
         build_sensor_tone_lut(raw, lut);
+        const bool use_nearest = roi->size >= (float)(dst_size * 2);
+        const bool flip = raw->flip_180 != 0;
+        const bool row_swap = bayer_row_swap(raw->bayer_phase);
+        const bool rb_swap = bayer_rb_swap(raw->bayer_phase);
         const int max_sx = (raw->width - 2) & ~1;
         const int max_sy = (raw->height - 2) & ~1;
-        /* Interior samples keep both 2x2 superpixels fully in bounds, so the
-         * tight loop below needs no clamp/bounds work; [2, w-4] x [2, h-4]. */
-        const int32_t interior_x = (int32_t)(max_sx - 2) << 16;
-        const int32_t interior_y = (int32_t)(max_sy - 2) << 16;
+        const int64_t max_sx_fp = (int64_t)max_sx << 16;
+        const int64_t max_sy_fp = (int64_t)max_sy << 16;
         const size_t stride = (size_t)raw->stride;
+        const uint8_t *data_a = row_swap ? raw->data + stride : raw->data;
+        const ptrdiff_t row_delta = row_swap ? -(ptrdiff_t)stride : (ptrdiff_t)stride;
         const int32_t du_x = (int32_t)llround(step * cs * 65536.0);
         const int32_t du_y = (int32_t)llround(step * sn * 65536.0);
+        const int64_t flip_base_x = (int64_t)(raw->width - 2) << 16;
+        const int64_t flip_base_y = (int64_t)(raw->height - 2) << 16;
+        const int64_t dfx64 = flip ? -(int64_t)du_x : (int64_t)du_x;
+        const int64_t dfy64 = flip ? -(int64_t)du_y : (int64_t)du_y;
+        const int32_t dfx = (int32_t)dfx64, dfy = (int32_t)dfy64;
+
         for (int y = 0; y < dst_size; ++y) {
-            double v = y * step - half;
+            double v = ((y + 0.5) / dst_size - 0.5) * roi->size;
             int32_t cur_x = (int32_t)llround((roi->cx - half * cs - v * sn) * 65536.0);
             int32_t cur_y = (int32_t)llround((roi->cy - half * sn + v * cs) * 65536.0);
             uint8_t *out_row = dst_rgb_hwc + (size_t)y * (size_t)dst_size * 3u;
-            int prev_sy0 = -1;
-            const uint8_t *top = NULL, *top1 = NULL, *bot = NULL, *bot1 = NULL;
-            for (int x = 0; x < dst_size; ++x, cur_x += du_x, cur_y += du_y) {
-                int sx = cur_x >> 16;
-                int sy = cur_y >> 16;
-                if (sx < 0 || sy < 0 || sx >= raw->width || sy >= raw->height) {
-                    out_row[0] = 128;
-                    out_row[1] = 128;
-                    out_row[2] = 128;
+
+            /* Whole-row interior fast path: since fx(x) and fy(x) are affine,
+             * checking both endpoints guarantees every pixel on this row lies
+             * strictly inside [0, max_sx) x [0, max_sy) and in image bounds. */
+            int64_t f0 = flip ? flip_base_x - (int64_t)cur_x : (int64_t)cur_x;
+            int64_t g0 = flip ? flip_base_y - (int64_t)cur_y : (int64_t)cur_y;
+            int64_t f1 = f0 + (int64_t)(dst_size - 1) * dfx64;
+            int64_t g1 = g0 + (int64_t)(dst_size - 1) * dfy64;
+            if (f0 >= 0 && f0 < max_sx_fp && f1 >= 0 && f1 < max_sx_fp &&
+                g0 >= 0 && g0 < max_sy_fp && g1 >= 0 && g1 < max_sy_fp) {
+                if (use_nearest) {
+                    if (rb_swap)
+                        roi_row_nearest_bg(data_a, stride, row_delta, (int32_t)f0, (int32_t)g0,
+                                           dfx, dfy, dst_size, lut, out_row);
+                    else
+                        roi_row_nearest_rg(data_a, stride, row_delta, (int32_t)f0, (int32_t)g0,
+                                           dfx, dfy, dst_size, lut, out_row);
                 } else {
-                    int32_t fx = cur_x, fy = cur_y;
-                    if (raw->flip_180) {
-                        fx = ((raw->width - 2) << 16) - fx;
-                        fy = ((raw->height - 2) << 16) - fy;
-                    }
-                    if (fx >= (2 << 16) && fy >= (2 << 16) &&
-                        fx <= interior_x && fy <= interior_y) {
-                        /* Interior fast path: integer-only, no clamping and no
-                         * per-pixel row rebuild while sy0 is unchanged. */
-                        int sx0 = (fx >> 16) & ~1;
-                        int sy0 = (fy >> 16) & ~1;
-                        if (sy0 != prev_sy0) {
-                            top = raw->data + (size_t)sy0 * stride;
-                            top1 = top + stride;
-                            bot = top + 2 * stride;
-                            bot1 = bot + stride;
-                            prev_sy0 = sy0;
-                        }
-                        unsigned wx = ((unsigned)fx >> 9) & 255u;
-                        unsigned wy = ((unsigned)fy >> 9) & 255u;
-                        unsigned tl[3], tr[3], bl[3], br[3];
-                        fast_bayer_rgb10(raw, top, top1, sx0, tl);
-                        fast_bayer_rgb10(raw, top, top1, sx0 + 2, tr);
-                        fast_bayer_rgb10(raw, bot, bot1, sx0, bl);
-                        fast_bayer_rgb10(raw, bot, bot1, sx0 + 2, br);
-                        for (int ch = 0; ch < 3; ++ch) {
-                            unsigned a = lut[ch][tl[ch]] * (256u - wx) + lut[ch][tr[ch]] * wx;
-                            unsigned b = lut[ch][bl[ch]] * (256u - wx) + lut[ch][br[ch]] * wx;
-                            out_row[ch] = (uint8_t)((a * (256u - wy) + b * wy + 32768u) >> 16);
-                        }
-                    } else {
-                        if (fx < 0) fx = 0;
-                        if (fy < 0) fy = 0;
-                        if (fx > (max_sx << 16)) fx = max_sx << 16;
-                        if (fy > (max_sy << 16)) fy = max_sy << 16;
-                        int sx0 = (fx >> 16) & ~1, sy0 = (fy >> 16) & ~1;
-                        int sx1 = sx0 < max_sx ? sx0 + 2 : sx0;
-                        int sy1 = sy0 < max_sy ? sy0 + 2 : sy0;
-                        unsigned wx = ((unsigned)fx >> 9) & 255u;
-                        unsigned wy = ((unsigned)fy >> 9) & 255u;
-                        const uint8_t *top0 = raw->data + (size_t)sy0 * stride;
-                        const uint8_t *bot0 = raw->data + (size_t)sy1 * stride;
-                        unsigned tl[3], tr[3], bl[3], br[3];
-                        fast_bayer_rgb10(raw, top0, top0 + stride, sx0, tl);
-                        fast_bayer_rgb10(raw, top0, top0 + stride, sx1, tr);
-                        fast_bayer_rgb10(raw, bot0, bot0 + stride, sx0, bl);
-                        fast_bayer_rgb10(raw, bot0, bot0 + stride, sx1, br);
-                        for (int ch = 0; ch < 3; ++ch) {
-                            unsigned a = lut[ch][tl[ch]] * (256u - wx) + lut[ch][tr[ch]] * wx;
-                            unsigned b = lut[ch][bl[ch]] * (256u - wx) + lut[ch][br[ch]] * wx;
-                            out_row[ch] = (uint8_t)((a * (256u - wy) + b * wy + 32768u) >> 16);
-                        }
-                    }
+                    if (rb_swap)
+                        roi_row_bilinear_bg(data_a, stride, row_delta, (int32_t)f0, (int32_t)g0,
+                                            dfx, dfy, dst_size, lut, out_row);
+                    else
+                        roi_row_bilinear_rg(data_a, stride, row_delta, (int32_t)f0, (int32_t)g0,
+                                            dfx, dfy, dst_size, lut, out_row);
                 }
-                out_row += 3;
+            } else {
+                roi_row_clipped(raw, data_a, stride, row_delta, rb_swap, use_nearest,
+                                cur_x, cur_y, du_x, du_y, dst_size, lut, out_row);
             }
         }
         return 0;
     }
 
     for (int y = 0; y < dst_size; ++y) {
-        double v = y * step - half;
+        double v = ((y + 0.5) / dst_size - 0.5) * roi->size;
         for (int x = 0; x < dst_size; ++x) {
-            double u = x * step - half;
+            double u = ((x + 0.5) / dst_size - 0.5) * roi->size;
             sample(raw, roi->cx + u * cs - v * sn, roi->cy + u * sn + v * cs, false,
                    dst_rgb_hwc + ((size_t)y * dst_size + x) * 3);
         }

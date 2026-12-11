@@ -476,8 +476,8 @@ static dv_roi_box_t blend_roi(const dv_roi_box_t *base, dv_roi_box_t next, bool 
 
 static void inverse_roi(const dv_roi_box_t *roi, double cs, double sn,
                         double x, double y, double *u, double *v) {
-    x = (x / (MESH_SIZE - 1) - 0.5) * roi->size;
-    y = (y / (MESH_SIZE - 1) - 0.5) * roi->size;
+    x = ((x + 0.5) / MESH_SIZE - 0.5) * roi->size;
+    y = ((y + 0.5) / MESH_SIZE - 0.5) * roi->size;
     *u = roi->cx + x * cs - y * sn;
     *v = roi->cy + x * sn + y * cs;
 }
