@@ -1,0 +1,152 @@
+#ifndef DV_TYPES_H
+#define DV_TYPES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../nir25_contract.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DV_MAX_PATH_LEN 256u
+#define DV_MAX_NAME_LEN 64u
+#define DV_PREVIEW_MAX_W 640u
+#define DV_PREVIEW_MAX_H 360u
+
+/* Bayer RAW10 phase encoding matching edge/rv1126b_live_stream.c */
+enum dv_bayer_phase {
+    DV_BAYER_RG10 = 0,
+    DV_BAYER_BG10 = 1,
+    DV_BAYER_GB10 = 2,
+    DV_BAYER_GR10 = 3
+};
+
+/* S0-S3 tracking state machine aligned with src/dualvision/nir25_live.py */
+enum dv_track_state {
+    DV_STATE_SEARCHING = 0,   /* S0: no face or lost lock */
+    DV_STATE_ACQUIRING = 1,   /* S1: face seen, building REQUIRED_FRAMES lock */
+    DV_STATE_LOCKED = 2,      /* S2: 3D stereo lock active */
+    DV_STATE_SOFT_3D = 3,     /* S3: mild residual / reacquire / template fill */
+    DV_STATE_JUMP_REJECT = 4  /* Fail-closed occlusion / jump rejection */
+};
+
+typedef struct dv_cam_cfg {
+    char video_dev[DV_MAX_PATH_LEN];  /* e.g. /dev/video1 or /dev/video12 */
+    char subdev[DV_MAX_PATH_LEN];     /* e.g. /dev/v4l-subdev10 or /dev/v4l-subdev5 */
+    int width;                        /* 0 = auto-probe via VIDIOC_G_FMT */
+    int height;                       /* 0 = auto-probe */
+    int bayer_phase;                  /* dv_bayer_phase, -1 = auto-probe */
+    int flip_180;                     /* 0 = upright (GC8613), 1 = 180 flip (GC2093) */
+    int exposure;                     /* <= 0 = leave unchanged */
+    int gain;                         /* <= 0 = leave unchanged */
+    int vertical_blanking;            /* <= 0 = leave unchanged (e.g. 600 for GC2093) */
+} dv_cam_cfg_t;
+
+typedef struct dv_raw10_view {
+    const uint8_t *data;              /* packed MIPI RAW10 buffer */
+    size_t data_bytes;
+    int width;
+    int height;
+    int stride;                       /* bytes per row (>= width * 5 / 4) */
+    int bayer_phase;                  /* dv_bayer_phase */
+    int flip_180;                     /* 0 or 1 */
+    uint64_t timestamp_us;            /* CLOCK_MONOTONIC microseconds */
+    uint32_t seq;
+} dv_raw10_view_t;
+
+typedef struct dv_rgb_view {
+    const uint8_t *rgb;               /* packed RGB888, row stride = width * 3 */
+    int width;
+    int height;
+    uint64_t timestamp_us;
+    uint32_t seq;
+} dv_rgb_view_t;
+
+typedef struct dv_roi_box {
+    bool valid;
+    float cx;                         /* center x in native upright pixel coords */
+    float cy;                         /* center y in native upright pixel coords */
+    float size;                       /* square ROI side length in native pixels */
+    float angle_rad;                  /* roll alignment angle (radians) */
+} dv_roi_box_t;
+
+typedef struct dv_face_box {
+    float x1;
+    float y1;
+    float x2;
+    float y2;
+    float score;
+    float kps5[5][2];                 /* right_eye, left_eye, nose, mouth_l, mouth_r */
+} dv_face_box_t;
+
+typedef struct dv_view_landmarks {
+    bool face_ok;
+    bool used_full_detector;
+    float face_score;
+    dv_roi_box_t used_roi;
+    dv_roi_box_t next_roi_hint;
+    double pts25_uv[NIR25_POINT_COUNT][2]; /* native upright pixel coords */
+    double pts25_conf[NIR25_POINT_COUNT];  /* [0.0, 1.0] */
+    double pts25_glare[NIR25_POINT_COUNT]; /* [0.0, 1.0], 0 = red-glare suppressed */
+    int image_w;
+    int image_h;
+    uint64_t timestamp_us;
+} dv_view_landmarks_t;
+
+typedef struct dv_detect_timing {
+    double raw_to_roi_ms;
+    double det_ms;
+    double mesh_ms;
+    double total_ms;
+} dv_detect_timing_t;
+
+typedef struct dv_stage_timing {
+    double capture_ms;
+    double cam0_infer_ms;
+    double cam1_infer_ms;
+    double nir25_ms;
+    double gimbal_ms;
+    double loop_total_ms;
+} dv_stage_timing_t;
+
+typedef struct dv_status_snapshot {
+    uint64_t seq;
+    uint64_t timestamp_us;
+    double fps;
+    double sync_delta_ms;
+    int track_state;                  /* enum dv_track_state */
+    uint8_t target_id;                /* enum nir25_target_id */
+    bool cam0_face_ok;
+    bool cam1_face_ok;
+    bool cam0_used_det;
+    bool cam1_used_det;
+    int cam0_w;
+    int cam0_h;
+    int cam1_w;
+    int cam1_h;
+    double yaw_deg;
+    double pitch_deg;
+    double roll_deg;
+    bool head_pose_valid;
+    double cam0_uv[NIR25_POINT_COUNT][2];
+    double cam0_conf[NIR25_POINT_COUNT];
+    double cam1_uv[NIR25_POINT_COUNT][2];
+    double cam1_conf[NIR25_POINT_COUNT];
+    nir25_frame_result_t nir25;
+    int32_t gimbal_pan_mdeg;
+    int32_t gimbal_tilt_mdeg;
+    uint8_t gimbal_flags;
+    bool personal_template_active;
+    char active_profile[DV_MAX_NAME_LEN];
+    char detector_name[DV_MAX_NAME_LEN];
+    dv_stage_timing_t timing;
+} dv_status_snapshot_t;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DV_TYPES_H */
