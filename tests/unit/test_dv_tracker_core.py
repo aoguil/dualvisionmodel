@@ -1,0 +1,370 @@
+"""Offline host and RV1126B build checks and tracker contract tests."""
+
+import binascii
+import ctypes as ct
+import errno
+import json
+import os
+from pathlib import Path
+import pty
+import struct
+import subprocess
+
+import numpy as np
+import pytest
+
+from dualvision.gimbal_control import FastFollowKalman3D
+from dualvision.nir25_live import OneEuroFilter
+from test_nir25_edge_core import StereoFixture, skull, points  # noqa: F401
+
+ROOT = Path(__file__).resolve().parents[2]
+VEC = ct.c_double * 3
+PACKET = ct.c_uint8 * 24
+
+HARNESS = r"""
+#include "dualvisiond/tracker_core.h"
+
+#include <stdio.h>
+#include <string.h>
+
+dv_tracker_t *fixture_create(const char *calib, const char *profile, bool verified)
+{
+    dv_tracker_cfg_t cfg = {
+        .initial_target_id = NIR25_TARGET_NECK_FRONT,
+        .hand_eye_valid = true,
+        .beam_verified = verified,
+        .hand_eye = {
+            .rotation_cam0_gimbal = {{1,0,0}, {0,1,0}, {0,0,1}},
+            .translation_cam0_mm = {0,140,0}
+        }
+    };
+    snprintf(cfg.calib_dvsc_path, sizeof(cfg.calib_dvsc_path), "%s", calib);
+    snprintf(cfg.skull_json_path, sizeof(cfg.skull_json_path), "%s", profile);
+    snprintf(cfg.profile_name, sizeof(cfg.profile_name), "fixture");
+    return dv_tracker_create(&cfg);
+}
+
+void fixture_step(dv_tracker_t *t, const double *uv, uint64_t ts,
+                  unsigned frame, unsigned occlusion, bool full_det,
+                  double stats[10], uint8_t packet[GB01_FRAME_BYTES])
+{
+    dv_view_landmarks_t cams[2] = {
+        {.image_w = 1280, .image_h = 720},
+        {.image_w = 1920, .image_h = 1080}
+    };
+    for (unsigned cam = 0; cam < 2; ++cam) {
+        dv_view_landmarks_t *v = &cams[cam];
+        v->timestamp_us = ts + 10*cam;
+        v->face_ok = !(occlusion == 1 && cam == 1);
+        v->used_full_detector = full_det;
+        v->next_roi_hint = (dv_roi_box_t){true, 600 + 2*frame, 350, 250, 0};
+        memcpy(v->pts25_uv, uv + cam*2*NIR25_POINT_COUNT, sizeof(v->pts25_uv));
+        for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+            v->pts25_conf[i] = 0.95;
+            v->pts25_glare[i] = (occlusion == 2 && cam == 1 && i < 4) ? 0 : 0.9;
+        }
+    }
+    dv_status_snapshot_t s;
+    dv_tracker_step(t, &cams[0], &cams[1], ts + 100, 0.01, "fixture", NULL, &s, packet);
+    stats[0] = s.track_state;
+    stats[1] = s.nir25.safety.cutoff_laser;
+    stats[2] = s.nir25.safety.cutoff_reasons;
+    stats[3] = s.personal_template_active;
+    stats[4] = s.nir25.safety.reproj_rmse_px;
+    stats[5] = s.head_pose_valid;
+    stats[6] = s.yaw_deg;
+    stats[7] = s.pitch_deg;
+    stats[8] = s.roll_deg;
+    stats[9] = s.fps;
+}
+
+int fixture_hints(dv_tracker_t *t, uint64_t ts, float hints[2])
+{
+    bool force0, force1;
+    dv_roi_box_t roi0, roi1;
+    dv_tracker_next_hints(t, ts, &roi0, &force0, &roi1, &force1);
+    hints[0] = roi0.valid ? roi0.cx : -1;
+    hints[1] = roi1.valid ? roi1.cx : -1;
+    return force0 + 2*force1;
+}
+"""
+
+
+class OneEuro(ct.Structure):
+    _fields_ = [
+        ("min_cutoff", ct.c_double), ("beta", ct.c_double),
+        ("derivative_cutoff", ct.c_double), ("initialized", ct.c_bool),
+        ("prev", VEC), ("value", VEC), ("velocity", VEC), ("last_ts_s", ct.c_double),
+    ]
+
+
+class Kalman(ct.Structure):
+    _fields_ = [
+        ("initialized", ct.c_bool), ("x", ct.c_double * 6),
+        ("P", (ct.c_double * 6) * 6), ("process_var", ct.c_double),
+        ("meas_var", ct.c_double), ("last_ts_s", ct.c_double),
+    ]
+
+
+@pytest.fixture(scope="module")
+def build_dir(tmp_path_factory):
+    path = tmp_path_factory.mktemp("dv-tracker-build")
+    (path / "fixture.c").write_text(HARNESS)
+    return path
+
+
+def compile_core(compiler, build_dir, name):
+    output = build_dir / name
+    sources = [
+        "dualvisiond/tracker_core.c", "dualvisiond/stm32_uart.c",
+        "nir25/core.c", "nir25/stereo.c", "nir25/wire.c", "nir25/json.c", "gimbal/gb01.c",
+    ]
+    result = subprocess.run([
+        *compiler, "-std=c99", "-O3", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
+        "-I", ROOT / "edge", build_dir / "fixture.c",
+        *(ROOT / "edge" / path for path in sources), "-lm", "-o", output,
+    ], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    return output
+
+
+@pytest.fixture(scope="module")
+def host(build_dir):
+    return compile_core(["clang"], build_dir, "tracker-host.so")
+
+
+def test_host_build(host):
+    assert host.is_file()
+
+
+def test_arm_build(build_dir):
+    arm = compile_core([
+        "zig", "cc", "-target", "arm-linux-gnueabihf.2.31", "-mcpu=cortex_a53+neon+vfp4",
+    ], build_dir, "tracker-arm.so")
+    header = arm.read_bytes()[:52]
+    assert header[:7] == b"\x7fELF\x01\x01\x01"
+    assert struct.unpack_from("<H", header, 18)[0] == 40
+    assert struct.unpack_from("<I", header, 36)[0] & 0x400
+
+
+@pytest.fixture(scope="module")
+def lib(host):
+    lib = ct.CDLL(str(host), use_errno=True)
+    dptr, fptr, ptr = ct.POINTER(ct.c_double), ct.POINTER(ct.c_float), ct.c_void_p
+    signatures = {
+        "dv_one_euro_init": (None, ct.POINTER(OneEuro), *([ct.c_double] * 3)),
+        "dv_one_euro_update": (ct.c_bool, ct.POINTER(OneEuro), dptr, ct.c_double, dptr),
+        "dv_kalman3d_init": (None, ct.POINTER(Kalman), ct.c_double, ct.c_double),
+        "dv_kalman3d_update": (None, ct.POINTER(Kalman), dptr, ct.c_double, dptr, dptr),
+        "dv_kalman3d_predict": (ct.c_bool, ct.POINTER(Kalman), ct.c_double, dptr),
+        "fixture_create": (ptr, ct.c_char_p, ct.c_char_p, ct.c_bool),
+        "fixture_step": (None, ptr, dptr, ct.c_uint64, ct.c_uint, ct.c_uint, ct.c_bool,
+                         dptr, ct.POINTER(ct.c_uint8)),
+        "fixture_hints": (ct.c_int, ptr, ct.c_uint64, fptr),
+        "dv_tracker_destroy": (None, ptr),
+        "dv_tracker_load_skull_json": (ct.c_bool, ptr, ct.c_char_p, ct.c_char_p),
+        "dv_tracker_clear_personal_skull": (None, ptr),
+        "dv_stm32_open": (ptr, ct.c_char_p, ct.c_int),
+        "dv_stm32_send_gb01": (ct.c_int, ptr, ct.POINTER(ct.c_uint8)),
+        "dv_stm32_close": (None, ptr),
+    }
+    for name, (returns, *args) in signatures.items():
+        fn = getattr(lib, name)
+        fn.restype, fn.argtypes = returns, args
+    return lib
+
+
+def test_one_euro_python_parity(lib):
+    c, out = OneEuro(), VEC()
+    lib.dv_one_euro_init(ct.byref(c), 0.8, 8, 1.5)
+    py = OneEuroFilter()
+    for i in range(50):
+        ts = i / 30 + (0.47 if i >= 27 else 0)
+        if i == 15:
+            ts = 14 / 30
+        xyz = VEC(np.sin(i / 8), np.cos(i / 5), 500 + 0.13*i*i)
+        assert lib.dv_one_euro_update(ct.byref(c), xyz, ts, out)
+        np.testing.assert_allclose(out, py.update(xyz, ts), atol=1e-9, rtol=0)
+    assert not lib.dv_one_euro_update(ct.byref(c), None, 3, out)
+    assert not c.initialized
+
+
+def test_kalman_python_parity_and_reset(lib):
+    c, pos, vel, lead = Kalman(), VEC(), VEC(), VEC()
+    lib.dv_kalman3d_init(ct.byref(c), 4500**2, 1.5**2)
+    py = FastFollowKalman3D()
+    motion = np.array([120, -80, 30])
+    for i in range(50):
+        ts = i / 30
+        xyz = np.array([20, 10, 500]) + ts * motion
+        lib.dv_kalman3d_update(ct.byref(c), VEC(*xyz), ts, pos, vel)
+        np.testing.assert_allclose(pos, py.update(xyz, ts), atol=1e-9, rtol=0)
+        assert lib.dv_kalman3d_predict(ct.byref(c), 0.1, lead)
+        np.testing.assert_allclose(lead, py.predict(0.1), atol=1e-9, rtol=0)
+    np.testing.assert_allclose(vel, motion, atol=0.001, rtol=0)
+    lib.dv_kalman3d_update(ct.byref(c), VEC(1, 2, 3), 2.5, pos, vel)
+    assert list(pos) == [1, 2, 3]
+    assert list(vel) == [0, 0, 0]
+    lib.dv_kalman3d_update(ct.byref(c), VEC(float("nan"), 1, 2), 2.6, pos, vel)
+    assert not lib.dv_kalman3d_predict(ct.byref(c), 0.02, lead)
+
+
+@pytest.fixture
+def calibration(tmp_path):
+    return StereoFixture(tmp_path / "stereo.dvsc")
+
+
+@pytest.fixture
+def profile(tmp_path, skull):
+    path = tmp_path / "skull_template.json"
+    path.write_text(json.dumps({
+        "schema_version": 1, "subject_id": "fixture", "method": "legacy_3d_median",
+        "frames_used": 10, "points_mm": skull.tolist(),
+        "diagnostics": {"residuals": [1.2, None], "method": "example"},
+    }))
+    return path
+
+
+@pytest.fixture
+def tracker(lib, calibration):
+    alive = []
+
+    def create(verified=True, profile=None):
+        handle = lib.fixture_create(os.fsencode(calibration.path),
+                                    os.fsencode(profile) if profile else b"", verified)
+        assert handle
+        alive.append(handle)
+        return handle
+
+    yield create
+    for handle in alive:
+        lib.dv_tracker_destroy(handle)
+
+
+def sample(lib, handle, calibration, xyz, i, *, occlusion=0, full_det=False):
+    uv = np.stack([calibration.project(xyz, cam) for cam in range(2)])
+    stats, packet = (ct.c_double * 10)(), PACKET()
+    lib.fixture_step(handle, uv.ctypes.data_as(ct.POINTER(ct.c_double)),
+                     1_000_000 + 32_000*i, i, occlusion, full_det, stats, packet)
+    return list(stats), bytes(packet)
+
+
+def test_skull_json_transaction(lib, tracker, profile, calibration, points, tmp_path):
+    handle = tracker(profile=profile)
+    stats, _ = sample(lib, handle, calibration, points, 0)
+    assert stats[3] == 1
+    corrupt = tmp_path / "corrupt.json"
+    payload = json.loads(profile.read_text())
+    variants = [profile.read_text() + " junk"]
+    for value in (float("nan"), float("inf"), "1"):
+        payload["points_mm"][0][0] = value
+        variants.append(json.dumps(payload))
+    payload["points_mm"] = payload["points_mm"][:-1]
+    variants.append(json.dumps(payload))
+    for i, variant in enumerate(variants, 1):
+        corrupt.write_text(variant)
+        assert not lib.dv_tracker_load_skull_json(handle, os.fsencode(corrupt), b"broken")
+        stats, _ = sample(lib, handle, calibration, points, i)
+        assert stats[3] == 1
+        assert stats[4] < 1e-7
+    assert stats[0] == 2
+    lib.dv_tracker_clear_personal_skull(handle)
+    stats, _ = sample(lib, handle, calibration, points, 6)
+    assert stats[3] == 0
+    assert stats[0] == 1
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_lock_refresh_occlusion_and_reacquire(lib, tracker, calibration, points, verified):
+    handle = tracker(verified)
+    hints = (ct.c_float * 2)()
+    assert lib.fixture_hints(handle, 1_000_000, hints) == 3
+    for i in range(5):
+        stats, packet = sample(lib, handle, calibration, points, i, full_det=(i == 0))
+        assert stats[0] == (1 if i < 4 else 2)
+        assert bool(packet[20] & 1) == (verified and i == 4), stats
+        assert stats[5] == 1
+        np.testing.assert_allclose(stats[6:9], 0, atol=1e-5)
+    assert stats[9] == pytest.approx(31.25)
+    assert lib.fixture_hints(handle, 1_160_000, hints) == 0
+    assert list(hints) == pytest.approx([610, 610], abs=0.001)
+    # Keep the ROI fresh while the full-detector timestamp remains unchanged.
+    for i in range(5, 16):
+        sample(lib, handle, calibration, points, i)
+    assert lib.fixture_hints(handle, 1_499_999, hints) == 0
+    assert lib.fixture_hints(handle, 1_500_000, hints) == 1
+    assert lib.fixture_hints(handle, 1_500_010, hints) == 3
+
+    stats, packet = sample(lib, handle, calibration, points, 16, occlusion=2)
+    assert stats[:2] == [4, 1]
+    assert packet[20] == 2
+    assert lib.fixture_hints(handle, 1_530_000, hints) == 3
+    for i in range(17, 22):
+        stats, packet = sample(lib, handle, calibration, points, i, full_det=(i == 17))
+        assert stats[0] == (2 if i == 21 else 1)
+    stats, packet = sample(lib, handle, calibration, points, 22, occlusion=1)
+    assert stats[:2] == [4, 1]
+    assert packet[20] == 2
+
+
+def test_centroid_jump_stops_immediately(lib, tracker, calibration, points):
+    handle = tracker()
+    for i in range(5):
+        stats, packet = sample(lib, handle, calibration, points, i)
+    assert stats[0] == 2 and packet[20] == 1
+    stats, packet = sample(lib, handle, calibration, points + [0, 0, 130], 5)
+    assert stats[:2] == [4, 1]
+    assert packet[20] == 2
+
+
+def test_visual_soft_3d_keeps_four_pixel_cutoff(lib, tracker, calibration, points):
+    handle = tracker()
+    for i in range(5):
+        stats, packet = sample(lib, handle, calibration, points, i, full_det=i == 0)
+    assert stats[0] == 2 and packet[20] == 1
+    warped = points.copy()
+    warped[6:15:2, 1] += 20
+    stats, packet = sample(lib, handle, calibration, warped, 5)
+    assert stats[:2] == [3, 1]
+    assert int(stats[2]) & (1 << 2)
+    assert stats[4] > 4
+    assert packet[20] == 2
+    hints = (ct.c_float * 2)()
+    assert lib.fixture_hints(handle, 1_170_000, hints) == 0
+
+
+@pytest.mark.parametrize("transport,baud", [("file", 921600), ("fifo", 460800), ("pty", 115200)])
+def test_uart_writes_exact_gb01(lib, tracker, calibration, points, tmp_path, transport, baud):
+    _, packet = sample(lib, tracker(), calibration, points, 0)
+    assert packet[:4] == b"GB01"
+    assert len(packet) == 24
+    assert int.from_bytes(packet[22:], "little") == binascii.crc_hqx(packet[:22], 0xffff)
+    path = tmp_path / "uart"
+    reader = slave = None
+    if transport == "file":
+        path.touch()
+    elif transport == "fifo":
+        os.mkfifo(path)
+        reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    else:
+        reader, slave = pty.openpty()
+        path = Path(os.ttyname(slave))
+
+    try:
+        uart = lib.dv_stm32_open(os.fsencode(path), baud)
+        assert uart, os.strerror(ct.get_errno())
+        try:
+            assert lib.dv_stm32_send_gb01(uart, PACKET.from_buffer_copy(packet)) == 0
+            assert (os.read(reader, 25) if reader is not None else path.read_bytes()) == packet
+            if transport == "fifo":
+                os.close(reader)
+                reader = None
+                assert lib.dv_stm32_send_gb01(uart, PACKET.from_buffer_copy(packet)) == -1
+                assert ct.get_errno() == errno.EPIPE
+        finally:
+            lib.dv_stm32_close(uart)
+    finally:
+        for fd in (reader, slave):
+            if fd is not None:
+                os.close(fd)

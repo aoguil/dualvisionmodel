@@ -1,0 +1,855 @@
+#define _POSIX_C_SOURCE 200809L
+#include "tracker_core.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define DV_PI 3.14159265358979323846
+#define DV_MAX_GAP_S 0.4
+#define DV_MAX_GAP_US UINT64_C(400000)
+#define DV_MDEG_PER_RAD (180000.0 / DV_PI)
+
+typedef struct {
+    dv_roi_box_t box;
+    double vx, vy, vs, va;
+    uint64_t ts, last_detect;
+} view_hint_t;
+
+struct dv_tracker {
+    dv_tracker_cfg_t cfg;
+    nir25_session_t session;
+    uint8_t target_id;
+    uint8_t previous_target;
+    enum dv_track_state track_state;
+    unsigned good_frames;
+    uint64_t seq, previous_ts;
+    double fps;
+    view_hint_t hints[2];
+    dv_one_euro_t points[NIR25_POINT_COUNT], centroid_filter;
+    dv_kalman3d_t lead;
+    double previous_xyz[NIR25_SKULL_COUNT][3];
+    uint32_t observed;
+    double head_speed;
+    int32_t pan_mdeg, tilt_mdeg;
+};
+
+static bool finite3(const double v[3])
+{
+    return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
+}
+
+static double dot3(const double a[3], const double b[3])
+{
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+
+static double norm3(const double v[3])
+{
+    return sqrt(dot3(v, v));
+}
+
+static bool normalize(double v[3])
+{
+    double n = norm3(v);
+    if (!isfinite(n) || n <= 1e-9)
+        return false;
+    for (unsigned i = 0; i < 3; ++i)
+        v[i] /= n;
+    return true;
+}
+
+static double alpha(double cutoff, double dt)
+{
+    double r = 2 * DV_PI * cutoff * dt;
+    return r / (r + 1);
+}
+
+void dv_one_euro_init(dv_one_euro_t *f, double min_cutoff, double beta, double derivative_cutoff)
+{
+    *f = (dv_one_euro_t){.min_cutoff = min_cutoff, .beta = beta,
+                         .derivative_cutoff = derivative_cutoff};
+}
+
+void dv_one_euro_reset(dv_one_euro_t *f)
+{
+    dv_one_euro_init(f, f->min_cutoff, f->beta, f->derivative_cutoff);
+}
+
+bool dv_one_euro_update(dv_one_euro_t *f, const double in[3], double ts, double out[3])
+{
+    if (!in || !finite3(in) || !isfinite(ts)) {
+        dv_one_euro_reset(f);
+        return false;
+    }
+    double dt = ts - f->last_ts_s;
+    if (!f->initialized || dt <= 0 || dt > DV_MAX_GAP_S) {
+        memcpy(f->value, in, sizeof(f->value));
+        memset(f->velocity, 0, sizeof(f->velocity));
+    } else {
+        double a = alpha(f->derivative_cutoff, dt);
+        for (unsigned i = 0; i < 3; ++i)
+            f->velocity[i] += a * ((in[i] - f->prev[i]) / dt - f->velocity[i]);
+        a = alpha(f->min_cutoff + f->beta * norm3(f->velocity), dt);
+        for (unsigned i = 0; i < 3; ++i)
+            f->value[i] += a * (in[i] - f->value[i]);
+    }
+    memcpy(f->prev, in, sizeof(f->prev));
+    f->last_ts_s = ts;
+    f->initialized = true;
+    if (!finite3(f->value)) {
+        dv_one_euro_reset(f);
+        return false;
+    }
+    memcpy(out, f->value, sizeof(f->value));
+    return true;
+}
+
+void dv_kalman3d_init(dv_kalman3d_t *k, double process_var, double meas_var)
+{
+    *k = (dv_kalman3d_t){.process_var = process_var, .meas_var = meas_var};
+}
+
+void dv_kalman3d_reset(dv_kalman3d_t *k)
+{
+    dv_kalman3d_init(k, k->process_var, k->meas_var);
+}
+
+void dv_kalman3d_update(dv_kalman3d_t *k, const double z[3], double ts,
+                        double out[3], double velocity[3])
+{
+    if (!z || !finite3(z) || !isfinite(ts) ||
+        !isfinite(k->process_var) || k->process_var < 0 ||
+        !isfinite(k->meas_var) || k->meas_var <= 0) {
+        dv_kalman3d_reset(k);
+    } else {
+        double dt = ts - k->last_ts_s;
+        if (!k->initialized || dt <= 1e-6 || dt > DV_MAX_GAP_S) {
+            dv_kalman3d_reset(k);
+            for (unsigned i = 0; i < 3; ++i) {
+                k->x[i] = z[i];
+                k->P[i][i] = 4;
+                k->P[i+3][i+3] = 2500;
+            }
+            k->initialized = true;
+        } else {
+            /* The covariance stays block diagonal by spatial axis. Apply
+             * the 2x2 prediction and Joseph update to each independent block. */
+            dt = fmin(dt, 0.25);
+            double qvv = k->process_var * dt * dt;
+            double qpv = 0.5 * dt * qvv;
+            double qpp = 0.5 * dt * qpv;
+            for (unsigned p = 0; p < 3; ++p) {
+                unsigned v = p + 3;
+                double vv = k->P[v][v] + qvv;
+                double pv = k->P[p][v] + dt*k->P[v][v] + qpv;
+                double pp = k->P[p][p] + 2*dt*k->P[p][v] + dt*dt*k->P[v][v] + qpp;
+                double kp = pp / (pp + k->meas_var), kv = pv / (pp + k->meas_var);
+                double pred = k->x[p] + dt*k->x[v];
+                double residual = z[p] - pred;
+                k->x[p] = pred + kp*residual;
+                k->x[v] += kv*residual;
+                double a = 1 - kp;
+                k->P[p][p] = a*a*pp + kp*kp*k->meas_var;
+                k->P[p][v] = k->P[v][p] = a*(pv - kv*pp) + kp*kv*k->meas_var;
+                k->P[v][v] = vv - 2*kv*pv + kv*kv*(pp + k->meas_var);
+            }
+            double speed = norm3(k->x + 3);
+            if (speed > 600)
+                for (unsigned i = 3; i < 6; ++i)
+                    k->x[i] *= 600 / speed;
+        }
+        k->last_ts_s = ts;
+        if (!finite3(k->x) || !finite3(k->x + 3))
+            dv_kalman3d_reset(k);
+    }
+    memcpy(out, k->x, 3*sizeof(double));
+    memcpy(velocity, k->x + 3, 3*sizeof(double));
+}
+
+bool dv_kalman3d_predict(const dv_kalman3d_t *k, double horizon, double out[3])
+{
+    if (!k->initialized || !isfinite(horizon))
+        return false;
+    horizon = fmax(0, fmin(horizon, 0.050));
+    for (unsigned i = 0; i < 3; ++i)
+        out[i] = k->x[i] + k->x[i+3]*horizon;
+    return finite3(out);
+}
+
+/* The profile has a versioned top-level object with arbitrary enrollment
+ * metadata. Parse the entire document before changing the live session. */
+static void json_space(const char **p)
+{
+    while (**p && strchr(" \r\n\t", **p))
+        ++*p;
+}
+
+static bool json_take(const char **p, char token)
+{
+    json_space(p);
+    if (**p != token)
+        return false;
+    ++*p;
+    return true;
+}
+
+static bool json_string(const char **p, char key[16])
+{
+    if (!json_take(p, '"'))
+        return false;
+    unsigned len = 0;
+    while (**p != '"') {
+        unsigned ch = (unsigned char)**p;
+        if (ch < 32)
+            return false;
+        ++*p;
+        if (ch == '\\') {
+            ch = (unsigned char)**p;
+            if (!ch || !strchr("\"\\/bfnrtu", (int)ch))
+                return false;
+            ++*p;
+            if (ch == 'u') {
+                ch = 0;
+                for (unsigned i = 0; i < 4; ++i) {
+                    const char *digits = "0123456789abcdefABCDEF";
+                    const char *hex = **p ? strchr(digits, **p) : NULL;
+                    if (!hex)
+                        return false;
+                    unsigned n = (unsigned)(hex - digits);
+                    ch = 16*ch + (n < 16 ? n : n - 6);
+                    ++*p;
+                }
+            }
+        }
+        if (key && len < 15)
+            key[len++] = ch > 0 && ch < 128 ? (char)ch : '?';
+    }
+    ++*p;
+    if (key)
+        key[len] = 0;
+    return true;
+}
+
+static bool digit(char ch)
+{
+    return ch >= '0' && ch <= '9';
+}
+
+static bool json_number(const char **p, double *out)
+{
+    json_space(p);
+    const char *end = *p;
+    if (*end == '-')
+        ++end;
+    if (!digit(*end))
+        return false;
+    if (*end++ != '0')
+        while (digit(*end))
+            ++end;
+    if (*end == '.') {
+        if (!digit(*++end))
+            return false;
+        while (digit(*end))
+            ++end;
+    }
+    if (*end == 'e' || *end == 'E') {
+        ++end;
+        if (*end == '+' || *end == '-')
+            ++end;
+        if (!digit(*end))
+            return false;
+        while (digit(*end))
+            ++end;
+    }
+    if (out) {
+        char *parsed;
+        *out = strtod(*p, &parsed);
+        if (parsed != end || !isfinite(*out))
+            return false;
+    }
+    *p = end;
+    return true;
+}
+
+static bool json_skip(const char **p, unsigned depth)
+{
+    json_space(p);
+    if (depth == 0)
+        return false;
+    switch (**p) {
+    case '{':
+    case '[': {
+        bool object = *(*p)++ == '{';
+        char close = object ? '}' : ']';
+        if (json_take(p, close))
+            return true;
+        do {
+            if (object && (!json_string(p, NULL) || !json_take(p, ':')))
+                return false;
+            if (!json_skip(p, depth - 1))
+                return false;
+        } while (json_take(p, ','));
+        return json_take(p, close);
+    }
+    case '"':
+        return json_string(p, NULL);
+    case 't':
+    case 'f':
+    case 'n': {
+        const char *literal = **p == 't' ? "true" : **p == 'f' ? "false" : "null";
+        size_t len = strlen(literal);
+        if (strncmp(*p, literal, len))
+            return false;
+        *p += len;
+        return true;
+    }
+    default:
+        return json_number(p, NULL);
+    }
+}
+
+static bool json_skull(const char *p, double pts[NIR25_SKULL_COUNT][3])
+{
+    bool have_version = false, have_points = false;
+    if (!json_take(&p, '{'))
+        return false;
+    do {
+        char key[16];
+        if (!json_string(&p, key) || !json_take(&p, ':'))
+            return false;
+        if (strcmp(key, "schema_version") == 0) {
+            double version;
+            if (have_version || !json_number(&p, &version) || version != 1)
+                return false;
+            have_version = true;
+        } else if (strcmp(key, "points_mm") == 0) {
+            if (have_points || !json_take(&p, '['))
+                return false;
+            for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+                if ((i && !json_take(&p, ',')) || !json_take(&p, '['))
+                    return false;
+                for (unsigned j = 0; j < 3; ++j)
+                    if ((j && !json_take(&p, ',')) || !json_number(&p, &pts[i][j]))
+                        return false;
+                if (!json_take(&p, ']'))
+                    return false;
+            }
+            if (!json_take(&p, ']'))
+                return false;
+            have_points = true;
+        } else if (!json_skip(&p, 32)) {
+            return false;
+        }
+    } while (json_take(&p, ','));
+    if (!json_take(&p, '}'))
+        return false;
+    json_space(&p);
+    return have_version && have_points && !*p;
+}
+
+static void reset_motion(dv_tracker_t *t)
+{
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
+        dv_one_euro_reset(&t->points[i]);
+    dv_one_euro_reset(&t->centroid_filter);
+    dv_kalman3d_reset(&t->lead);
+    t->head_speed = 0;
+}
+
+static void reset_tracking(dv_tracker_t *t)
+{
+    t->track_state = DV_STATE_SEARCHING;
+    t->good_frames = 0;
+    t->observed = 0;
+    memset(t->hints, 0, sizeof(t->hints));
+    reset_motion(t);
+}
+
+bool dv_tracker_load_skull_json(dv_tracker_t *t, const char *path, const char *profile_name)
+{
+    if (!t || !path)
+        return false;
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    enum { PROFILE_CAP = 256*1024 };
+    char *content = malloc(PROFILE_CAP + 1);
+    bool loaded = false;
+    if (content) {
+        size_t size = fread(content, 1, PROFILE_CAP + 1, file);
+        double pts[NIR25_SKULL_COUNT][3];
+        if (size <= PROFILE_CAP && feof(file) && !ferror(file) && !memchr(content, 0, size)) {
+            content[size] = 0;
+            loaded = json_skull(content, pts) && nir25_session_set_template(&t->session, pts);
+        }
+        free(content);
+    }
+    fclose(file);
+    if (loaded) {
+        snprintf(t->cfg.profile_name, sizeof(t->cfg.profile_name), "%s",
+                 profile_name ? profile_name : "");
+        reset_tracking(t);
+    }
+    return loaded;
+}
+
+static double positive_or(double value, double fallback)
+{
+    return isfinite(value) && value > 0 ? value : fallback;
+}
+
+dv_tracker_t *dv_tracker_create(const dv_tracker_cfg_t *cfg)
+{
+    nir25_calibration_t calibration;
+    if (!cfg || !nir25_calibration_load(cfg->calib_dvsc_path, &calibration))
+        return NULL;
+    dv_tracker_t *t = calloc(1, sizeof(*t));
+    if (!t)
+        return NULL;
+    t->cfg = *cfg;
+    t->cfg.min_confidence = positive_or(cfg->min_confidence, 0.35);
+    t->cfg.max_pair_skew_ms = fmin(positive_or(cfg->max_pair_skew_ms, 25), DV_MAX_GAP_US / 1000.0);
+    t->cfg.max_frame_age_ms = fmin(positive_or(cfg->max_frame_age_ms, 80), DV_MAX_GAP_US / 1000.0);
+    t->cfg.spot_reff_mm = positive_or(cfg->spot_reff_mm, NIR25_DEFAULT_SPOT_REFF_MM);
+    t->cfg.post_eval_delay_s = positive_or(cfg->post_eval_delay_s, 0.035);
+    t->cfg.live_rmse_limit_px = positive_or(cfg->live_rmse_limit_px, 60);
+    t->cfg.det_refresh_hz = positive_or(cfg->det_refresh_hz, 2);
+    t->target_id = cfg->initial_target_id;
+    nir25_init(&t->session, NULL, NULL);
+    nir25_configure(&t->session, &calibration, cfg->beam_verified && cfg->hand_eye_valid,
+                    positive_or(cfg->max_epipolar_px, 5), positive_or(cfg->min_ray_angle_deg, 1.5));
+    if (!t->session.calibrated || (cfg->skull_json_path[0] &&
+        !dv_tracker_load_skull_json(t, cfg->skull_json_path, cfg->profile_name))) {
+        dv_tracker_destroy(t);
+        return NULL;
+    }
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
+        dv_one_euro_init(&t->points[i], 0.8, 8, 1.5);
+    dv_one_euro_init(&t->centroid_filter, 0.8, 8, 1.5);
+    dv_kalman3d_init(&t->lead, 4500.0*4500.0, 1.5*1.5);
+    return t;
+}
+
+void dv_tracker_destroy(dv_tracker_t *t)
+{
+    free(t);
+}
+
+void dv_tracker_set_target(dv_tracker_t *t, uint8_t target_id)
+{
+    if (t && target_id <= NIR25_TARGET_NECK_RIGHT)
+        __atomic_store_n(&t->target_id, target_id, __ATOMIC_RELAXED);
+}
+
+void dv_tracker_clear_personal_skull(dv_tracker_t *t)
+{
+    if (!t)
+        return;
+    nir25_session_t defaults;
+    nir25_init(&defaults, NULL, NULL);
+    memcpy(t->session.skull_template_mm, defaults.skull_template_mm,
+           sizeof(t->session.skull_template_mm));
+    t->session.personal_template_loaded = false;
+    t->cfg.profile_name[0] = '\0';
+    reset_tracking(t);
+}
+
+static bool roi_valid(dv_roi_box_t box)
+{
+    return box.valid && isfinite(box.cx) && isfinite(box.cy) &&
+           isfinite(box.size) && box.size > 0 && isfinite(box.angle_rad);
+}
+
+static void update_hint(view_hint_t *h, const dv_view_landmarks_t *view)
+{
+    const dv_roi_box_t box = view->next_roi_hint;
+    uint64_t ts = view->timestamp_us;
+    bool velocity = roi_valid(h->box) && ts > h->ts && ts - h->ts <= DV_MAX_GAP_US;
+    double dt = velocity ? (ts - h->ts)*1e-6 : 1;
+    h->vx = velocity ? ((double)box.cx - h->box.cx)/dt : 0;
+    h->vy = velocity ? ((double)box.cy - h->box.cy)/dt : 0;
+    h->vs = velocity ? ((double)box.size - h->box.size)/dt : 0;
+    h->va = velocity ? remainder((double)box.angle_rad - h->box.angle_rad, 2*DV_PI)/dt : 0;
+    h->box = view->face_ok && roi_valid(box) ? box : (dv_roi_box_t){0};
+    h->ts = ts;
+    if (view->used_full_detector)
+        h->last_detect = ts;
+}
+
+static void next_hint(const dv_tracker_t *t, const view_hint_t *h, uint64_t now,
+                      dv_roi_box_t *box, bool *force)
+{
+    dv_roi_box_t predicted = {0};
+    bool stable = t->track_state == DV_STATE_LOCKED || t->track_state == DV_STATE_SOFT_3D;
+    if (stable && h->box.valid && now >= h->ts) {
+        double dt = (now - h->ts)*1e-6;
+        predicted = h->box;
+        predicted.cx += (float)(h->vx*dt);
+        predicted.cy += (float)(h->vy*dt);
+        predicted.size += (float)(h->vs*dt);
+        predicted.angle_rad = (float)remainder(predicted.angle_rad + h->va*dt, 2*DV_PI);
+        if (!roi_valid(predicted))
+            predicted = (dv_roi_box_t){0};
+    }
+    if (box)
+        *box = predicted;
+    if (force)
+        *force = !predicted.valid || !h->last_detect || now < h->last_detect ||
+                 now - h->last_detect >= 1e6/t->cfg.det_refresh_hz;
+}
+
+void dv_tracker_next_hints(const dv_tracker_t *t, uint64_t now,
+                           dv_roi_box_t *cam0_hint, bool *cam0_force_det,
+                           dv_roi_box_t *cam1_hint, bool *cam1_force_det)
+{
+    next_hint(t, &t->hints[0], now, cam0_hint, cam0_force_det);
+    next_hint(t, &t->hints[1], now, cam1_hint, cam1_force_det);
+}
+
+static void copy_view(const dv_view_landmarks_t *view, nir25_view_observation_t *obs,
+                      double uv[NIR25_POINT_COUNT][2], double conf[NIR25_POINT_COUNT])
+{
+    obs->width_px = view->image_w > 0 ? (uint32_t)view->image_w : 0;
+    obs->height_px = view->image_h > 0 ? (uint32_t)view->image_h : 0;
+    obs->timestamp_us = view->timestamp_us;
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (view->face_ok) {
+            obs->points[i] = (nir25_observation_2d_t){view->pts25_uv[i][0],
+                                                     view->pts25_uv[i][1],
+                                                     view->pts25_conf[i],
+                                                     view->pts25_glare[i]};
+        }
+        uv[i][0] = obs->points[i].u_px;
+        uv[i][1] = obs->points[i].v_px;
+        conf[i] = obs->points[i].confidence;
+    }
+}
+
+static void rotated_beam_origin(const gb01_hand_eye_t *h, double p, double t, double out[3])
+{
+    const double *offset = h->beam_origin_gimbal_mm;
+    double y = cos(t)*offset[1] - sin(t)*offset[2];
+    double z = sin(t)*offset[1] + cos(t)*offset[2];
+    out[0] = cos(p)*offset[0] + sin(p)*z;
+    out[1] = y;
+    out[2] = -sin(p)*offset[0] + cos(p)*z;
+}
+
+static void beam_ray(const gb01_hand_eye_t *h, double pan, double tilt,
+                     double origin[3], double direction[3])
+{
+    double p = pan + h->pan_offset_rad, t = tilt + h->tilt_offset_rad;
+    double axis[3] = {sin(p)*cos(t), -sin(t), cos(p)*cos(t)}, offset[3];
+    rotated_beam_origin(h, p, t, offset);
+    for (unsigned i = 0; i < 3; ++i) {
+        origin[i] = dot3(h->rotation_cam0_gimbal[i], offset) + h->translation_cam0_mm[i];
+        direction[i] = dot3(h->rotation_cam0_gimbal[i], axis);
+    }
+    /* Pass the actual calibrated ray through the core's unit-vector check. */
+}
+
+static bool solve_pan_tilt(const gb01_hand_eye_t *h, const double target[3],
+                           double *pan, double *tilt)
+{
+    double local[3] = {0};
+    for (unsigned i = 0; i < 3; ++i)
+        for (unsigned j = 0; j < 3; ++j)
+            local[i] += h->rotation_cam0_gimbal[j][i]*(target[j] - h->translation_cam0_mm[j]);
+    if (!finite3(local) || norm3(local) < 1e-3)
+        return false;
+    double p = atan2(local[0], local[2]), t = atan2(-local[1], hypot(local[0], local[2]));
+    if (norm3(h->beam_origin_gimbal_mm) > 1e-6) {
+        for (unsigned i = 0; i < 3; ++i) {
+            double offset[3], d[3];
+            rotated_beam_origin(h, p, t, offset);
+            for (unsigned j = 0; j < 3; ++j)
+                d[j] = local[j] - offset[j];
+            if (!finite3(d) || norm3(d) < 1e-3)
+                return false;
+            p = atan2(d[0], d[2]);
+            t = atan2(-d[1], hypot(d[0], d[2]));
+        }
+    }
+    *pan = p - h->pan_offset_rad;
+    *tilt = t - h->tilt_offset_rad;
+    return fabs(*pan) <= 45*DV_PI/180 && fabs(*tilt) <= 35*DV_PI/180;
+}
+
+static bool head_basis(const double pts[NIR25_SKULL_COUNT][3], double axes[3][3])
+{
+    double nose[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        double left = 0.5*(pts[0][i] + pts[1][i]);
+        double right = 0.5*(pts[2][i] + pts[3][i]);
+        double eyes = 0.5*(left + right);
+        axes[0][i] = left - right;
+        axes[1][i] = eyes - 0.5*(pts[9][i] + pts[10][i]);
+        nose[i] = pts[6][i] - eyes;
+    }
+    if (!normalize(axes[0]))
+        return false;
+    double along_eye = dot3(axes[1], axes[0]);
+    for (unsigned i = 0; i < 3; ++i)
+        axes[1][i] -= along_eye*axes[0][i];
+    if (!normalize(axes[1]))
+        return false;
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned j = (i+1)%3, k = (i+2)%3;
+        axes[2][i] = axes[0][j]*axes[1][k] - axes[0][k]*axes[1][j];
+    }
+    return dot3(axes[2], nose) > 1e-6;
+}
+
+static void head_pose(dv_tracker_t *t, dv_status_snapshot_t *out, double ts)
+{
+    double pts[NIR25_SKULL_COUNT][3], observed[3][3], model[3][3];
+    bool valid[NIR25_POINT_COUNT];
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        const nir25_solved_point_t *p = &out->nir25.points[i];
+        double filtered[3];
+        valid[i] = dv_one_euro_update(&t->points[i], p->source ? p->xyz_cam0_mm : NULL,
+                                     ts, filtered);
+        if (valid[i] && i < NIR25_SKULL_COUNT)
+            memcpy(pts[i], filtered, sizeof(filtered));
+    }
+    const unsigned anchors[] = {0, 1, 2, 3, 6, 9, 10};
+    for (unsigned i = 0; i < sizeof(anchors)/sizeof(anchors[0]); ++i)
+        if (!valid[anchors[i]])
+            return;
+    if (!head_basis(pts, observed) || !head_basis(t->session.skull_template_mm, model))
+        return;
+
+    /* Map the template's canonical up/forward axes into camera coordinates.
+     * The eye-to-mouth vector itself has nonzero pitch even in a neutral pose. */
+    double up[3] = {0}, forward[3] = {0};
+    for (unsigned i = 0; i < 3; ++i)
+        for (unsigned j = 0; j < 3; ++j) {
+            up[i] += observed[j][i]*model[j][1];
+            forward[i] += observed[j][i]*model[j][2];
+        }
+    out->yaw_deg = atan2(forward[0], -forward[2])*180/DV_PI;
+    out->pitch_deg = atan2(-forward[1], hypot(forward[0], forward[2]))*180/DV_PI;
+    out->roll_deg = atan2(up[0], -up[1])*180/DV_PI;
+    out->head_pose_valid = true;
+}
+
+static void tracking_state(dv_tracker_t *t, nir25_frame_result_t *r,
+                           bool faces, bool bad_input, double ts)
+{
+    uint32_t seen = 0;
+    unsigned common = 0;
+    double delta[3] = {0}, centroid[3] = {0};
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+        const nir25_solved_point_t *p = &r->points[i];
+        if (p->source != NIR25_SOURCE_TRIANGULATED)
+            continue;
+        uint32_t bit = UINT32_C(1) << i;
+        seen |= bit;
+        if (t->observed & bit) {
+            ++common;
+            for (unsigned j = 0; j < 3; ++j)
+                delta[j] += p->xyz_cam0_mm[j] - t->previous_xyz[i][j];
+        }
+        for (unsigned j = 0; j < 3; ++j)
+            centroid[j] += p->xyz_cam0_mm[j];
+        memcpy(t->previous_xyz[i], p->xyz_cam0_mm, sizeof(t->previous_xyz[i]));
+    }
+    nir25_safety_result_t *s = &r->safety;
+    const uint32_t eye_mask = 0x0f;
+    bool active = t->track_state == DV_STATE_LOCKED || t->track_state == DV_STATE_SOFT_3D ||
+                  t->track_state == DV_STATE_ACQUIRING;
+    bool eye_loss = ((t->observed & eye_mask) & ~seen) != 0;
+    unsigned previous_count = (unsigned)__builtin_popcount(t->observed);
+    bool abrupt_loss = common*2 < previous_count || eye_loss;
+    bool jump = (common && norm3(delta) > 120*common) || (active && (!faces || abrupt_loss));
+    t->observed = seen;
+    bool visual_outlier = s->reproj_valid && s->reproj_rmse_px > t->cfg.live_rmse_limit_px;
+    if (jump || (active && (bad_input || visual_outlier))) {
+        reset_tracking(t);
+        t->track_state = DV_STATE_JUMP_REJECT;
+        s->cutoff_laser = true;
+        s->cutoff_reasons |= NIR25_CUTOFF_INVALID_INPUT;
+        return;
+    }
+
+    bool clean = faces && !bad_input && s->reproj_valid &&
+                 s->reproj_rmse_px <= fmin(t->cfg.live_rmse_limit_px, NIR25_MAX_REPROJ_RMSE_PX) &&
+                 (seen & eye_mask) == eye_mask;
+    if (clean) {
+        if (t->good_frames < DV_REQUIRED_LOCK_FRAMES)
+            ++t->good_frames;
+        t->track_state = t->good_frames == DV_REQUIRED_LOCK_FRAMES ?
+                         DV_STATE_LOCKED : DV_STATE_ACQUIRING;
+        for (unsigned j = 0; j < 3; ++j)
+            centroid[j] /= s->skull_common_count;
+        double filtered[3];
+        if (common && t->centroid_filter.initialized) {
+            /* Integrate only matching observations so a changed landmark mask
+             * cannot turn into an apparent translation. */
+            for (unsigned j = 0; j < 3; ++j)
+                centroid[j] = t->centroid_filter.prev[j] + delta[j]/common;
+        }
+        if (dv_one_euro_update(&t->centroid_filter, centroid, ts, filtered))
+            t->head_speed = norm3(t->centroid_filter.velocity);
+    } else {
+        t->good_frames = 0;
+        t->track_state = faces && !bad_input && !visual_outlier && seen ?
+                         DV_STATE_SOFT_3D : DV_STATE_SEARCHING;
+        reset_motion(t);
+    }
+}
+
+static bool gimbal_update(dv_tracker_t *t, nir25_frame_result_t *r, double ts,
+                          double age, double evaluated_speed)
+{
+    const gb01_hand_eye_t *h = &t->cfg.hand_eye;
+    nir25_safety_result_t *s = &r->safety;
+    if (!t->cfg.hand_eye_valid || !t->cfg.beam_verified || s->cutoff_laser ||
+        !s->eye_spheres_valid || !s->incidence_valid || !r->target.valid ||
+        t->track_state != DV_STATE_LOCKED) {
+        dv_kalman3d_reset(&t->lead);
+        return false;
+    }
+
+    double pos[3], velocity[3], aim[3], pan, tilt;
+    dv_kalman3d_update(&t->lead, r->target.center_cam0_mm, ts, pos, velocity);
+    if (!dv_kalman3d_predict(&t->lead, t->cfg.post_eval_delay_s + age, aim) ||
+        !solve_pan_tilt(h, aim, &pan, &tilt))
+        return false;
+
+    int32_t pan_mdeg = (int32_t)lround(pan*DV_MDEG_PER_RAD);
+    int32_t tilt_mdeg = (int32_t)lround(tilt*DV_MDEG_PER_RAD);
+    pan = pan_mdeg/DV_MDEG_PER_RAD;
+    tilt = tilt_mdeg/DV_MDEG_PER_RAD;
+    double origin[3], direction[3];
+    beam_ray(h, pan, tilt, origin, direction);
+    if (!finite3(origin) || !finite3(direction) ||
+        fabs(norm3(direction) - 1) > NIR25_GEOMETRY_EPS ||
+        -dot3(direction, r->target.normal_cam0) < cos(NIR25_MAX_INCIDENCE_DEG*DV_PI/180))
+        return false;
+
+    gb01_eye_t eyes[2];
+    memcpy(eyes[0].center_cam0_mm, s->left_eye_center_cam0_mm, sizeof(eyes[0].center_cam0_mm));
+    memcpy(eyes[1].center_cam0_mm, s->right_eye_center_cam0_mm, sizeof(eyes[1].center_cam0_mm));
+    /* NI25 used the previous velocity. Include any increase measured by
+     * this frame in the swept volume without reducing NI25's radius. */
+    double radius = s->eye_safe_radius_mm +
+                    fmax(0, t->head_speed - evaluated_speed)*(age + t->cfg.post_eval_delay_s);
+    if (!gb01_swept_eye_safe(h, t->pan_mdeg/DV_MDEG_PER_RAD, t->tilt_mdeg/DV_MDEG_PER_RAD,
+                            pan, tilt, eyes, 2, radius, 12, NULL)) {
+        s->cutoff_laser = true;
+        s->cutoff_reasons |= NIR25_CUTOFF_EYE_SPHERE_INTRUSION;
+        dv_kalman3d_reset(&t->lead);
+        return false;
+    }
+    t->pan_mdeg = pan_mdeg;
+    t->tilt_mdeg = tilt_mdeg;
+    return true;
+}
+
+static double elapsed_ms(struct timespec start, struct timespec end)
+{
+    return (end.tv_sec - start.tv_sec)*1e3 + (end.tv_nsec - start.tv_nsec)*1e-6;
+}
+
+void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
+                     const dv_view_landmarks_t *cam1, uint64_t now, double sync_delta_ms,
+                     const char *name, const dv_stage_timing_t *timing,
+                     dv_status_snapshot_t *out, uint8_t packet[GB01_FRAME_BYTES])
+{
+    memset(out, 0, sizeof(*out));
+    if (timing)
+        out->timing = *timing;
+    out->seq = ++t->seq;
+    out->timestamp_us = now;
+    out->sync_delta_ms = sync_delta_ms;
+    bool stale = t->previous_ts && (now <= t->previous_ts || now - t->previous_ts > DV_MAX_GAP_US);
+    if (stale) {
+        reset_tracking(t);
+        t->fps = 0;
+    } else if (t->previous_ts) {
+        double fps = 1e6/(now - t->previous_ts);
+        t->fps = t->fps > 0 ? t->fps + 0.1*(fps - t->fps) : fps;
+    }
+    t->previous_ts = now;
+    out->fps = t->fps;
+
+    out->target_id = __atomic_load_n(&t->target_id, __ATOMIC_RELAXED);
+    if (out->target_id != t->previous_target) {
+        dv_kalman3d_reset(&t->lead);
+        t->previous_target = out->target_id;
+    }
+    out->cam0_face_ok = cam0->face_ok;
+    out->cam1_face_ok = cam1->face_ok;
+    out->cam0_used_det = cam0->used_full_detector;
+    out->cam1_used_det = cam1->used_full_detector;
+    out->cam0_w = cam0->image_w;
+    out->cam0_h = cam0->image_h;
+    out->cam1_w = cam1->image_w;
+    out->cam1_h = cam1->image_h;
+    out->personal_template_active = t->session.personal_template_loaded;
+    if (out->personal_template_active)
+        memcpy(out->active_profile, t->cfg.profile_name, sizeof(out->active_profile));
+    if (name)
+        snprintf(out->detector_name, sizeof(out->detector_name), "%s", name);
+
+    nir25_frame_input_t in = {.frame_id = (uint32_t)t->seq,
+                              .calibration_crc32 = t->session.calibration.crc32,
+                              .target_id = out->target_id};
+    copy_view(cam0, &in.cam0, out->cam0_uv, out->cam0_conf);
+    copy_view(cam1, &in.cam1, out->cam1_uv, out->cam1_conf);
+    nir25_gate_input_t *g = &in.gate;
+    g->eval_timestamp_us = now;
+    g->max_pair_skew_us = (uint64_t)(t->cfg.max_pair_skew_ms*1000);
+    g->max_frame_age_us = (uint64_t)(t->cfg.max_frame_age_ms*1000);
+    g->min_confidence = t->cfg.min_confidence;
+    g->spot_reff_mm = t->cfg.spot_reff_mm;
+    g->head_speed_mm_s = t->head_speed;
+    g->post_eval_delay_s = t->cfg.post_eval_delay_s;
+    g->eyelid_clearance_mm = 2;
+    g->beam_direction_cam0[2] = 1;
+    if (t->cfg.hand_eye_valid)
+        beam_ray(&t->cfg.hand_eye, t->pan_mdeg/DV_MDEG_PER_RAD, t->tilt_mdeg/DV_MDEG_PER_RAD,
+                 g->beam_origin_cam0_mm, g->beam_direction_cam0);
+
+    struct timespec start = {0}, evaluated = {0}, commanded = {0};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    nir25_frame_result_t *r = &out->nir25;
+    nir25_evaluate(&t->session, &in, r);
+    clock_gettime(CLOCK_MONOTONIC, &evaluated);
+    out->timing.nir25_ms = elapsed_ms(start, evaluated);
+    const uint32_t invalid = NIR25_CUTOFF_INVALID_TIMESTAMP |
+                             NIR25_CUTOFF_NONFINITE_INPUT | NIR25_CUTOFF_INVALID_INPUT;
+    bool bad_input = (r->safety.cutoff_reasons & invalid) ||
+                     in.cam0.width_px != t->session.calibration.w0 ||
+                     in.cam0.height_px != t->session.calibration.h0 ||
+                     in.cam1.width_px != t->session.calibration.w1 ||
+                     in.cam1.height_px != t->session.calibration.h1;
+    double ts = now*1e-6;
+    tracking_state(t, r, cam0->face_ok && cam1->face_ok, bad_input, ts);
+    if (t->track_state != DV_STATE_JUMP_REJECT && !bad_input) {
+        update_hint(&t->hints[0], cam0);
+        update_hint(&t->hints[1], cam1);
+        if (cam0->face_ok && cam1->face_ok)
+            head_pose(t, out, ts);
+    }
+    uint64_t oldest = cam0->timestamp_us < cam1->timestamp_us ? cam0->timestamp_us : cam1->timestamp_us;
+    double age = now >= oldest ? (now - oldest)*1e-6 : 0;
+    out->gimbal_flags = gimbal_update(t, r, ts, age, g->head_speed_mm_s) ?
+                        GB01_FLAG_LASER_ENABLE : GB01_FLAG_HOLD;
+    out->gimbal_pan_mdeg = t->pan_mdeg;
+    out->gimbal_tilt_mdeg = t->tilt_mdeg;
+    out->track_state = t->track_state;
+    if (packet) {
+        gb01_frame_t frame = {.seq = (uint32_t)t->seq, .timestamp_ms = (uint32_t)(now/1000),
+                              .pan_mdeg = t->pan_mdeg, .tilt_mdeg = t->tilt_mdeg,
+                              .flags = out->gimbal_flags, .watchdog_ms = 40};
+        gb01_encode(&frame, packet);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &commanded);
+    out->timing.gimbal_ms = elapsed_ms(evaluated, commanded);
+    out->timing.loop_total_ms += elapsed_ms(start, commanded);
+}
