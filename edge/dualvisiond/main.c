@@ -108,6 +108,20 @@ static void dv_send_safe_hold(dv_stm32_uart_t *uart, uint32_t seq, uint64_t now_
     (void)dv_stm32_send_gb01(uart, wire);
 }
 
+static void dv_repack_gb01_seq_and_wd(uint8_t wire[GB01_FRAME_BYTES],
+                                       uint32_t seq, uint64_t now_us,
+                                       uint8_t watchdog_ms) {
+    gb01_frame_t pkt;
+    if (!gb01_decode(wire, GB01_FRAME_BYTES, &pkt)) {
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.flags = GB01_FLAG_HOLD;
+    }
+    pkt.seq = seq;
+    pkt.timestamp_ms = (uint32_t)(now_us / UINT64_C(1000));
+    pkt.watchdog_ms = watchdog_ms;
+    gb01_encode(&pkt, wire);
+}
+
 static void dv_publish_fault_status(dv_http_server_t *http, uint64_t seq, uint64_t now_us,
                                     uint8_t target_id, uint32_t reason_mask,
                                     const char *det_name) {
@@ -502,6 +516,16 @@ int main(int argc, char **argv) {
     uint8_t *preview1 = (uint8_t *)malloc((size_t)DV_PREVIEW_W * (size_t)DV_PREVIEW_H * 3u);
     int exit_code = 0;
     uint64_t frame_count = 0;
+    uint64_t status_seq = 0;
+    uint32_t gb01_seq = 0;
+    uint64_t last_pair_us = 0;
+    dv_status_snapshot_t last_snap;
+    memset(&last_snap, 0, sizeof(last_snap));
+    bool has_last_snap = false;
+    bool last_cutoff = true;
+    uint8_t last_gb01_frame[GB01_FRAME_BYTES];
+    memset(last_gb01_frame, 0, sizeof(last_gb01_frame));
+    bool has_last_gb01 = false;
 
     if (!preview0 || !preview1) {
         fprintf(stderr, "[dualvisiond] out of memory allocating preview buffers\n");
@@ -652,12 +676,17 @@ int main(int argc, char **argv) {
             if (tracker) {
                 snap.timing.nir25_ms = (double)(t_n25_end - t_n25_start) / 1000.0;
             }
+            snap.seq = ++status_seq;
+            snap.nir25.frame_id = (uint32_t)snap.seq;
 
             if (uart && have_gb01) {
                 uint64_t t_g0 = dv_now_us();
+                dv_repack_gb01_seq_and_wd(gb01_frame, ++gb01_seq, t_g0, 120u);
                 int tx_rc = g_stop ? -1 : dv_stm32_send_gb01(uart, gb01_frame);
                 if (tx_rc != 0) {
-                    dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), t_g0, g_stop != 0);
+                    dv_send_safe_hold(uart, ++gb01_seq, t_g0, g_stop != 0);
+                    snap.nir25.safety.cutoff_laser = true;
+                    snap.nir25.safety.cutoff_reasons |= NIR25_CUTOFF_INVALID_INPUT;
                     snap.gimbal_flags = (uint8_t)((snap.gimbal_flags & ~GB01_FLAG_LASER_ENABLE) | GB01_FLAG_HOLD);
                 }
                 snap.timing.gimbal_ms = (double)(dv_now_us() - t_g0) / 1000.0;
@@ -666,28 +695,61 @@ int main(int argc, char **argv) {
             dv_http_publish_status(http, &snap);
 
             if (dv_http_preview_requested(http, t_n25_end)) {
-                dv_render_mock_preview(preview0, DV_PREVIEW_W, DV_PREVIEW_H, 0, frame_count + 1u);
-                dv_render_mock_preview(preview1, DV_PREVIEW_W, DV_PREVIEW_H, 1, frame_count + 1u);
-                dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, frame_count + 1u);
-                dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, frame_count + 1u);
+                dv_render_mock_preview(preview0, DV_PREVIEW_W, DV_PREVIEW_H, 0, snap.seq);
+                dv_render_mock_preview(preview1, DV_PREVIEW_W, DV_PREVIEW_H, 1, snap.seq);
+                dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
+                dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
             }
         } else {
             dv_stereo_pair_t pair;
             memset(&pair, 0, sizeof(pair));
-            int pr = dv_stereo_poll_pair(stereo, 100, &pair);
+            /* 20 ms tick keeps GB01 deadman & UI fed while tracking actual frame age
+             * against the 80 ms laser cutoff and 170 ms display-only drop grace. */
+            int pr = dv_stereo_poll_pair(stereo, 20, &pair);
             if (pr == 0) {
                 uint64_t t_to = dv_now_us();
-                dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), t_to, false);
-                dv_publish_fault_status(http, frame_count + 1u, t_to, active_target_id,
-                                        NIR25_CUTOFF_INVALID_TIMESTAMP,
-                                        det_ops ? det_ops->name : "rknn");
+                bool within_laser_age = (last_pair_us > 0) && (t_to >= last_pair_us) &&
+                                        ((t_to - last_pair_us) <= UINT64_C(80000));
+                bool within_disp_grace = (last_pair_us > 0) && (t_to >= last_pair_us) &&
+                                         ((t_to - last_pair_us) <= UINT64_C(170000));
+                if (uart) {
+                    if (!g_stop && within_laser_age && !last_cutoff && has_last_gb01) {
+                        uint8_t hb[GB01_FRAME_BYTES];
+                        memcpy(hb, last_gb01_frame, sizeof(hb));
+                        dv_repack_gb01_seq_and_wd(hb, ++gb01_seq, t_to, 120u);
+                        if (dv_stm32_send_gb01(uart, hb) != 0) {
+                            dv_send_safe_hold(uart, ++gb01_seq, t_to, false);
+                            last_cutoff = true;
+                        }
+                    } else {
+                        dv_send_safe_hold(uart, ++gb01_seq, t_to, g_stop != 0);
+                    }
+                }
+                if (has_last_snap && within_disp_grace) {
+                    dv_status_snapshot_t grace_snap = last_snap;
+                    grace_snap.seq = ++status_seq;
+                    grace_snap.timestamp_us = t_to;
+                    grace_snap.nir25.frame_id = (uint32_t)grace_snap.seq;
+                    if (!within_laser_age) {
+                        grace_snap.nir25.safety.cutoff_laser = true;
+                        grace_snap.nir25.safety.cutoff_reasons |= NIR25_CUTOFF_INVALID_TIMESTAMP;
+                        grace_snap.gimbal_flags = (uint8_t)((grace_snap.gimbal_flags & ~GB01_FLAG_LASER_ENABLE) | GB01_FLAG_HOLD);
+                        last_cutoff = true;
+                    }
+                    dv_http_publish_status(http, &grace_snap);
+                } else {
+                    last_cutoff = true;
+                    dv_publish_fault_status(http, ++status_seq, t_to, active_target_id,
+                                            NIR25_CUTOFF_INVALID_TIMESTAMP,
+                                            det_ops ? det_ops->name : "rknn");
+                }
                 continue;
             }
             if (pr < 0) {
                 uint64_t t_err = dv_now_us();
                 fprintf(stderr, "[dualvisiond] fatal V4L2 poll error; stopping\n");
-                dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), t_err, true);
-                dv_publish_fault_status(http, frame_count + 1u, t_err, active_target_id,
+                dv_send_safe_hold(uart, ++gb01_seq, t_err, true);
+                dv_publish_fault_status(http, ++status_seq, t_err, active_target_id,
                                         NIR25_CUTOFF_INVALID_INPUT,
                                         det_ops ? det_ops->name : "rknn");
                 exit_code = 7;
@@ -742,15 +804,22 @@ int main(int argc, char **argv) {
             }
             uint64_t t_n25_end = dv_now_us();
             snap.timing.nir25_ms = (double)(t_n25_end - t_n25_start) / 1000.0;
+            snap.seq = ++status_seq;
+            snap.nir25.frame_id = (uint32_t)snap.seq;
 
             if (uart) {
                 uint64_t t_g0 = dv_now_us();
                 if (g_stop || rc0 != 0 || rc1 != 0) {
-                    dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), t_g0, g_stop != 0);
-                } else if (dv_stm32_send_gb01(uart, gb01_frame) != 0) {
-                    fprintf(stderr, "[dualvisiond] warn: STM32 UART send failed\n");
-                    snap.nir25.safety.cutoff_laser = true;
-                    snap.gimbal_flags = (uint8_t)((snap.gimbal_flags & ~GB01_FLAG_LASER_ENABLE) | GB01_FLAG_HOLD);
+                    dv_send_safe_hold(uart, ++gb01_seq, t_g0, g_stop != 0);
+                } else {
+                    dv_repack_gb01_seq_and_wd(gb01_frame, ++gb01_seq, t_g0, 120u);
+                    if (dv_stm32_send_gb01(uart, gb01_frame) != 0) {
+                        fprintf(stderr, "[dualvisiond] warn: STM32 UART send failed\n");
+                        dv_send_safe_hold(uart, ++gb01_seq, t_g0, false);
+                        snap.nir25.safety.cutoff_laser = true;
+                        snap.nir25.safety.cutoff_reasons |= NIR25_CUTOFF_INVALID_INPUT;
+                        snap.gimbal_flags = (uint8_t)((snap.gimbal_flags & ~GB01_FLAG_LASER_ENABLE) | GB01_FLAG_HOLD);
+                    }
                 }
                 snap.timing.gimbal_ms = (double)(dv_now_us() - t_g0) / 1000.0;
             }
@@ -766,14 +835,31 @@ int main(int argc, char **argv) {
             }
             last_loop_us = t_done;
 
+            uint64_t pair_oldest = pair.cam0.timestamp_us < pair.cam1.timestamp_us
+                                       ? pair.cam0.timestamp_us
+                                       : pair.cam1.timestamp_us;
+            if (pair_oldest == 0 || pair_oldest > t_cap_end) {
+                pair_oldest = t_cap_end;
+            }
+            last_pair_us = pair_oldest;
+            last_snap = snap;
+            has_last_snap = true;
+            last_cutoff = snap.nir25.safety.cutoff_laser || (rc0 != 0) || (rc1 != 0) || g_stop;
+            if (!last_cutoff) {
+                memcpy(last_gb01_frame, gb01_frame, sizeof(last_gb01_frame));
+                has_last_gb01 = true;
+            } else {
+                has_last_gb01 = false;
+            }
+
             dv_http_publish_status(http, &snap);
 
             if (dv_http_preview_requested(http, t_done)) {
                 if (dv_raw10_extract_preview_rgb(&pair.cam0, DV_PREVIEW_W, DV_PREVIEW_H, preview0) == 0) {
-                    dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, pair.pair_seq);
+                    dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
                 }
                 if (dv_raw10_extract_preview_rgb(&pair.cam1, DV_PREVIEW_W, DV_PREVIEW_H, preview1) == 0) {
-                    dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, pair.pair_seq);
+                    dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
                 }
             }
         }
@@ -804,7 +890,7 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
-    dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), dv_now_us(), true);
+    dv_send_safe_hold(uart, ++gb01_seq, dv_now_us(), true);
     dv_http_stop(http);
     dv_stm32_close(uart);
     dv_tracker_destroy(tracker);

@@ -1096,7 +1096,7 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
     if (packet) {
         gb01_frame_t frame = {.seq = (uint32_t)t->seq, .timestamp_ms = (uint32_t)(now/1000),
                               .pan_mdeg = t->pan_mdeg, .tilt_mdeg = t->tilt_mdeg,
-                              .flags = out->gimbal_flags, .watchdog_ms = 40};
+                              .flags = out->gimbal_flags, .watchdog_ms = 120};
         gb01_encode(&frame, packet);
     }
     clock_gettime(CLOCK_MONOTONIC, &commanded);
