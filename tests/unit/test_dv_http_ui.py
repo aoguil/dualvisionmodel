@@ -248,6 +248,34 @@ def test_zero_warning_compile_all_lane_c_sources(tmp_path, compiler_name, cc):
         assert obj.exists() and obj.stat().st_size > 0
 
 
+class HttpHarness:
+    """Live harness handle; unpacks as (base_url, cmd) for existing tests."""
+
+    def __init__(self, base_url: str, cmd, bin_path: Path):
+        self.base_url = base_url
+        self.cmd = cmd
+        self.bin_path = bin_path
+
+    def __iter__(self):
+        return iter((self.base_url, self.cmd))
+
+
+def _spawn_harness(bin_path: Path):
+    proc = subprocess.Popen(
+        [str(bin_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    port_line = proc.stdout.readline().strip()
+    assert port_line.startswith("PORT "), f"Unexpected startup line: {port_line!r}"
+    port = int(port_line.split()[1])
+    assert 1 <= port <= 65535
+    return proc, port
+
+
 @pytest.fixture(scope="module")
 def http_harness(tmp_path_factory):
     build = tmp_path_factory.mktemp("dv-http-harness")
@@ -265,25 +293,14 @@ def http_harness(tmp_path_factory):
         str(harness_bin),
     ])
 
-    proc = subprocess.Popen(
-        [str(harness_bin)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
-    port_line = proc.stdout.readline().strip()
-    assert port_line.startswith("PORT "), f"Unexpected startup line: {port_line!r}"
-    port = int(port_line.split()[1])
-    assert 1 <= port <= 65535
+    proc, port = _spawn_harness(harness_bin)
 
     def cmd(text: str) -> str:
         proc.stdin.write(text + "\n")
         proc.stdin.flush()
         return proc.stdout.readline().strip()
 
-    yield f"http://127.0.0.1:{port}", cmd
+    yield HttpHarness(f"http://127.0.0.1:{port}", cmd, harness_bin)
 
     proc.stdin.write("QUIT\n")
     proc.stdin.flush()
@@ -323,6 +340,61 @@ def _http_post_json(url: str, payload: dict):
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers), exc.read()
+
+
+def _raw_http_get(host: str, port: int, path: str, timeout: float = 5.0):
+    """Minimal Connection: close GET; returns (status, lower-cased headers, body, elapsed_ms)."""
+    req = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii")
+    t0 = time.perf_counter()
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.sendall(req)
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    raw = b"".join(chunks)
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    assert sep, "malformed HTTP response (no header terminator)"
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    headers = {}
+    for line in lines[1:]:
+        key, _, value = line.partition(":")
+        headers[key.strip().lower()] = value.strip()
+    return status, headers, body, elapsed_ms
+
+
+def _recv_http_response(sock):
+    """Reads exactly one HTTP/1.1 response from a persistent socket (no EOF wait)."""
+    sock.settimeout(3.0)
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise AssertionError("connection closed before response headers")
+        data += chunk
+    head, _, rest = data.partition(b"\r\n\r\n")
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    headers = {}
+    for line in lines[1:]:
+        key, _, value = line.partition(":")
+        headers[key.strip().lower()] = value.strip()
+    body_len = int(headers.get("content-length", "0"))
+    body = rest
+    while len(body) < body_len:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+    return status, headers, body[:body_len]
 
 
 def test_health_endpoint(http_harness):
@@ -629,6 +701,175 @@ def test_concurrent_full_bmp_preview_and_status_nonblocking(http_harness):
         assert elapsed_ms < 1000.0, f"Concurrent requests stalled behind idle socket ({elapsed_ms:.1f} ms)"
     finally:
         idle_sock.close()
+
+
+def test_preview_x_dv_seq_header_and_localhost_latency(http_harness):
+    """Preview responses carry X-DV-Seq for the exact published frame and serve a
+    valid 24-bit BMP in < 15 ms median on localhost (pre-encoded once per publish)."""
+    base_url, cmd = http_harness
+    parsed = urllib.parse.urlparse(base_url)
+    host, port = parsed.hostname, parsed.port
+
+    assert cmd("PUBLISH_PREVIEW 0 480 270 777") == "OK"
+    assert cmd("PUBLISH_PREVIEW 1 480 270 778") == "OK"
+
+    for cam_idx, expected_seq in ((0, 777), (1, 778)):
+        status, headers, bmp, _ = _raw_http_get(host, port, f"/api/preview/cam{cam_idx}")
+        assert status == 200
+        assert headers.get("x-dv-seq") == str(expected_seq)
+        assert headers.get("x-frame-seq") == str(expected_seq)
+        assert "x-dv-seq" in headers.get("access-control-expose-headers", "").lower()
+        assert "image/bmp" in headers.get("content-type", "")
+        assert int(headers["content-length"]) == len(bmp)
+        assert bmp[:2] == b"BM"
+        dib_size, w, h, planes, bpp = struct.unpack("<IiiHH", bmp[14:30])
+        assert (dib_size, w, h, planes, bpp) == (40, 480, 270, 1, 24)
+        assert len(bmp) == 54 + 480 * 3 * 270
+
+    # Warm the loopback path, then measure request -> full-body latency.
+    for _ in range(3):
+        warm_status, _, _, _ = _raw_http_get(host, port, "/api/preview/cam0")
+        assert warm_status == 200
+    samples = []
+    for _ in range(9):
+        status, headers, bmp, elapsed_ms = _raw_http_get(host, port, "/api/preview/cam0")
+        assert status == 200
+        assert headers.get("x-dv-seq") == "777"
+        assert len(bmp) == 54 + 480 * 3 * 270
+        samples.append(elapsed_ms)
+    samples.sort()
+    median_ms = samples[len(samples) // 2]
+    assert median_ms < 15.0, (
+        f"localhost BMP preview median {median_ms:.2f} ms exceeds 15 ms: {samples}"
+    )
+
+
+def test_concurrent_eight_request_burst_zero_errors(http_harness):
+    """An 8-request burst of /api/status + both preview endpoints succeeds with 0 errors."""
+    base_url, cmd = http_harness
+    parsed = urllib.parse.urlparse(base_url)
+    host, port = parsed.hostname, parsed.port
+
+    assert cmd("PUBLISH_SAMPLE") == "OK"
+    assert cmd("PUBLISH_PREVIEW 0 480 270 901") == "OK"
+    assert cmd("PUBLISH_PREVIEW 1 480 270 902") == "OK"
+
+    paths = [
+        "/api/status",
+        "/api/preview/cam0",
+        "/api/preview/cam1",
+        "/api/status",
+        "/api/preview/cam0",
+        "/api/preview/cam1",
+        "/api/status",
+        "/api/preview/cam0",
+    ]
+    expected_bmp_len = 54 + 480 * 3 * 270
+
+    def fetch(path: str) -> float:
+        status, headers, body, elapsed_ms = _raw_http_get(host, port, path)
+        assert status == 200, f"{path} -> HTTP {status}"
+        if path == "/api/status":
+            assert json.loads(body.decode("utf-8"))["seq"] == 42
+        elif path.endswith("cam0"):
+            assert headers.get("x-dv-seq") == "901"
+            assert body[:2] == b"BM" and len(body) == expected_bmp_len
+        else:
+            assert headers.get("x-dv-seq") == "902"
+            assert body[:2] == b"BM" and len(body) == expected_bmp_len
+        return elapsed_ms
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(fetch, path) for path in paths]
+        latencies = sorted(f.result(timeout=10) for f in futures)
+
+    assert len(latencies) == 8
+    median_ms = (latencies[3] + latencies[4]) / 2.0
+    assert median_ms < 50.0, f"burst median {median_ms:.2f} ms too slow: {latencies}"
+    assert latencies[-1] < 500.0, f"burst tail latency too slow: {latencies}"
+
+
+def test_thin_ui_x_dv_seq_sync_ring_deadband_and_smoothing(http_harness, tmp_path):
+    """Thin UI keeps atomic double buffering while syncing overlays to X-DV-Seq,
+    with a 0.45 px micro-deadband, dark halo, and 3-level smoothing toggle."""
+    base_url, _ = http_harness
+    status, _, body = _http_get(f"{base_url}/")
+    assert status == 200
+    html = body.decode("utf-8")
+
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.DOTALL | re.IGNORECASE)
+    assert len(scripts) == 1
+    js = scripts[0]
+
+    # fetch() -> X-DV-Seq -> blob() -> createImageBitmap() atomic swap with a
+    # decode() fallback that never mutates the active display image's .src.
+    assert "fetch(url, {cache: 'no-store'})" in js
+    assert "X-DV-Seq" in js and "X-Frame-Seq" in js
+    assert "resp.headers.get" in js
+    assert "resp.blob()" in js
+    assert "createImageBitmap(blob)" in js
+    assert "nextImg.decode" in js
+    assert "displayImgs[idx] = bmp" in js
+    assert "displayImgs[idx] = nextImg" in js
+    assert "imgs[idx].src" not in js
+    assert "displayImgs[idx].src" not in js
+
+    # 12-deep status ring keyed by seq, matched against the decoded preview seq.
+    assert "STATUS_RING_MAX = 12" in js
+    assert "pushStatusSnapshot" in js and "statusForCam" in js
+    assert "previewSeq[idx]" in js
+    assert "Math.abs(seq - targetSeq)" in js
+
+    # 0.45 px micro-deadband, Mac-style dark stroke halo, and smoothing toggle.
+    assert "MICRO_DEADBAND_PX = 0.45" in js
+    assert "Math.hypot(dx, dy) >= MICRO_DEADBAND_PX" in js
+    assert "rgba(6,9,15,0.8)" in js
+    assert "SMOOTH_MODES = {silky: 0.22, balanced: 0.38, raw: 1.0}" in js
+    for label in ("丝滑", "均衡", "原始"):
+        assert label in html
+    for button_id in ("sm-silky", "sm-balanced", "sm-raw"):
+        assert f'id="{button_id}"' in html
+
+    js_file = tmp_path / "thin_ui_sync_check.js"
+    js_file.write_text(js, encoding="utf-8")
+    res = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
+    assert res.returncode == 0, f"Embedded JS failed node --check:\n{res.stderr}"
+
+
+def test_keepalive_idle_connections_do_not_stall_shutdown(http_harness):
+    """dv_http_stop() must abort idle keep-alive and silent preconnect sockets promptly."""
+    proc, port = _spawn_harness(http_harness.bin_path)
+    sockets = []
+    try:
+        keepalive = socket.create_connection(("127.0.0.1", port), timeout=3)
+        sockets.append(keepalive)
+        keepalive.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        status, headers, body = _recv_http_response(keepalive)
+        assert status == 200
+        assert headers.get("connection", "").lower() == "keep-alive"
+        assert body == b'{"ok":true,"service":"dualvisiond"}'
+
+        # A speculative preconnect that never sends a request must not pin a worker.
+        idle = socket.create_connection(("127.0.0.1", port), timeout=3)
+        sockets.append(idle)
+        time.sleep(0.05)
+
+        t0 = time.perf_counter()
+        proc.stdin.write("QUIT\n")
+        proc.stdin.flush()
+        rc = proc.wait(timeout=3)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert rc == 0
+        assert elapsed_ms < 750.0, f"dv_http_stop stalled on idle sockets: {elapsed_ms:.1f} ms"
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def test_main_mock_mode_end_to_end(tmp_path):
