@@ -420,24 +420,33 @@ static bool valid_roi(const dv_roi_box_t *roi) {
            isfinite(roi->size) && roi->size > 0 && isfinite(roi->angle_rad);
 }
 
+/* Canonical MediaPipe crop box, identical to NIR_facetracking
+ * facemesh_engine.py::align_roi(): bbox center and side = 1.5 * max(w, h).
+ * The previous eye-span override switched size between 1.5 * extent and
+ * 3.5 * eye_span around 0.22 * extent, so a turning head made the crop (and
+ * every mesh landmark) jump while the subject stood still. */
 static dv_roi_box_t face_roi(double x0, double y0, double x1, double y1,
                              double right_x, double right_y, double left_x, double left_y) {
     double extent = fmax(x1 - x0, y1 - y0);
     double dx = left_x - right_x, dy = left_y - right_y;
     double eye_span = hypot(dx, dy);
-    double angle = eye_span >= 0.15 * extent && dx > 0 ? atan2(dy, dx) : 0;
-    if (eye_span < 0.30 * extent)
-        angle = fmax(-0.85, fmin(0.85, angle));
+    double angle = 0;
+    if (dx > 0) {
+        double raw = atan2(dy, dx);
+        if (raw > 0.75)
+            raw = 0.75;
+        else if (raw < -0.75)
+            raw = -0.75;
+        /* On a steep profile the foreshortened eye line becomes noisy; fade
+         * its angle out smoothly instead of snapping to zero at a threshold. */
+        double gate = 0.18 * extent;
+        double fade = gate > 0 ? fmin(1.0, eye_span / gate) : 0;
+        fade = fade * fade * (3.0 - 2.0 * fade);
+        angle = raw * fade;
+    }
 
     dv_roi_box_t roi = {true, (float)((x0 + x1) * 0.5), (float)((y0 + y1) * 0.5),
                        (float)(1.5 * extent), (float)angle};
-    /* Both models expose eye centers. Use the same crop scale and local
-     * downward offset even when the detector box and mesh oval disagree. */
-    if (dx > 0 && eye_span >= 0.22 * extent && eye_span <= 0.65 * extent) {
-        roi.cx = (float)((right_x + left_x) * 0.5 - 0.5 * eye_span * sin(angle));
-        roi.cy = (float)((right_y + left_y) * 0.5 + 0.5 * eye_span * cos(angle));
-        roi.size = (float)(3.5 * eye_span);
-    }
     roi.valid = valid_roi(&roi);
     return roi;
 }
@@ -451,9 +460,13 @@ static dv_roi_box_t blend_roi(const dv_roi_box_t *base, dv_roi_box_t next, bool 
     /* Let full detection reacquire a distant or differently sized face. */
     if (detector && (hypot(dx, dy) > 0.25 * size || fabs(ds) > 0.45 * size || fabs(da) > 0.45))
         return next;
-    bool small = fabs(dx) < 0.015 * size && fabs(dy) < 0.015 * size &&
-                 fabs(ds) < 0.03 * size && fabs(da) < 0.03;
-    double alpha = detector || small ? 0.25 : 0.65;
+    /* Inside the deadband the crop would not move, so freeze it bit-exactly:
+     * a still 192x192 input makes facemesh.rknn output perfectly still
+     * landmarks instead of amplifying sub-pixel input jitter. */
+    if (fabs(dx) < 0.025 * size && fabs(dy) < 0.025 * size &&
+        fabs(ds) < 0.04 * size && fabs(da) < 0.04)
+        return *base;
+    double alpha = detector ? 0.35 : 0.50;
     next.cx = (float)(base->cx + alpha * dx);
     next.cy = (float)(base->cy + alpha * dy);
     next.size = (float)(base->size + alpha * ds);
@@ -554,25 +567,62 @@ static int detect_full(detector_t *ctx, const image_t *im, const dv_roi_box_t *h
         timing->det_ms += now_ms() - ready;
         return rc < 0 ? -1 : 0;
     }
-    dv_face_box_t face;
+    bool stabilize = valid_roi(hint);
+    /* While tracking, accept weaker detections so a side profile is not lost
+     * between full refreshes; the hint match below rejects background faces. */
+    float score_thresh = stabilize ? fminf(ctx->cfg.det_score_thresh, 0.35f)
+                                   : ctx->cfg.det_score_thresh;
+    dv_face_box_t faces[8];
     int count = dv_retinaface_decode_and_nms(outputs[ctx->det.index[0]].buf,
                                              outputs[ctx->det.index[1]].buf,
                                              outputs[ctx->det.index[2]].buf, im->w, im->h,
-                                             scale, dx, dy, ctx->cfg.det_score_thresh,
-                                             ctx->cfg.det_nms_thresh, &face, 1);
+                                             scale, dx, dy, score_thresh,
+                                             ctx->cfg.det_nms_thresh, faces, 8);
     rc = ctx->api.outputs_release(ctx->det.handle, ctx->det.count, outputs);
     timing->det_ms += now_ms() - ready;
     if (rc != 0 || count < 0)
         return -1;
     if (!count)
         return 0;
-    dv_roi_box_t roi = face_roi(face.x1, face.y1, face.x2, face.y2,
-                                face.kps5[0][0], face.kps5[0][1],
-                                face.kps5[1][0], face.kps5[1][1]);
-    bool stabilize = valid_roi(hint);
+    int chosen = -1;
+    if (stabilize) {
+        /* Stick with the face nearest the tracker hint. The highest-score box
+         * in the wide view can belong to a background person, so a lock must
+         * never follow score alone. No hint match means fail closed: the
+         * tracker drops the stale hint and reacquires on a later frame. */
+        double limit = 1.2 * (double)hint->size;
+        double best = INFINITY;
+        for (int i = 0; i < count; ++i) {
+            double cx = ((double)faces[i].x1 + faces[i].x2) * 0.5;
+            double cy = ((double)faces[i].y1 + faces[i].y2) * 0.5;
+            double distance = hypot(cx - hint->cx, cy - hint->cy);
+            if (distance <= limit && distance < best) {
+                best = distance;
+                chosen = i;
+            }
+        }
+    } else {
+        /* Acquisition fallback: largest foreground face by area * score. */
+        double best = -1;
+        for (int i = 0; i < count; ++i) {
+            double w = (double)faces[i].x2 - faces[i].x1;
+            double h = (double)faces[i].y2 - faces[i].y1;
+            double weight = w > 0 && h > 0 ? w * h * faces[i].score : 0;
+            if (weight > best) {
+                best = weight;
+                chosen = i;
+            }
+        }
+    }
+    if (chosen < 0)
+        return 0;
+    const dv_face_box_t *face = &faces[chosen];
+    dv_roi_box_t roi = face_roi(face->x1, face->y1, face->x2, face->y2,
+                                face->kps5[0][0], face->kps5[0][1],
+                                face->kps5[1][0], face->kps5[1][1]);
     if (roi.valid && stabilize)
         roi = blend_roi(hint, roi, true);
-    return roi.valid && detect_mesh(ctx, im, &roi, face.score, stabilize, out, timing) < 0 ? -1 : 0;
+    return roi.valid && detect_mesh(ctx, im, &roi, face->score, stabilize, out, timing) < 0 ? -1 : 0;
 }
 
 static int detect(detector_t *ctx, const image_t *im, const dv_roi_box_t *hint, bool force,

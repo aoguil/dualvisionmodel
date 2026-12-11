@@ -161,15 +161,33 @@ static inline void fast_bayer_rgb10(const dv_raw10_view_t *raw,
 typedef struct {
     int width, height;
     int phase;
-    uint32_t seq;
+    uint32_t seq;                  /* last frame served to any consumer */
     uint64_t timestamp;
     const uint8_t *data;
-    double gain, balance[3];
-    uint8_t lut[3][1024];
+    double gain, balance[3];       /* smoothed tone parameters, updated per frame */
+    uint8_t lut[3][1024];          /* cached tone table */
+    bool lut_valid;                /* lut[] corresponds to lut_gain/lut_balance */
+    unsigned frames_since_build;   /* new frames served since the last rebuild */
+    double lut_gain, lut_balance[3];
 } sensor_tone_t;
 
 static pthread_mutex_t tone_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t gamma_once = PTHREAD_ONCE_INIT;
+static uint8_t gamma_lut[1024];
 static sensor_tone_t tone_slots[4];
+
+/* One-time normalized linear -> gamma-1/2.2 table. Rebuilding the per-channel
+ * tone LUT then needs zero pow() calls, which is what keeps the live ROI crop
+ * path below 4 ms on the Cortex-A53. */
+static void init_gamma_lut(void) {
+    for (unsigned i = 0; i < 1024; ++i)
+        gamma_lut[i] = (uint8_t)(pow((double)i / 1023.0, 1.0 / 2.2) * 255.0 + 0.5);
+}
+
+static bool tone_changed(double now, double built) {
+    double scale = fabs(built) > 1e-9 ? fabs(built) : 1.0;
+    return fabs(now - built) > 0.01 * scale;
+}
 
 static sensor_tone_t *sensor_tone_slot(const dv_raw10_view_t *raw) {
     sensor_tone_t *oldest = &tone_slots[0];
@@ -191,7 +209,7 @@ static void build_sensor_tone_lut(const dv_raw10_view_t *raw, uint8_t lut[3][102
     sensor_tone_t *tone = sensor_tone_slot(raw);
     /* Detector input, mesh crop and preview can all consume the same frame. */
     if (raw->seq > 1 && tone->data == raw->data && tone->seq == raw->seq &&
-        tone->timestamp == raw->timestamp_us) {
+        tone->timestamp == raw->timestamp_us && tone->lut_valid) {
         memcpy(lut, tone->lut, sizeof(tone->lut));
         pthread_mutex_unlock(&tone_lock);
         return;
@@ -232,24 +250,44 @@ static void build_sensor_tone_lut(const dv_raw10_view_t *raw, uint8_t lut[3][102
     for (int ch = 0; ch < 3; ++ch) {
         double balance = fmin(2.0, fmax(0.5, (mean + (double)samples) / ((double)sums[ch] + (double)samples)));
         tone->balance[ch] = smooth ? 0.85 * tone->balance[ch] + 0.15 * balance : balance;
-        double scale = tone->gain * tone->balance[ch] / 959.0;
-        for (int i = 0; i < 1024; ++i) {
-            if (i <= bl) {
-                lut[ch][i] = 0;
-            } else {
-                double v = (double)(i - bl) * scale;
-                if (v >= 1.0) {
-                    lut[ch][i] = 255;
+    }
+    /* The 3 x 1024 pow() table was the ROI-crop hot spot: rebuild the cached
+     * LUT only every 6th frame, on stream/format restarts, or as soon as the
+     * smoothed gain/balance actually drifts by more than 1%. */
+    ++tone->frames_since_build;
+    bool rebuild = !tone->lut_valid || raw->seq <= 1 || tone->frames_since_build >= 6;
+    for (int ch = 0; ch < 3 && !rebuild; ++ch)
+        rebuild = tone_changed(tone->gain, tone->lut_gain) ||
+                  tone_changed(tone->balance[ch], tone->lut_balance[ch]);
+    if (rebuild) {
+        pthread_once(&gamma_once, init_gamma_lut);
+        for (int ch = 0; ch < 3; ++ch) {
+            double scale = tone->gain * tone->balance[ch] / 959.0;
+            for (int i = 0; i < 1024; ++i) {
+                if (i <= bl) {
+                    lut[ch][i] = 0;
                 } else {
-                    lut[ch][i] = (uint8_t)(pow(v, 1.0 / 2.2) * 255.0 + 0.5);
+                    double v = (double)(i - bl) * scale;
+                    if (v >= 1.0) {
+                        lut[ch][i] = 255;
+                    } else {
+                        lut[ch][i] = gamma_lut[(unsigned)(v * 1023.0 + 0.5)];
+                    }
                 }
             }
         }
+        memcpy(tone->lut, lut, sizeof(tone->lut));
+        tone->lut_gain = tone->gain;
+        for (int ch = 0; ch < 3; ++ch)
+            tone->lut_balance[ch] = tone->balance[ch];
+        tone->lut_valid = true;
+        tone->frames_since_build = 0;
+    } else {
+        memcpy(lut, tone->lut, sizeof(tone->lut));
     }
     tone->seq = raw->seq;
     tone->timestamp = raw->timestamp_us;
     tone->data = raw->data;
-    memcpy(tone->lut, lut, sizeof(tone->lut));
     pthread_mutex_unlock(&tone_lock);
 }
 
@@ -356,6 +394,11 @@ int dv_raw10_extract_roi_rgb(const dv_raw10_view_t *raw, const dv_roi_box_t *roi
         build_sensor_tone_lut(raw, lut);
         const int max_sx = (raw->width - 2) & ~1;
         const int max_sy = (raw->height - 2) & ~1;
+        /* Interior samples keep both 2x2 superpixels fully in bounds, so the
+         * tight loop below needs no clamp/bounds work; [2, w-4] x [2, h-4]. */
+        const int32_t interior_x = (int32_t)(max_sx - 2) << 16;
+        const int32_t interior_y = (int32_t)(max_sy - 2) << 16;
+        const size_t stride = (size_t)raw->stride;
         const int32_t du_x = (int32_t)llround(step * cs * 65536.0);
         const int32_t du_y = (int32_t)llround(step * sn * 65536.0);
         for (int y = 0; y < dst_size; ++y) {
@@ -363,6 +406,8 @@ int dv_raw10_extract_roi_rgb(const dv_raw10_view_t *raw, const dv_roi_box_t *roi
             int32_t cur_x = (int32_t)llround((roi->cx - half * cs - v * sn) * 65536.0);
             int32_t cur_y = (int32_t)llround((roi->cy - half * sn + v * cs) * 65536.0);
             uint8_t *out_row = dst_rgb_hwc + (size_t)y * (size_t)dst_size * 3u;
+            int prev_sy0 = -1;
+            const uint8_t *top = NULL, *top1 = NULL, *bot = NULL, *bot1 = NULL;
             for (int x = 0; x < dst_size; ++x, cur_x += du_x, cur_y += du_y) {
                 int sx = cur_x >> 16;
                 int sy = cur_y >> 16;
@@ -376,27 +421,53 @@ int dv_raw10_extract_roi_rgb(const dv_raw10_view_t *raw, const dv_roi_box_t *roi
                         fx = ((raw->width - 2) << 16) - fx;
                         fy = ((raw->height - 2) << 16) - fy;
                     }
-                    if (fx < 0) fx = 0;
-                    if (fy < 0) fy = 0;
-                    if (fx > (max_sx << 16)) fx = max_sx << 16;
-                    if (fy > (max_sy << 16)) fy = max_sy << 16;
-                    int sx0 = (fx >> 16) & ~1, sy0 = (fy >> 16) & ~1;
-                    int sx1 = sx0 < max_sx ? sx0 + 2 : sx0;
-                    int sy1 = sy0 < max_sy ? sy0 + 2 : sy0;
-                    unsigned wx = ((unsigned)fx >> 9) & 255u;
-                    unsigned wy = ((unsigned)fy >> 9) & 255u;
-                    size_t stride = (size_t)raw->stride;
-                    const uint8_t *top = raw->data + (size_t)sy0 * stride;
-                    const uint8_t *bot = raw->data + (size_t)sy1 * stride;
-                    unsigned tl[3], tr[3], bl[3], br[3];
-                    fast_bayer_rgb10(raw, top, top + stride, sx0, tl);
-                    fast_bayer_rgb10(raw, top, top + stride, sx1, tr);
-                    fast_bayer_rgb10(raw, bot, bot + stride, sx0, bl);
-                    fast_bayer_rgb10(raw, bot, bot + stride, sx1, br);
-                    for (int ch = 0; ch < 3; ++ch) {
-                        unsigned a = lut[ch][tl[ch]] * (256u - wx) + lut[ch][tr[ch]] * wx;
-                        unsigned b = lut[ch][bl[ch]] * (256u - wx) + lut[ch][br[ch]] * wx;
-                        out_row[ch] = (uint8_t)((a * (256u - wy) + b * wy + 32768u) >> 16);
+                    if (fx >= (2 << 16) && fy >= (2 << 16) &&
+                        fx <= interior_x && fy <= interior_y) {
+                        /* Interior fast path: integer-only, no clamping and no
+                         * per-pixel row rebuild while sy0 is unchanged. */
+                        int sx0 = (fx >> 16) & ~1;
+                        int sy0 = (fy >> 16) & ~1;
+                        if (sy0 != prev_sy0) {
+                            top = raw->data + (size_t)sy0 * stride;
+                            top1 = top + stride;
+                            bot = top + 2 * stride;
+                            bot1 = bot + stride;
+                            prev_sy0 = sy0;
+                        }
+                        unsigned wx = ((unsigned)fx >> 9) & 255u;
+                        unsigned wy = ((unsigned)fy >> 9) & 255u;
+                        unsigned tl[3], tr[3], bl[3], br[3];
+                        fast_bayer_rgb10(raw, top, top1, sx0, tl);
+                        fast_bayer_rgb10(raw, top, top1, sx0 + 2, tr);
+                        fast_bayer_rgb10(raw, bot, bot1, sx0, bl);
+                        fast_bayer_rgb10(raw, bot, bot1, sx0 + 2, br);
+                        for (int ch = 0; ch < 3; ++ch) {
+                            unsigned a = lut[ch][tl[ch]] * (256u - wx) + lut[ch][tr[ch]] * wx;
+                            unsigned b = lut[ch][bl[ch]] * (256u - wx) + lut[ch][br[ch]] * wx;
+                            out_row[ch] = (uint8_t)((a * (256u - wy) + b * wy + 32768u) >> 16);
+                        }
+                    } else {
+                        if (fx < 0) fx = 0;
+                        if (fy < 0) fy = 0;
+                        if (fx > (max_sx << 16)) fx = max_sx << 16;
+                        if (fy > (max_sy << 16)) fy = max_sy << 16;
+                        int sx0 = (fx >> 16) & ~1, sy0 = (fy >> 16) & ~1;
+                        int sx1 = sx0 < max_sx ? sx0 + 2 : sx0;
+                        int sy1 = sy0 < max_sy ? sy0 + 2 : sy0;
+                        unsigned wx = ((unsigned)fx >> 9) & 255u;
+                        unsigned wy = ((unsigned)fy >> 9) & 255u;
+                        const uint8_t *top0 = raw->data + (size_t)sy0 * stride;
+                        const uint8_t *bot0 = raw->data + (size_t)sy1 * stride;
+                        unsigned tl[3], tr[3], bl[3], br[3];
+                        fast_bayer_rgb10(raw, top0, top0 + stride, sx0, tl);
+                        fast_bayer_rgb10(raw, top0, top0 + stride, sx1, tr);
+                        fast_bayer_rgb10(raw, bot0, bot0 + stride, sx0, bl);
+                        fast_bayer_rgb10(raw, bot0, bot0 + stride, sx1, br);
+                        for (int ch = 0; ch < 3; ++ch) {
+                            unsigned a = lut[ch][tl[ch]] * (256u - wx) + lut[ch][tr[ch]] * wx;
+                            unsigned b = lut[ch][bl[ch]] * (256u - wx) + lut[ch][br[ch]] * wx;
+                            out_row[ch] = (uint8_t)((a * (256u - wy) + b * wy + 32768u) >> 16);
+                        }
                     }
                 }
                 out_row += 3;

@@ -2,6 +2,7 @@
 
 import ctypes as C
 from itertools import product
+import math
 from pathlib import Path
 import subprocess
 
@@ -329,6 +330,9 @@ static unsigned fp16_mismatch, uint8_mesh, pass_through;
 static unsigned active[3], acquired[3];
 static float eye_centers[4];
 static unsigned custom_eyes, crop_pixel;
+static unsigned background_kind;
+static float det_span = -1;
+static float det_score = 0.97f;
 unsigned mock_crop_pixel(void) { return crop_pixel; }
 void mock_eyes(float rx, float ry, float lx, float ly) {
     eye_centers[0] = rx;
@@ -338,6 +342,9 @@ void mock_eyes(float rx, float ry, float lx, float ly) {
     custom_eyes = 1;
 }
 void mock_default_eyes(void) { custom_eyes = 0; }
+void mock_background(unsigned kind) { background_kind = kind; }
+void mock_det_span(float span) { det_span = span; }
+void mock_det_score(float score) { det_score = score; }
 
 void mock_mode(unsigned mode) {
     fp16_mismatch = mode == 1;
@@ -443,13 +450,28 @@ int rknn_outputs_get(rknn_context ctx, uint32_t count, rknn_output *out, rknn_ou
             return -1;
     if (ctx == 1) {
         const unsigned anchor = 2 * (19 * 40 + 18) + 1;
-        for (unsigned i = 0; i < 4200; ++i)
+        for (unsigned i = 0; i < 4200; ++i) {
             conf[i][0] = 1;
-        conf[anchor][0] = 0.03f;
-        conf[anchor][1] = 0.97f;
-        kps[anchor][0] = -2;
-        kps[anchor][2] = 2;
-        kps[anchor][3] = 1.5f;
+            conf[i][1] = 0;
+        }
+        conf[anchor][0] = 1 - det_score;
+        conf[anchor][1] = det_score;
+        float kx = 2, ky = 1.5f;
+        if (det_span >= 0) {
+            kx = det_span / 6.4f;
+            ky = 0.75f * kx;
+        }
+        kps[anchor][0] = -kx;
+        kps[anchor][1] = 0;
+        kps[anchor][2] = kx;
+        kps[anchor][3] = ky;
+        if (background_kind) {
+            /* Far-away higher-score decoy: kind 1 = 64px box, kind 2 = 16px box. */
+            unsigned bg = background_kind == 1 ? 3200 + 2 * (4 * 20 + 4)
+                                               : 2 * (6 * 40 + 6);
+            conf[bg][0] = 0.01f;
+            conf[bg][1] = 0.99f;
+        }
         out[0].buf = kps;
         out[0].size = sizeof(kps);
         out[1].buf = conf;
@@ -506,6 +528,12 @@ def mock_runtime(tmp_path_factory):
     lib_api = C.CDLL(str(lib))
     lib_api.mock_eyes.argtypes = [C.c_float] * 4
     lib_api.mock_eyes.restype = None
+    lib_api.mock_background.argtypes = [C.c_uint]
+    lib_api.mock_background.restype = None
+    lib_api.mock_det_span.argtypes = [C.c_float]
+    lib_api.mock_det_span.restype = None
+    lib_api.mock_det_score.argtypes = [C.c_float]
+    lib_api.mock_det_score.restype = None
     det, mesh = path / "det.rknn", path / "mesh.rknn"
     det.write_bytes(b"D")
     mesh.write_bytes(b"M")
@@ -522,25 +550,77 @@ def check_mesh_landmarks(result, roi, score):
     assert result.confidence[15:] == [0]*10
     assert result.glare[:15] == [1]*15
     assert result.next_roi.valid
-    all_indices = np.arange(468)
-    u, v = inverse_roi(roi, 48 + all_indices % 47, 60 + all_indices % 73, 192)
-    # The ABI fixtures use a synthetic point cloud, so the crop falls back to bounds.
-    dx, dy = x[:2].mean() - x[2:4].mean(), y[:2].mean() - y[2:4].mean()
-    extent = max(np.ptp(u), np.ptp(v))
-    angle = np.clip(np.arctan2(dy, dx), -.85, .85) if dx > 0 and np.hypot(dx, dy) >= .15 * extent else 0
-    target = np.array([(max(u) + min(u)) / 2, (max(v) + min(v)) / 2,
-                       1.5 * extent, angle])
     base = roi_values(roi)
-    np.testing.assert_allclose(roi_values(result.next_roi), base + .65 * (target - base), atol=2e-5)
+    expected = blend_roi_model(base, mesh_target_roi(base), False)
+    np.testing.assert_allclose(roi_values(result.next_roi), expected, atol=2e-5)
 
 
 def roi_values(roi):
     return np.array([roi.cx, roi.cy, roi.size, roi.angle])
 
 
+def inverse_roi4(values, x, y, size=192):
+    cx, cy, side, angle = values
+    cos, sin = np.cos(angle), np.sin(angle)
+    u, v = (x / (size - 1) - 0.5) * side, (y / (size - 1) - 0.5) * side
+    return cx + u*cos - v*sin, cy + u*sin + v*cos
+
+
+def forward_roi4(values, native):
+    cs, sn = np.cos(values[3]), np.sin(values[3])
+    return ((np.asarray(native) - values[:2]) @ [[cs, -sn], [sn, cs]]
+            / values[2] + .5) * 191
+
+
+def face_roi_model(x0, y0, x1, y1, right, left):
+    """Python mirror of rknn_detector.c::face_roi() (canonical align_roi box)."""
+    extent = max(x1 - x0, y1 - y0)
+    dx, dy = left[0] - right[0], left[1] - right[1]
+    span = np.hypot(dx, dy)
+    angle = 0.0
+    if dx > 0:
+        raw = min(max(np.arctan2(dy, dx), -0.75), 0.75)
+        gate = 0.18 * extent
+        fade = min(1.0, span / gate) if gate > 0 else 0.0
+        fade = fade * fade * (3.0 - 2.0 * fade)
+        angle = raw * fade
+    return np.array([(x0 + x1) * .5, (y0 + y1) * .5, 1.5 * extent, angle])
+
+
+def blend_roi_model(base, nxt, detector):
+    """Python mirror of rknn_detector.c::blend_roi()."""
+    dx, dy = nxt[0] - base[0], nxt[1] - base[1]
+    ds = nxt[2] - base[2]
+    da = math.remainder(nxt[3] - base[3], 2 * math.pi)
+    size = base[2]
+    if detector and (np.hypot(dx, dy) > .25 * size or abs(ds) > .45 * size or abs(da) > .45):
+        return np.array(nxt, dtype=float)
+    if abs(dx) < .025 * size and abs(dy) < .025 * size and \
+            abs(ds) < .04 * size and abs(da) < .04:
+        return np.array(base, dtype=float)
+    alpha = .35 if detector else .50
+    return np.array([base[0] + alpha * dx, base[1] + alpha * dy,
+                     base[2] + alpha * ds,
+                     math.remainder(base[3] + alpha * da, 2 * math.pi)])
+
+
+def mesh_target_roi(values, eyes=None):
+    """Mesh-derived canonical ROI for the mock's synthetic 468-point cloud."""
+    pts = np.column_stack((48 + np.arange(468) % 47, 60 + np.arange(468) % 73)).astype(float)
+    if eyes is not None:
+        fwd = forward_roi4(values, eyes).ravel()
+        for i, idx in enumerate((33, 133, 263, 362)):
+            pts[idx, 0] = fwd[i & 2] + (3 if i & 1 else -3)
+            pts[idx, 1] = fwd[(i & 2) + 1]
+    u, v = inverse_roi4(values, pts[:, 0], pts[:, 1])
+    right = ((u[133] + u[33]) * .5, (v[133] + v[33]) * .5)
+    left = ((u[362] + u[263]) * .5, (v[362] + v[263]) * .5)
+    return face_roi_model(u.min(), v.min(), u.max(), v.max(), right, left)
+
+
 def mock_detector_roi():
-    dx, dy = 12.8, 4.8
-    return ROI(True, 145.6, 124.8, 3.5 * np.hypot(dx, dy), np.arctan2(dy, dx))
+    # Decoded mock anchor: native bbox [132, 100]-[164, 132], eyes 12.8x4.8 apart.
+    return ROI(True, 148.0, 116.0, 48.0, np.arctan2(4.8, 12.8))
 
 
 
@@ -672,10 +752,32 @@ def test_tone_lut_rejects_hot_pixels_and_updates_once_per_frame(pipeline):
     np.testing.assert_allclose(independent[100, 100], reset[100, 100], atol=1)
 
 
+def test_tone_lut_caching_stays_stable_across_rebuild_window(pipeline):
+    # Hot pixels must not move the 98th-percentile gain, and the cached LUT
+    # (rebuilt only every 6th frame) must keep the mapping bit-stable across
+    # that window instead of drifting with per-frame pow() rounding.
+    scene = np.full((480, 640), 60, dtype=np.uint8)
+    scene[0, 0] = 255
+    scene[18, 18] = 255
+    means = []
+    for seq in range(1, 9):
+        raw = pack(scene, 0)
+        raw.seq = seq
+        raw.timestamp = 1000 + seq * 33333
+        means.append(float(preview_rgb(pipeline, raw).mean()))
+    assert max(abs(m - means[0]) for m in means) < 2.0
+
+    # A >1% gain step must bypass the 6-frame cache immediately.
+    brighter = np.full_like(scene, 200)
+    raw = pack(brighter, 0)
+    raw.seq = 9
+    raw.timestamp = 1000 + 9 * 33333
+    stepped = float(preview_rgb(pipeline, raw).mean())
+    assert abs(stepped - means[-1]) > 5.0
+
+
 def forward_roi(roi, native):
-    cs, sn = np.cos(roi.angle), np.sin(roi.angle)
-    return ((np.asarray(native) - [roi.cx, roi.cy]) @ [[cs, -sn], [sn, cs]]
-            / roi.size + .5) * 191
+    return forward_roi4(roi_values(roi), native)
 
 
 @pytest.mark.parametrize("angle", [-.35, .35])
@@ -714,6 +816,7 @@ def test_rotated_roi_crop_and_landmark_roundtrip(pipeline, mock_runtime, angle, 
 def test_detector_and_roi_skip_track_the_same_native_face(pipeline, mock_runtime):
     mock, cfg = mock_runtime
     mock.mock_mode(2)
+    mock.mock_default_eyes()
     ops = pipeline.dv_rknn_detector_ops().contents
     ctx = C.c_void_p()
     assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
@@ -721,30 +824,177 @@ def test_detector_and_roi_skip_track_the_same_native_face(pipeline, mock_runtime
     view = RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 1)
     face = mock_detector_roi()
     eyes = [[141.6, 116], [154.4, 120.8]]
-    hint = ROI(True, face.cx + .48, face.cy - .35, face.size + .8, face.angle + .02)
+    # Well outside the 2.5% deadband so every forced refresh really blends.
+    hint = ROI(True, face.cx + 2.2, face.cy - 1.8, face.size + 2.4, face.angle + .02)
     try:
         mock.mock_eyes(*forward_roi(face, eyes).ravel())
         initial = Landmarks()
         assert ops.rgb(ctx, view, None, True, initial, None) == 0
         assert initial.face_ok and initial.full
-        np.testing.assert_allclose(roi_values(initial.used_roi), roi_values(initial.next_roi),
-                                   atol=3e-5, rtol=0)
+        np.testing.assert_allclose(roi_values(initial.used_roi), roi_values(face),
+                                   atol=2e-5, rtol=0)
+        # No hint means no stabilization: the mesh target is used verbatim.
+        np.testing.assert_allclose(
+            roi_values(initial.next_roi), mesh_target_roi(roi_values(face), eyes),
+            atol=3e-5, rtol=0)
 
         for force in (False, True, False, True):
-            target, previous = roi_values(face), roi_values(hint)
-            expected_used = previous + .25 * (target - previous) if force else previous
+            previous = roi_values(hint)
+            expected_used = (blend_roi_model(previous, roi_values(face), True) if force
+                             else previous)
             crop = ROI(True, *expected_used)
             mock.mock_eyes(*forward_roi(crop, eyes).ravel())
             result = Landmarks()
             assert ops.rgb(ctx, view, hint, force, result, None) == 0
             assert result.face_ok and result.full == force
             np.testing.assert_allclose(roi_values(result.used_roi), expected_used, atol=3e-5, rtol=0)
-            np.testing.assert_allclose(roi_values(result.next_roi),
-                                       expected_used + .25 * (target - expected_used),
+            expected_next = blend_roi_model(
+                expected_used, mesh_target_roi(expected_used, eyes), False)
+            np.testing.assert_allclose(roi_values(result.next_roi), expected_next,
                                        atol=3e-5, rtol=0)
             hint = result.next_roi
             view.seq += 1
             view.timestamp += 33333
     finally:
         mock.mock_default_eyes()
+        ops.destroy(ctx)
+
+
+def test_face_roi_side_profile_has_no_scale_jump(pipeline, mock_runtime):
+    mock, cfg = mock_runtime
+    mock.mock_mode(2)
+    mock.mock_default_eyes()
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    pixels = np.full((240, 320, 3), 128, dtype=np.uint8)
+    view = RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 1)
+    extent = 32.0  # decoded mock box is 32x32 native pixels
+    previous_angle = None
+    try:
+        for ratio in (0.40, 0.36, 0.32, 0.28, 0.25, 0.22, 0.21, 0.20, 0.18, 0.17, 0.16, 0.15):
+            mock.mock_det_span(ratio * extent)
+            result = Landmarks()
+            assert ops.rgb(ctx, view, None, True, result, None) == 0
+            assert result.face_ok and result.full
+            # The canonical align_roi crop must not depend on eye span at all.
+            assert result.used_roi.size == pytest.approx(1.5 * extent, abs=1e-3)
+            assert result.used_roi.cx == pytest.approx(148.0, abs=1e-3)
+            assert result.used_roi.cy == pytest.approx(116.0, abs=1e-3)
+            if previous_angle is not None:
+                assert abs(result.used_roi.angle - previous_angle) < 0.05
+            previous_angle = result.used_roi.angle
+    finally:
+        mock.mock_det_span(-1)
+        ops.destroy(ctx)
+
+
+def test_blend_roi_freezes_stationary_micro_jitter(pipeline, mock_runtime):
+    mock, cfg = mock_runtime
+    mock.mock_mode(2)
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    pixels = np.full((240, 320, 3), 128, dtype=np.uint8)
+    view = RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 4)
+    try:
+        # Build a mesh whose canonical target coincides with the crop: a still
+        # face then sits inside the deadband and must not move at all.
+        mesh_eyes = np.array([[34.83, 95.5], [156.17, 95.5]])
+        for dx, dy in ((0.0, 0.0), (0.012 * 70, -0.009 * 70), (-0.018 * 70, 0.02 * 70)):
+            hint = ROI(True, 160.0 + dx, 120.0 + dy, 70.0, 0.0)
+            eyes = np.column_stack(inverse_roi4(roi_values(hint), mesh_eyes[:, 0],
+                                                mesh_eyes[:, 1]))
+            mock.mock_eyes(*forward_roi4(roi_values(hint), eyes).ravel())
+            result = Landmarks()
+            assert ops.rgb(ctx, view, hint, False, result, None) == 0
+            assert result.face_ok and not result.full
+            target = mesh_target_roi(roi_values(hint), eyes)
+            delta = np.abs(target - roi_values(hint))
+            assert delta[0] < .025 * hint.size and delta[1] < .025 * hint.size
+            assert delta[2] < .04 * hint.size and delta[3] < .04
+            assert (result.next_roi.cx, result.next_roi.cy,
+                    result.next_roi.size, result.next_roi.angle) == \
+                   (hint.cx, hint.cy, hint.size, hint.angle)
+
+        # Outside the deadband the very same crop does move (control).
+        mock.mock_default_eyes()
+        moving = ROI(True, 160.0, 120.0, 70.0, 0.0)
+        result = Landmarks()
+        assert ops.rgb(ctx, view, moving, False, result, None) == 0
+        expected = blend_roi_model(roi_values(moving),
+                                   mesh_target_roi(roi_values(moving)), False)
+        assert not np.allclose(roi_values(result.next_roi), roi_values(moving))
+        np.testing.assert_allclose(roi_values(result.next_roi), expected, atol=3e-5, rtol=0)
+    finally:
+        mock.mock_default_eyes()
+        ops.destroy(ctx)
+
+
+def test_detect_full_rejects_background_face(pipeline, mock_runtime):
+    mock, cfg = mock_runtime
+    mock.mock_mode(2)
+    mock.mock_default_eyes()
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    pixels = np.full((240, 320, 3), 128, dtype=np.uint8)
+    view = RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 4)
+    face = mock_detector_roi()
+    try:
+        # A larger, higher-scoring background face sits far from the hint:
+        # the hint match must keep the lock on the foreground face.
+        mock.mock_background(1)
+        result = Landmarks()
+        assert ops.rgb(ctx, view, face, True, result, None) == 0
+        assert result.full and result.face_ok
+        np.testing.assert_allclose(roi_values(result.used_roi), roi_values(face),
+                                   atol=2e-5, rtol=0)
+        mock.mock_background(0)
+
+        # Without a hint, acquisition picks the largest foreground face even
+        # though the small background face scores higher.
+        mock.mock_background(2)
+        result = Landmarks()
+        assert ops.rgb(ctx, view, None, True, result, None) == 0
+        assert result.full and result.face_ok
+        np.testing.assert_allclose(roi_values(result.used_roi), roi_values(face),
+                                   atol=2e-5, rtol=0)
+    finally:
+        mock.mock_background(0)
+        ops.destroy(ctx)
+
+
+def test_detect_full_fails_closed_when_hint_has_no_match(pipeline, mock_runtime):
+    mock, cfg = mock_runtime
+    mock.mock_mode(2)
+    mock.mock_default_eyes()
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    pixels = np.full((240, 320, 3), 128, dtype=np.uint8)
+    view = RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 4)
+    face = mock_detector_roi()
+    try:
+        # Only a distant background face is detectable (the foreground drops
+        # below the 0.35 tracking threshold). A locked hint with no face inside
+        # 1.2 * hint.size must fail closed instead of jumping to the decoy.
+        mock.mock_background(1)
+        mock.mock_det_score(0.30)
+        result = Landmarks()
+        assert ops.rgb(ctx, view, face, True, result, None) == 0
+        assert result.full
+        assert not result.face_ok
+        assert not result.used_roi.valid
+        assert not result.next_roi.valid
+
+        # The same frame without a hint still acquires the background face:
+        # fail-closed only guards a live lock, not initial acquisition.
+        result = Landmarks()
+        assert ops.rgb(ctx, view, None, True, result, None) == 0
+        assert result.full and result.face_ok
+        assert result.used_roi.size == pytest.approx(1.5 * 64, abs=1e-3)
+    finally:
+        mock.mock_det_score(0.97)
+        mock.mock_background(0)
         ops.destroy(ctx)
