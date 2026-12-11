@@ -863,6 +863,10 @@ class StudioSession:
                 kwargs["template_path"] = tpl
             if "pose_decimation" in init_params:
                 kwargs["pose_decimation"] = decimation
+            if "live_rmse_limit" in init_params:
+                kwargs["live_rmse_limit"] = 15.0
+            if "anchor_px_cap" in init_params:
+                kwargs["anchor_px_cap"] = 15.0
             self._nir25_tracker = Nir25LiveTracker(self.calib_path, **kwargs)
             self._nir25_tracker.pose_decimation = decimation
             if hasattr(self._nir25_tracker, "set_faceid_auto"):

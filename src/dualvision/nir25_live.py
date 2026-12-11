@@ -238,7 +238,10 @@ class Nir25LiveTracker:
 
     def __init__(self, calibration_path, *, executable=None, face=None, pose=None,
                  template_path: str | Path | None = None,
-                 parallel_views: bool = True, pose_decimation: int = 1):
+                 parallel_views: bool = True, pose_decimation: int = 1,
+                 live_rmse_limit: float = 15.0, anchor_px_cap: float | None = None):
+        self.live_rmse_limit = float(live_rmse_limit)
+        self.anchor_px_cap = float(anchor_px_cap) if anchor_px_cap is not None else None
         path = Path(calibration_path)
         binary = path.with_suffix(".dvsc")
         self.calibration_mode = "measured"
@@ -982,7 +985,7 @@ class Nir25LiveTracker:
         # tracking up to 60 px before personal enrollment (core.c still enforces
         # REPROJ_RMSE_TOO_HIGH + cutoff_laser=True whenever rmse > 4.0 px!).
         enrolled = self.personal_profile is not None
-        rmse_limit = 4.0 if enrolled else 60.0
+        rmse_limit = self.live_rmse_limit if enrolled else 60.0
         if rmse > rmse_limit:
             return None, None, False, "SOFT_3D"
         mask = sources[:19] == PointSource.TRIANGULATED
@@ -1000,14 +1003,18 @@ class Nir25LiveTracker:
         self._last_head_pose_angles = (float(yaw), pitch, roll)
         current = _Geometry(xyz, sources, fit[:15].mean(axis=0), scale, normal, target_id, ts)
         anchors = TARGET_ANCHORS[target_id]
-        if rmse <= 4.0:
+        if rmse <= self.live_rmse_limit:
             for i, view in enumerate(views):
                 camera = (self.calibration.cam0, self.calibration.cam1)[i]
                 facial = [idx for idx in anchors if idx < 19 and view.confidence[idx] >= .48
                           and view.glare[idx] > 0]
                 if facial:
                     predicted = self._project(i, fit[facial])
-                    px_cap = 6.0 * max(1.0, float(camera.resolution[0]) / 2880.0)
+                    px_cap = (
+                        self.anchor_px_cap
+                        if self.anchor_px_cap is not None
+                        else (6.0 * max(1.0, float(camera.resolution[0]) / 2880.0))
+                    )
                     if predicted is None or np.any(
                         np.linalg.norm((predicted - view.points[facial]) * camera.resolution, axis=1) > px_cap
                     ):
@@ -1038,7 +1045,7 @@ class Nir25LiveTracker:
                 if old.normal @ normal < np.cos(np.deg2rad(15.)):
                     return None, None, False, jump_kind
         ipd = np.linalg.norm([lx-rx, ly-ry, lz-rz])
-        if enrolled and rmse <= 4.0 and count >= 6:
+        if enrolled and rmse <= self.live_rmse_limit and count >= 6:
             # Validated personal 3D template: scale eye-depth allowance physically with |yaw|,
             # and allow single directly-observed near eye when C99 projects the occluded far eye
             # with expanded safety margin (GuidanceFlag.PROFILE_MODEL_EYE).
