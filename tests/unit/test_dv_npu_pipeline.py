@@ -325,10 +325,13 @@ def test_decode_and_nms_anchor_levels(pipeline, logits):
 
 MOCK = r"""
 static float loc[4200][4], conf[4200][2], kps[4200][10];
-static float points[468][3], flag;
+static float points[468][3], points_v2[478][3], flag, aux_flag;
 static unsigned det_calls, mesh_calls, fp16_calls, lose_next, bad_next;
-static unsigned fp16_mismatch, uint8_mesh, pass_through;
+static unsigned fp16_mismatch, fp16_small_diff, uint8_mesh, pass_through;
 static unsigned active[3], acquired[3];
+static unsigned mesh_kind; /* 0=V1, 1=V2 std, 2=V2 rev, 3=V2 anon dims, 4=V2 anon ambig, 10..15=invalid */
+static unsigned last_mesh_blank;
+static uint16_t captured_fp16_row[256];
 static float eye_centers[4];
 static unsigned custom_eyes, crop_pixel;
 static float custom_corners[5][2];
@@ -337,6 +340,8 @@ static unsigned background_kind;
 static float det_span = -1;
 static float det_score = 0.97f;
 unsigned mock_crop_pixel(void) { return crop_pixel; }
+unsigned mock_active_count(void) { return active[1] + active[2]; }
+void mock_get_fp16_row(uint16_t out[256]) { memcpy(out, captured_fp16_row, sizeof(captured_fp16_row)); }
 void mock_eyes(float rx, float ry, float lx, float ly) {
     eye_centers[0] = rx;
     eye_centers[1] = ry;
@@ -363,6 +368,7 @@ void mock_det_score(float score) { det_score = score; }
 void mock_mode(unsigned mode) {
     fp16_mismatch = mode == 1;
     uint8_mesh = mode == 2;
+    fp16_small_diff = mode == 3;
 }
 void mock_reset(void) { det_calls = mesh_calls = fp16_calls = 0; }
 void mock_drop(void) { lose_next = 1; }
@@ -371,15 +377,46 @@ unsigned mock_det_calls(void) { return det_calls; }
 unsigned mock_mesh_calls(void) { return mesh_calls; }
 unsigned mock_fp16_calls(void) { return fp16_calls; }
 
+static int is_v2_valid(void) { return mesh_kind >= 1 && mesh_kind <= 4; }
+static unsigned mesh_side(void) {
+    if (mesh_kind == 14)
+        return 128;
+    if (is_v2_valid() || mesh_kind == 10 || mesh_kind == 12 || mesh_kind == 15)
+        return 256;
+    return 192;
+}
+static unsigned mesh_n_output(void) {
+    if (is_v2_valid() || mesh_kind == 11 || mesh_kind == 12 || mesh_kind == 15)
+        return 3;
+    return 2;
+}
+
 int rknn_init(rknn_context *ctx, void *data, uint32_t size, uint32_t flags,
               rknn_init_extend *ext) {
     if (size != 1 || flags || ext)
         return -1;
     char id = *(const char *)data;
-    if (id != 'D' && id != 'M')
-        return -1;
-    *ctx = id == 'D' ? 1 : 2;
-    active[*ctx] = 1;
+    if (id == 'D') {
+        *ctx = 1;
+        active[1] = 1;
+        return 0;
+    }
+    switch (id) {
+        case 'M': mesh_kind = 0; break;
+        case '2': mesh_kind = 1; break;
+        case 'R': mesh_kind = 2; break;
+        case 'N': mesh_kind = 3; break;
+        case 'A': mesh_kind = 4; break;
+        case 'X': mesh_kind = 10; break; /* 256x256 with 2 outputs */
+        case 'Y': mesh_kind = 11; break; /* 192x192 with 3 outputs */
+        case 'Z': mesh_kind = 12; break; /* 256x256 with 3 outputs, 468x3 landmarks */
+        case 'W': mesh_kind = 13; break; /* 192x192 with 2 outputs, 478x3 landmarks */
+        case 'Q': mesh_kind = 14; break; /* 128x128 with 2 outputs */
+        case 'V': mesh_kind = 15; break; /* 256x256 with 3 outputs, 2 landmarks + 1 scalar */
+        default: return -1;
+    }
+    *ctx = 2;
+    active[2] = 1;
     return 0;
 }
 
@@ -390,12 +427,26 @@ int rknn_destroy(rknn_context ctx) {
     return 0;
 }
 
+static void set_v2_attr(rknn_tensor_attr *a, const char *name, unsigned n_dims, unsigned elems) {
+    memset(a->name, 0, sizeof(a->name));
+    if (name && *name)
+        snprintf(a->name, sizeof(a->name), "%s", name);
+    a->n_dims = n_dims;
+    for (unsigned d = 0; d < n_dims; ++d)
+        a->dims[d] = 1;
+    a->dims[n_dims - 1] = elems;
+    a->n_elems = elems;
+    a->size = elems * (uint32_t)sizeof(float);
+    a->type = RKNN_TENSOR_FLOAT32;
+}
+
 int rknn_query(rknn_context ctx, rknn_query_cmd cmd, void *data, uint32_t size) {
-    unsigned side = ctx == 1 ? 320 : 192;
+    unsigned side = ctx == 1 ? 320 : mesh_side();
+    unsigned n_out = ctx == 1 ? 3u : mesh_n_output();
     if (!active[ctx])
         return -1;
     if (cmd == RKNN_QUERY_IN_OUT_NUM && size == sizeof(rknn_input_output_num)) {
-        *(rknn_input_output_num *)data = (rknn_input_output_num){1, ctx == 1 ? 3u : 2u};
+        *(rknn_input_output_num *)data = (rknn_input_output_num){1, n_out};
         return 0;
     }
     if (size != sizeof(rknn_tensor_attr))
@@ -412,37 +463,110 @@ int rknn_query(rknn_context ctx, rknn_query_cmd cmd, void *data, uint32_t size) 
         a->size_with_stride = a->size = a->n_elems * (a->type == RKNN_TENSOR_UINT8 ? 1 : 2);
         return 0;
     }
-    if (cmd != RKNN_QUERY_OUTPUT_ATTR || a->index >= (ctx == 1 ? 3u : 2u))
+    if (cmd != RKNN_QUERY_OUTPUT_ATTR || a->index >= n_out)
         return -1;
-    /* Use reordered outputs to exercise mapping by queried attributes. */
-    static const unsigned det_cols[] = {10, 2, 4};
-    a->n_dims = 3;
-    a->dims[0] = 1;
-    a->dims[1] = ctx == 1 ? 4200 : (a->index ? 468 : 1);
-    a->dims[2] = ctx == 1 ? det_cols[a->index] : (a->index ? 3 : 1);
-    a->n_elems = a->dims[1] * a->dims[2];
-    a->size = a->n_elems * sizeof(float);
-    a->type = RKNN_TENSOR_FLOAT32;
+    if (ctx == 1) {
+        /* Use reordered outputs to exercise mapping by queried attributes. */
+        static const unsigned det_cols[] = {10, 2, 4};
+        a->n_dims = 3;
+        a->dims[0] = 1;
+        a->dims[1] = 4200;
+        a->dims[2] = det_cols[a->index];
+        a->n_elems = a->dims[1] * a->dims[2];
+        a->size = a->n_elems * (uint32_t)sizeof(float);
+        a->type = RKNN_TENSOR_FLOAT32;
+        return 0;
+    }
+    if (mesh_kind == 0 || mesh_kind == 10 || mesh_kind == 13 || mesh_kind == 14) {
+        unsigned pts = (mesh_kind == 10 || mesh_kind == 13) ? 478u : 468u;
+        a->n_dims = 3;
+        a->dims[0] = 1;
+        a->dims[1] = a->index ? pts : 1;
+        a->dims[2] = a->index ? 3 : 1;
+        a->n_elems = a->dims[1] * a->dims[2];
+        a->size = a->n_elems * (uint32_t)sizeof(float);
+        a->type = RKNN_TENSOR_FLOAT32;
+        return 0;
+    }
+    if (mesh_kind == 1) {
+        if (a->index == 0) set_v2_attr(a, "Identity", 4, 1434);
+        else if (a->index == 1) set_v2_attr(a, "Identity_1", 4, 1);
+        else set_v2_attr(a, "Identity_2", 2, 1);
+    } else if (mesh_kind == 2) {
+        /* Reversed/permuted order: Identity_2 at 0, Identity at 1, Identity_1 at 2. */
+        if (a->index == 0) set_v2_attr(a, "Identity_2", 2, 1);
+        else if (a->index == 1) set_v2_attr(a, "Identity", 4, 1434);
+        else set_v2_attr(a, "Identity_1", 4, 1);
+    } else if (mesh_kind == 3) {
+        /* Stripped names, reversed scalars: disambiguate by n_dims (4 vs 2). */
+        if (a->index == 0) set_v2_attr(a, "", 2, 1);
+        else if (a->index == 1) set_v2_attr(a, "", 4, 1);
+        else set_v2_attr(a, "", 4, 1434);
+    } else if (mesh_kind == 4) {
+        /* Stripped names AND identical n_dims=4, reversed scalars: self_check swaps. */
+        if (a->index == 0) set_v2_attr(a, "", 4, 1);
+        else if (a->index == 1) set_v2_attr(a, "", 4, 1);
+        else set_v2_attr(a, "", 4, 1434);
+    } else if (mesh_kind == 11 || mesh_kind == 12) {
+        if (a->index == 0) set_v2_attr(a, "Identity", 4, 1404);
+        else if (a->index == 1) set_v2_attr(a, "Identity_1", 4, 1);
+        else set_v2_attr(a, "Identity_2", 2, 1);
+    } else if (mesh_kind == 15) {
+        /* Two landmarks + 1 scalar (malformed). */
+        if (a->index < 2) set_v2_attr(a, "Identity", 4, 1434);
+        else set_v2_attr(a, "Identity_1", 4, 1);
+    }
     return 0;
 }
 
 int rknn_inputs_set(rknn_context ctx, uint32_t count, rknn_input *input) {
-    unsigned side = ctx == 1 ? 320 : 192;
+    unsigned side = ctx == 1 ? 320 : mesh_side();
     if (!active[ctx] || count != 1 || input->index || !input->buf ||
         input->fmt != RKNN_TENSOR_NHWC || acquired[ctx])
         return -1;
     pass_through = input->pass_through;
     if (pass_through) {
-        uint16_t first = *(const uint16_t *)input->buf;
+        const uint16_t *fp = (const uint16_t *)input->buf;
         if (ctx != 2 || uint8_mesh || input->type != RKNN_TENSOR_FLOAT16 ||
-            input->size != side * side * 6 || first != 0x1c04)
+            input->size != side * side * 6)
             return -1;
+        if (!is_v2_valid()) {
+            if (fp[0] != 0x1c04)
+                return -1;
+        } else {
+            for (unsigned x = 0; x < 256; ++x)
+                captured_fp16_row[x] = fp[x * 3];
+            unsigned total = side * side * 3;
+            unsigned blank = 1;
+            for (unsigned i = 0; i < total; ++i) {
+                if (fp[i] != 0x3804u) { /* 128 / 255.0 in binary16 */
+                    blank = 0;
+                    break;
+                }
+            }
+            last_mesh_blank = blank;
+        }
         ++fp16_calls;
     } else if (input->type != RKNN_TENSOR_UINT8 || input->size != side * side * 3) {
         return -1;
+    } else if (ctx == 2 && is_v2_valid()) {
+        const uint8_t *u8 = (const uint8_t *)input->buf;
+        unsigned total = side * side * 3;
+        unsigned blank = 1;
+        for (unsigned i = 0; i < total; ++i) {
+            if (u8[i] != 128u) {
+                blank = 0;
+                break;
+            }
+        }
+        last_mesh_blank = blank;
     }
-    if (ctx == 2 && !pass_through)
-        crop_pixel = ((const uint8_t *)input->buf)[(66 * 192 + 54) * 3];
+    if (ctx == 2 && !pass_through) {
+        if (is_v2_valid())
+            crop_pixel = ((const uint8_t *)input->buf)[(86 * 256 + 70) * 3];
+        else
+            crop_pixel = ((const uint8_t *)input->buf)[(66 * 192 + 54) * 3];
+    }
     return 0;
 }
 
@@ -457,7 +581,8 @@ int rknn_run(rknn_context ctx, rknn_run_extend *ext) {
 }
 
 int rknn_outputs_get(rknn_context ctx, uint32_t count, rknn_output *out, rknn_output_extend *ext) {
-    if (ext || count != (ctx == 1 ? 3u : 2u) || acquired[ctx])
+    unsigned n_out = ctx == 1 ? 3u : mesh_n_output();
+    if (ext || count != n_out || acquired[ctx])
         return -1;
     for (unsigned i = 0; i < count; ++i)
         if (!out[i].want_float || out[i].index != i || out[i].is_prealloc)
@@ -492,7 +617,7 @@ int rknn_outputs_get(rknn_context ctx, uint32_t count, rknn_output *out, rknn_ou
         out[1].size = sizeof(conf);
         out[2].buf = loc;
         out[2].size = sizeof(loc);
-    } else {
+    } else if (!is_v2_valid()) {
         for (unsigned i = 0; i < 468; ++i) {
             points[i][0] = 48 + i % 47;
             points[i][1] = 60 + i % 73;
@@ -523,13 +648,67 @@ int rknn_outputs_get(rknn_context ctx, uint32_t count, rknn_output *out, rknn_ou
         out[0].size = sizeof(flag);
         out[1].buf = points;
         out[1].size = sizeof(points);
+    } else {
+        for (unsigned i = 0; i < 468; ++i) {
+            points_v2[i][0] = (float)(64 + i % 61);
+            points_v2[i][1] = (float)(80 + i % 97);
+            points_v2[i][2] = 0;
+        }
+        /* 10 extra iris landmarks (468..477) inside eye region. */
+        for (unsigned i = 468; i < 478; ++i) {
+            points_v2[i][0] = (float)(90 + (i - 468));
+            points_v2[i][1] = 110.0f;
+            points_v2[i][2] = 0;
+        }
+        if (custom_eyes) {
+            const unsigned eyes[] = {33, 133, 263, 362};
+            for (unsigned i = 0; i < 4; ++i) {
+                points_v2[eyes[i]][0] = eye_centers[i & 2] + (i & 1 ? 3 : -3);
+                points_v2[eyes[i]][1] = eye_centers[(i & 2) + 1];
+            }
+        }
+        if (use_custom_corners) {
+            const unsigned corner_ids[] = {362, 263, 133, 33, 6};
+            for (unsigned i = 0; i < 5; ++i) {
+                points_v2[corner_ids[i]][0] = custom_corners[i][0];
+                points_v2[corner_ids[i]][1] = custom_corners[i][1];
+            }
+        }
+        /* Identity_1 = -14.5 on blank 128-gray (or forced drop), +4.0 on face;
+         * Identity_2 = +1.0 trap scalar always. */
+        flag = (lose_next || last_mesh_blank) ? -14.5f : 4.0f;
+        aux_flag = 1.0f;
+        lose_next = 0;
+        if (bad_next) {
+            points_v2[477][2] = NAN;
+            bad_next = 0;
+        } else if (pass_through && fp16_mismatch) {
+            points_v2[477][0] += 0.5f;
+        } else if (pass_through && fp16_small_diff) {
+            points_v2[0][0] += 0.1f;
+        }
+        if (mesh_kind == 1) {
+            out[0].buf = points_v2; out[0].size = sizeof(points_v2);
+            out[1].buf = &flag;     out[1].size = sizeof(flag);
+            out[2].buf = &aux_flag; out[2].size = sizeof(aux_flag);
+        } else if (mesh_kind == 2) {
+            out[0].buf = &aux_flag; out[0].size = sizeof(aux_flag);
+            out[1].buf = points_v2; out[1].size = sizeof(points_v2);
+            out[2].buf = &flag;     out[2].size = sizeof(flag);
+        } else {
+            /* mesh_kind 3 & 4: aux at 0, flag at 1, landmarks at 2. */
+            out[0].buf = &aux_flag; out[0].size = sizeof(aux_flag);
+            out[1].buf = &flag;     out[1].size = sizeof(flag);
+            out[2].buf = points_v2; out[2].size = sizeof(points_v2);
+        }
     }
     acquired[ctx] = 1;
     return 0;
 }
 
 int rknn_outputs_release(rknn_context ctx, uint32_t count, rknn_output *out) {
-    if (!acquired[ctx] || !out || count != (ctx == 1 ? 3u : 2u))
+    unsigned n_out = ctx == 1 ? 3u : mesh_n_output();
+    if (!acquired[ctx] || !out || count != n_out)
         return -1;
     acquired[ctx] = 0;
     return 0;
@@ -559,6 +738,10 @@ def mock_runtime(tmp_path_factory):
     lib_api.mock_det_span.restype = None
     lib_api.mock_det_score.argtypes = [C.c_float]
     lib_api.mock_det_score.restype = None
+    lib_api.mock_active_count.argtypes = []
+    lib_api.mock_active_count.restype = C.c_uint
+    lib_api.mock_get_fp16_row.argtypes = [C.POINTER(C.c_uint16)]
+    lib_api.mock_get_fp16_row.restype = None
     det, mesh = path / "det.rknn", path / "mesh.rknn"
     det.write_bytes(b"D")
     mesh.write_bytes(b"M")
@@ -1234,3 +1417,261 @@ def test_sensor_tone_slot_isolates_flip_and_stride(pipeline):
     a6.seq = 6
     a6.timestamp = 200000 + 6 * 33333
     assert abs(float(preview_rgb(pipeline, a6).mean()) - dark_baseline) < 1.0
+
+
+def make_mesh_cfg(base_cfg, tmp_path, model_bytes, name="mesh_alt.rknn"):
+    mesh_path = tmp_path / name
+    mesh_path.write_bytes(model_bytes)
+    return Config(
+        base_cfg.det_model,
+        bytes(mesh_path),
+        base_cfg.library,
+        base_cfg.score,
+        base_cfg.nms,
+        base_cfg.flag,
+        True,
+        True,
+    )
+
+
+def mesh_target_roi_v2(values, eyes=None):
+    """Mesh-derived canonical ROI for the V2 mock's 468 face points on a 256x256 crop."""
+    idx = np.arange(468)
+    pts = np.column_stack((64 + idx % 61, 80 + idx % 97)).astype(float)
+    if eyes is not None:
+        fwd = forward_roi4(values, eyes, size=256).ravel()
+        for i, j in enumerate((33, 133, 263, 362)):
+            pts[j, 0] = fwd[i & 2] + (3 if i & 1 else -3)
+            pts[j, 1] = fwd[(i & 2) + 1]
+    u, v = inverse_roi4(values, pts[:, 0], pts[:, 1], size=256)
+    right = ((u[133] + u[33]) * .5, (v[133] + v[33]) * .5)
+    left = ((u[362] + u[263]) * .5, (v[362] + v[263]) * .5)
+    return face_roi_model(u.min(), v.min(), u.max(), v.max(), right, left)
+
+
+def check_mesh_landmarks_v2(result, roi, score):
+    assert result.face_ok
+    assert result.score == pytest.approx(score)
+    indices = np.asarray(FACE_INDICES)
+    x, y = inverse_roi(roi, 64 + indices % 61, 80 + indices % 97, 256)
+    np.testing.assert_allclose(np.array(result.points)[:15], np.column_stack((x, y)), atol=1e-6, rtol=0)
+    # Must reflect Identity_1 (+4.0 -> 0.9820), never Identity_2 (+1.0 -> 0.7311).
+    np.testing.assert_allclose(result.confidence[:15], 1 / (1 + np.exp(-4)), atol=1e-7, rtol=0)
+    assert result.confidence[15:] == [0] * 10
+    assert result.glare[:15] == [1] * 15
+    assert result.next_roi.valid
+    base = roi_values(roi)
+    expected = blend_roi_model(base, mesh_target_roi_v2(base), False)
+    np.testing.assert_allclose(roi_values(result.next_roi), expected, atol=2e-5)
+
+
+def test_v2_fp16_unit_lut_is_bit_exact_all_256(pipeline, mock_runtime, tmp_path):
+    mock, base_cfg = mock_runtime
+    cfg = make_mesh_cfg(base_cfg, tmp_path, b"2", "facemesh_v2.rknn")
+    mock.mock_mode(0)
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    try:
+        err = C.create_string_buffer(128)
+        mock.mock_reset()
+        assert ops.self_check(ctx, err, len(err)) == 0
+        assert err.value == b""
+        assert (mock.mock_det_calls(), mock.mock_mesh_calls(), mock.mock_fp16_calls()) == (1, 2, 1)
+
+        # Craft a 256x256 RGB image whose row 0 holds byte values 0..255 exactly.
+        # Unrotated ROI centered at (127.5, 127.5) with size 256 samples integer coords (x, y).
+        pixels = np.full((256, 256, 3), 160, dtype=np.uint8)
+        pixels[0, :, :] = np.arange(256, dtype=np.uint8)[:, None]
+        view = RGB(pixels.ctypes.data_as(U8), 256, 256, 867, 1)
+        roi = ROI(True, 127.5, 127.5, 256.0, 0.0)
+        result = Landmarks()
+        assert ops.rgb(ctx, view, roi, False, result, None) == 0
+        assert result.face_ok and not result.full
+        assert mock.mock_fp16_calls() == 2
+
+        captured = (C.c_uint16 * 256)()
+        mock.mock_get_fp16_row(captured)
+        actual = np.array(captured, dtype=np.uint16)
+        reference = np.float16(np.arange(256, dtype=np.float32) / 255.0).view(np.uint16)
+        assert int(actual[0]) == 0x0000
+        assert int(actual[255]) == 0x3C00
+        assert int(actual[128]) == 0x3804
+        np.testing.assert_array_equal(actual, reference)
+    finally:
+        ops.destroy(ctx)
+
+
+@pytest.mark.parametrize(
+    "variant,model_id",
+    [
+        ("std-names", b"2"),
+        ("reversed-names", b"R"),
+        ("anon-ndims", b"N"),
+        ("anon-ambig-swap", b"A"),
+    ],
+)
+@pytest.mark.parametrize("input_mode", ["rgb", "raw10-gray", "raw10-color"])
+def test_v2_auto_detect_disambiguation_and_pipeline(pipeline, mock_runtime, tmp_path, variant, model_id, input_mode):
+    mock, base_cfg = mock_runtime
+    cfg = make_mesh_cfg(base_cfg, tmp_path, model_id, f"facemesh_v2_{variant}.rknn")
+    raw_mode = input_mode != "rgb"
+    cfg.gray = input_mode != "raw10-color"
+    mock.mock_mode(0)
+    mock.mock_default_eyes()
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    try:
+        err = C.create_string_buffer(128)
+        mock.mock_reset()
+        assert ops.self_check(ctx, err, len(err)) == 0
+        assert err.value == b""
+        assert (mock.mock_det_calls(), mock.mock_mesh_calls(), mock.mock_fp16_calls()) == (1, 2, 1)
+        mock.mock_reset()
+
+        # Non-blank scene (160 != 128) yields Identity_1 = +4.0 (face) while Identity_2 = +1.0.
+        pixels = np.full((240, 320, 3), 160, dtype=np.uint8)
+        view = pack(pixels[:, :, 0], 2, 1) if raw_mode else RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 4)
+        detect = ops.raw if raw_mode else ops.rgb
+        result = Landmarks()
+        hint = ROI(True, 145.3, 127.8, 83.1, -0.58)
+
+        # Full detection -> 256x256 V2 mesh.
+        assert detect(ctx, view, hint, True, result, None) == 0
+        assert result.full and result.width == 320 and result.height == 240 and result.timestamp == 867
+        expected_roi = mock_detector_roi()
+        np.testing.assert_allclose(
+            roi_values(result.used_roi), roi_values(expected_roi), atol=2e-5, rtol=0,
+        )
+        check_mesh_landmarks_v2(result, result.used_roi, 0.97)
+        assert (mock.mock_det_calls(), mock.mock_mesh_calls(), mock.mock_fp16_calls()) == (1, 1, 1)
+
+        # ROI-skip tracking -> 256x256 V2 mesh without RetinaFace.
+        assert detect(ctx, view, hint, False, result, None) == 0
+        assert not result.full
+        check_mesh_landmarks_v2(result, hint, 1 / (1 + np.exp(-4)))
+        assert (mock.mock_det_calls(), mock.mock_mesh_calls(), mock.mock_fp16_calls()) == (1, 2, 2)
+
+        # Identity_1 drops to -14.5 while Identity_2 stays +1.0: MUST lose face and fall back to RetinaFace.
+        mock.mock_drop()
+        assert detect(ctx, view, hint, False, result, None) == 0
+        assert result.full
+        check_mesh_landmarks_v2(result, result.used_roi, 0.97)
+        assert (mock.mock_det_calls(), mock.mock_mesh_calls(), mock.mock_fp16_calls()) == (2, 4, 4)
+
+        # Blank 128-gray RGB image also triggers Identity_1 = -14.5 (never fooled by Identity_2 = +1.0).
+        if not raw_mode:
+            blank = np.full((240, 320, 3), 128, dtype=np.uint8)
+            blank_view = RGB(blank.ctypes.data_as(U8), 320, 240, 868, 5)
+            assert ops.rgb(ctx, blank_view, hint, False, result, None) == 0
+            assert result.full and not result.face_ok
+
+        # NaN in the 478th iris landmark (index 477) must be caught and rejected fail-closed.
+        mock.mock_nan()
+        assert detect(ctx, view, hint, False, result, None) == 0
+        assert not result.face_ok
+        assert not result.next_roi.valid
+        assert result.confidence[:] == [0] * 25
+    finally:
+        ops.destroy(ctx)
+
+
+@pytest.mark.parametrize("mock_mode,expect_fp16", [(0, True), (3, True), (1, False), (2, False)],
+                         ids=["v2-fp16-exact", "v2-fp16-within-tol", "v2-fp16-diff-fail", "v2-uint8-only"])
+def test_v2_fp16_self_check_modes(pipeline, mock_runtime, tmp_path, mock_mode, expect_fp16):
+    mock, base_cfg = mock_runtime
+    cfg = make_mesh_cfg(base_cfg, tmp_path, b"R", "facemesh_v2_modes.rknn")
+    mock.mock_mode(mock_mode)
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    try:
+        err = C.create_string_buffer(128)
+        mock.mock_reset()
+        assert ops.self_check(ctx, err, len(err)) == 0
+        if expect_fp16:
+            assert err.value == b""
+        else:
+            assert b"FP16 pass-through disabled" in err.value
+        mock.mock_reset()
+        pixels = np.full((240, 320, 3), 160, dtype=np.uint8)
+        view = RGB(pixels.ctypes.data_as(U8), 320, 240, 867, 1)
+        roi = ROI(True, 150.0, 120.0, 80.0, 0.1)
+        result = Landmarks()
+        assert ops.rgb(ctx, view, roi, False, result, None) == 0
+        assert result.face_ok and not result.full
+        assert mock.mock_fp16_calls() == (1 if expect_fp16 else 0)
+    finally:
+        mock.mock_mode(0)
+        ops.destroy(ctx)
+
+
+@pytest.mark.parametrize("angle", [-0.35, 0.0, 0.35])
+@pytest.mark.parametrize("raw_mode", [False, True], ids=["rgb", "raw10"])
+def test_v2_rotated_roi_crop_and_pixel_center_symmetry(pipeline, mock_runtime, tmp_path, angle, raw_mode):
+    mock, base_cfg = mock_runtime
+    cfg = make_mesh_cfg(base_cfg, tmp_path, b"2", "facemesh_v2_geom.rknn")
+    mock.mock_mode(2)
+    mock.mock_default_eyes()
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p()
+    assert ops.init(C.byref(ctx), C.byref(cfg)) == 0
+    try:
+        roi = ROI(True, 328.5, 241.5, 165.0, angle)
+        y, x = np.indices((480, 640))
+        mosaic = (70 + ((x // 2 + y // 2) % 2) * 75).astype(np.uint8)
+        pixels = np.repeat(mosaic[..., None], 3, axis=2)
+        view = pack(mosaic, 0) if raw_mode else RGB(pixels.ctypes.data_as(U8), 640, 480, 867, 4)
+        if raw_mode:
+            view.seq = 1
+        detect = ops.raw if raw_mode else ops.rgb
+        result = Landmarks()
+        assert detect(ctx, view, roi, False, result, None) == 0
+        native = np.array(result.points)[FACE_INDICES.index(6)]
+        assert result.face_ok and not result.full
+        np.testing.assert_allclose(forward_roi4(roi_values(roi), native, size=256), [70, 86], atol=1e-10)
+        image = preview_rgb(pipeline, view) if raw_mode else pixels
+        px, py = native / (2 if raw_mode else 1)
+        expected = bilinear_reference(image, np.asarray(px), np.asarray(py))[0]
+        assert abs(mock.mock_crop_pixel() - int(expected)) <= 1
+
+        # Verify pixel-center symmetry on 256x256 grid: (0,0)/(255,255) & center (127.5,127.5).
+        mock.mock_set_corners(0.0, 0.0, 255.0, 255.0, 0.0, 255.0, 255.0, 0.0, 127.5, 127.5)
+        sym = Landmarks()
+        assert detect(ctx, view, roi, False, sym, None) == 0
+        assert sym.face_ok and not sym.full
+        pts = np.array(sym.points)[:5]
+        np.testing.assert_allclose(pts[4], [roi.cx, roi.cy], atol=1e-9, rtol=0)
+        np.testing.assert_allclose((pts[0] + pts[1]) * 0.5, [roi.cx, roi.cy], atol=1e-9, rtol=0)
+        np.testing.assert_allclose((pts[2] + pts[3]) * 0.5, [roi.cx, roi.cy], atol=1e-9, rtol=0)
+        if angle == 0.0:
+            half_extent = (127.5 / 256.0) * roi.size
+            np.testing.assert_allclose(pts[0], [roi.cx - half_extent, roi.cy - half_extent], atol=1e-9)
+            np.testing.assert_allclose(pts[1], [roi.cx + half_extent, roi.cy + half_extent], atol=1e-9)
+    finally:
+        mock.mock_clear_corners()
+        mock.mock_mode(0)
+        ops.destroy(ctx)
+
+
+@pytest.mark.parametrize(
+    "label,bad_id",
+    [
+        ("256-with-2-outputs", b"X"),
+        ("192-with-3-outputs", b"Y"),
+        ("256-3out-468pts", b"Z"),
+        ("192-2out-478pts", b"W"),
+        ("128-unsupported-size", b"Q"),
+        ("256-3out-dup-landmarks", b"V"),
+    ],
+)
+def test_malformed_mesh_models_cleanly_rejected(pipeline, mock_runtime, tmp_path, label, bad_id):
+    mock, base_cfg = mock_runtime
+    cfg = make_mesh_cfg(base_cfg, tmp_path, bad_id, f"bad_{label}.rknn")
+    mock.mock_mode(0)
+    ops = pipeline.dv_rknn_detector_ops().contents
+    ctx = C.c_void_p(0xdeadbeef)
+    assert ops.init(C.byref(ctx), C.byref(cfg)) != 0
+    assert ctx.value is None
+    assert mock.mock_active_count() == 0

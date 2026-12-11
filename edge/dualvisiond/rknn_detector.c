@@ -68,7 +68,16 @@ typedef struct _rknn_init_extend rknn_init_extend;
 typedef struct _rknn_run_extend rknn_run_extend;
 typedef struct _rknn_output_extend rknn_output_extend;
 
-enum { DET_SIZE = 320, MESH_SIZE = 192, MESH_POINTS = 468, MESH_BYTES = MESH_SIZE * MESH_SIZE * 3 };
+enum {
+    DET_SIZE = 320,
+    MESH_V1_SIZE = 192,
+    MESH_V1_POINTS = 468,
+    MESH_V2_SIZE = 256,
+    MESH_V2_POINTS = 478,
+    MESH_MAX_SIZE = MESH_V2_SIZE,
+    MESH_MAX_POINTS = MESH_V2_POINTS,
+    MESH_MAX_BYTES = MESH_MAX_SIZE * MESH_MAX_SIZE * 3
+};
 
 typedef struct {
     rknn_context handle;
@@ -77,6 +86,10 @@ typedef struct {
     uint32_t elements[3];
     unsigned index[3]; /* Logical output slot -> runtime output index. */
     bool supports_fp16;
+    unsigned size;     /* Input side length (320 det; 192 V1 or 256 V2 mesh). */
+    unsigned points;   /* Landmark count (468 V1, 478 V2, 0 det). */
+    unsigned bytes;    /* Input RGB byte size (size * size * 3). */
+    bool unit_norm;    /* false: [-1, 1] (V1); true: [0, 1] (V2). */
 } model_t;
 
 typedef struct {
@@ -97,8 +110,8 @@ typedef struct {
     bool use_fp16;
     uint16_t lut[256];
     uint8_t det_rgb[DET_SIZE * DET_SIZE * 3];
-    uint8_t mesh_rgb[MESH_BYTES];
-    uint16_t mesh_fp16[MESH_BYTES];
+    uint8_t mesh_rgb[MESH_MAX_BYTES];
+    uint16_t mesh_fp16[MESH_MAX_BYTES];
 } detector_t;
 
 typedef struct {
@@ -109,8 +122,9 @@ typedef struct {
 } image_t;
 
 typedef struct {
-    float xyz[MESH_POINTS][3];
+    float xyz[MESH_MAX_POINTS][3];
     float logit;
+    float aux; /* V2 secondary scalar (Identity_2); ignored except blank self-check disambiguation. */
 } mesh_result_t;
 
 static double now_ms(void) {
@@ -175,19 +189,120 @@ static bool output_shape(const rknn_tensor_attr *a, unsigned rows, unsigned cols
            (count == 2 && dims[0] == rows && dims[1] == cols);
 }
 
-static bool query_model(detector_t *ctx, model_t *model, bool mesh) {
-    unsigned side = mesh ? MESH_SIZE : DET_SIZE;
-    unsigned rows = mesh ? MESH_POINTS : 4200;
-    unsigned columns[3] = {mesh ? 3u : 4u, 2, 10};
-    model->count = mesh ? 2 : 3;
+/* IEEE-754 binary16 LUT for FaceMesh V2 [0, 1] normalization: (float)i / 255.0f.
+ * Matches numpy.float16(np.arange(256, dtype=np.float32) / 255.0) bit-for-bit. */
+static void build_fp16_unit_lut(uint16_t lut[256]) {
+    lut[0] = 0x0000u;
+    lut[255] = 0x3c00u;
+    for (unsigned i = 1; i < 255; ++i) {
+        float v = (float)i / 255.0f;
+        uint32_t bits;
+        memcpy(&bits, &v, sizeof(bits));
+        uint32_t exp = (bits >> 23) & 0xffu;
+        uint32_t mant = bits & 0x7fffffu;
+        int h_exp = (int)exp - 127 + 15;
+        if (h_exp >= 31) {
+            lut[i] = 0x7c00u;
+        } else if (h_exp > 0) {
+            uint32_t h = ((uint32_t)h_exp << 10) | (mant >> 13);
+            uint32_t rem = mant & 0x1fffu;
+            if (rem > 0x1000u || (rem == 0x1000u && (h & 1u)))
+                ++h;
+            lut[i] = (uint16_t)h;
+        } else if (h_exp >= -10) {
+            uint32_t full_mant = mant | 0x800000u;
+            unsigned shift = (unsigned)(14 - h_exp);
+            uint32_t h = full_mant >> shift;
+            uint32_t half = 1u << (shift - 1u);
+            uint32_t rem = full_mant & ((1u << shift) - 1u);
+            if (rem > half || (rem == half && (h & 1u)))
+                ++h;
+            lut[i] = (uint16_t)h;
+        } else {
+            lut[i] = 0x0000u;
+        }
+    }
+}
 
+static void pick_v2_scalars(const rknn_tensor_attr scalars[2],
+                            const unsigned indices[2],
+                            unsigned *slot1_idx,
+                            unsigned *slot2_idx) {
+    bool id1_0 = strstr(scalars[0].name, "Identity_1") != NULL;
+    bool id1_1 = strstr(scalars[1].name, "Identity_1") != NULL;
+    bool id2_0 = strstr(scalars[0].name, "Identity_2") != NULL;
+    bool id2_1 = strstr(scalars[1].name, "Identity_2") != NULL;
+
+    if (id1_0 && !id1_1 && !id2_0) {
+        *slot1_idx = indices[0];
+        *slot2_idx = indices[1];
+        return;
+    }
+    if (id1_1 && !id1_0 && !id2_1) {
+        *slot1_idx = indices[1];
+        *slot2_idx = indices[0];
+        return;
+    }
+    if (id2_1 && !id2_0 && !id1_1) {
+        *slot1_idx = indices[0];
+        *slot2_idx = indices[1];
+        return;
+    }
+    if (id2_0 && !id2_1 && !id1_0) {
+        *slot1_idx = indices[1];
+        *slot2_idx = indices[0];
+        return;
+    }
+    if (scalars[0].n_dims == 4 && scalars[1].n_dims == 2) {
+        *slot1_idx = indices[0];
+        *slot2_idx = indices[1];
+        return;
+    }
+    if (scalars[1].n_dims == 4 && scalars[0].n_dims == 2) {
+        *slot1_idx = indices[1];
+        *slot2_idx = indices[0];
+        return;
+    }
+    /* Fallback when names and ranks are both ambiguous: preserve runtime order;
+     * self_check() verifies on the blank 128-gray image and swaps if inverted. */
+    *slot1_idx = indices[0];
+    *slot2_idx = indices[1];
+}
+
+static bool query_model(detector_t *ctx, model_t *model, bool mesh) {
     rknn_input_output_num io = {0};
     rknn_tensor_attr input = {0};
     if (ctx->api.query(model->handle, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)) != 0 ||
-        io.n_input != 1 || io.n_output != model->count ||
+        io.n_input != 1 ||
         ctx->api.query(model->handle, RKNN_QUERY_INPUT_ATTR, &input, sizeof(input)) != 0 ||
-        input.n_dims != 4 || input.dims[0] != 1 || input.n_elems != side * side * 3)
+        input.n_dims != 4 || input.dims[0] != 1)
         return false;
+
+    unsigned side = 0;
+    unsigned points = 0;
+    if (!mesh) {
+        if (io.n_output != 3 || input.n_elems != DET_SIZE * DET_SIZE * 3u)
+            return false;
+        side = DET_SIZE;
+        model->count = 3;
+        model->unit_norm = false;
+    } else if (io.n_output == 2 && input.n_elems == MESH_V1_SIZE * MESH_V1_SIZE * 3u) {
+        side = MESH_V1_SIZE;
+        points = MESH_V1_POINTS;
+        model->count = 2;
+        model->unit_norm = false;
+    } else if (io.n_output == 3 && input.n_elems == MESH_V2_SIZE * MESH_V2_SIZE * 3u) {
+        side = MESH_V2_SIZE;
+        points = MESH_V2_POINTS;
+        model->count = 3;
+        model->unit_norm = true;
+    } else {
+        return false;
+    }
+    model->size = side;
+    model->points = points;
+    model->bytes = side * side * 3u;
+
     bool nhwc = input.fmt == RKNN_TENSOR_NHWC && input.dims[1] == side &&
                 input.dims[2] == side && input.dims[3] == 3;
     bool nchw = input.fmt == RKNN_TENSOR_NCHW && input.dims[1] == 3 &&
@@ -197,25 +312,77 @@ static bool query_model(detector_t *ctx, model_t *model, bool mesh) {
     /* Pass-through has no layout or stride conversion. UINT8 can use the
      * runtime's conversion for models with a different native input layout. */
     model->supports_fp16 = mesh && nhwc && input.type == RKNN_TENSOR_FLOAT16 &&
-                          input.size == MESH_BYTES * 2 &&
-                          (!input.size_with_stride || input.size_with_stride == input.size);
+                           input.size == model->bytes * 2u &&
+                           (!input.size_with_stride || input.size_with_stride == input.size);
 
-    for (unsigned i = 0; i < model->count; ++i) {
+    if (!mesh) {
+        static const unsigned columns[3] = {4u, 2u, 10u};
+        for (unsigned i = 0; i < 3u; ++i) {
+            rknn_tensor_attr output = {.index = i};
+            if (ctx->api.query(model->handle, RKNN_QUERY_OUTPUT_ATTR, &output, sizeof(output)) != 0)
+                return false;
+            unsigned slot = 0;
+            for (; slot < 3u; ++slot)
+                if (output_shape(&output, 4200u, columns[slot]))
+                    break;
+            if (slot == 3u || model->elements[slot])
+                return false;
+            model->index[slot] = i;
+            model->elements[slot] = output.n_elems;
+        }
+        return true;
+    }
+
+    if (model->count == 2u) {
+        for (unsigned i = 0; i < 2u; ++i) {
+            rknn_tensor_attr output = {.index = i};
+            if (ctx->api.query(model->handle, RKNN_QUERY_OUTPUT_ATTR, &output, sizeof(output)) != 0)
+                return false;
+            unsigned slot = 2u;
+            if (output_shape(&output, points, 3u))
+                slot = 0u;
+            else if (output_shape(&output, 1u, 1u))
+                slot = 1u;
+            if (slot == 2u || model->elements[slot])
+                return false;
+            model->index[slot] = i;
+            model->elements[slot] = output.n_elems;
+        }
+        return true;
+    }
+
+    /* FaceMesh V2 (3 outputs): 1 landmarks tensor (478x3) + 2 scalar tensors
+     * (Identity_1 face presence logit [1,1,1,1] and Identity_2 auxiliary [1,1]). */
+    bool found_landmarks = false;
+    unsigned scalar_count = 0;
+    rknn_tensor_attr scalars[2];
+    unsigned scalar_indices[2] = {0, 0};
+    for (unsigned i = 0; i < 3u; ++i) {
         rknn_tensor_attr output = {.index = i};
         if (ctx->api.query(model->handle, RKNN_QUERY_OUTPUT_ATTR, &output, sizeof(output)) != 0)
             return false;
-        unsigned slot = 0;
-        for (; slot < model->count; ++slot) {
-            unsigned r = mesh && slot == 1 ? 1 : rows;
-            unsigned c = mesh && slot == 1 ? 1 : columns[slot];
-            if (output_shape(&output, r, c))
-                break;
-        }
-        if (slot == model->count || model->elements[slot])
+        output.name[sizeof(output.name) - 1] = '\0';
+        if (output_shape(&output, points, 3u)) {
+            if (found_landmarks)
+                return false;
+            found_landmarks = true;
+            model->index[0] = i;
+            model->elements[0] = output.n_elems;
+        } else if (output_shape(&output, 1u, 1u)) {
+            if (scalar_count >= 2u)
+                return false;
+            scalars[scalar_count] = output;
+            scalar_indices[scalar_count] = i;
+            ++scalar_count;
+        } else {
             return false;
-        model->index[slot] = i;
-        model->elements[slot] = output.n_elems;
+        }
     }
+    if (!found_landmarks || scalar_count != 2u)
+        return false;
+    pick_v2_scalars(scalars, scalar_indices, &model->index[1], &model->index[2]);
+    model->elements[1] = 1u;
+    model->elements[2] = 1u;
     return true;
 }
 
@@ -254,7 +421,14 @@ static int detector_init(void **opaque, const dv_detector_cfg_t *cfg) {
         detector_destroy(ctx);
         return -1;
     }
-    dv_raw10_build_fp16_norm_lut(ctx->lut);
+    if (ctx->mesh.unit_norm)
+        build_fp16_unit_lut(ctx->lut);
+    else
+        dv_raw10_build_fp16_norm_lut(ctx->lut);
+    fprintf(stderr, "RKNN: loaded FaceMesh %s (%ux%u, %u pts, %u outputs, fp16=%s)\n",
+            ctx->mesh.unit_norm ? "V2" : "V1", ctx->mesh.size, ctx->mesh.size,
+            ctx->mesh.points, (unsigned)ctx->mesh.count,
+            ctx->mesh.supports_fp16 ? "supported" : "no");
     *opaque = ctx;
     return 0;
 }
@@ -287,19 +461,24 @@ invalid:
 
 static int run_mesh(detector_t *ctx, bool fp16, mesh_result_t *result) {
     void *data = ctx->mesh_rgb;
-    unsigned bytes = sizeof(ctx->mesh_rgb);
+    unsigned bytes = ctx->mesh.bytes;
     if (fp16) {
-        for (unsigned i = 0; i < MESH_BYTES; ++i)
+        for (unsigned i = 0; i < ctx->mesh.bytes; ++i)
             ctx->mesh_fp16[i] = ctx->lut[ctx->mesh_rgb[i]];
         data = ctx->mesh_fp16;
-        bytes = sizeof(ctx->mesh_fp16);
+        bytes = ctx->mesh.bytes * 2u;
     }
     rknn_output out[3];
     int rc = inference(ctx, &ctx->mesh, data, bytes, fp16, out);
     if (rc)
         return rc;
-    memcpy(result->xyz, out[ctx->mesh.index[0]].buf, sizeof(result->xyz));
+    memcpy(result->xyz, out[ctx->mesh.index[0]].buf,
+           (size_t)ctx->mesh.points * 3u * sizeof(float));
     memcpy(&result->logit, out[ctx->mesh.index[1]].buf, sizeof(result->logit));
+    if (ctx->mesh.count >= 3u)
+        memcpy(&result->aux, out[ctx->mesh.index[2]].buf, sizeof(result->aux));
+    else
+        result->aux = 0.0f;
     return ctx->api.outputs_release(ctx->mesh.handle, ctx->mesh.count, out) == 0 ? 0 : -1;
 }
 
@@ -319,11 +498,30 @@ static int self_check(void *opaque, char *err, size_t cap) {
         message = "RetinaFace self-check failed";
         goto done;
     }
-    memset(ctx->mesh_rgb, 128, sizeof(ctx->mesh_rgb));
+    memset(ctx->mesh_rgb, 128, ctx->mesh.bytes);
     mesh_result_t baseline, candidate;
     if (run_mesh(ctx, false, &baseline) != 0) {
         message = "FaceMesh UINT8 self-check failed";
         goto done;
+    }
+    /* V2 blank-gray sanity disambiguation: on a blank 128-gray image, Identity_1
+     * (face presence logit) is strongly negative (~-14.5) while Identity_2 is ~1.0.
+     * If an ambiguous model mapped them in reverse order, swap slots 1 and 2. */
+    if (ctx->mesh.count == 3u && baseline.logit > 0.0f && baseline.aux < -2.0f) {
+        unsigned tmp_idx = ctx->mesh.index[1];
+        ctx->mesh.index[1] = ctx->mesh.index[2];
+        ctx->mesh.index[2] = tmp_idx;
+        uint32_t tmp_elems = ctx->mesh.elements[1];
+        ctx->mesh.elements[1] = ctx->mesh.elements[2];
+        ctx->mesh.elements[2] = tmp_elems;
+        float tmp_val = baseline.logit;
+        baseline.logit = baseline.aux;
+        baseline.aux = tmp_val;
+        fprintf(stderr,
+                "RKNN: swapped FaceMesh V2 scalar outputs on blank self-check "
+                "(slot1=output[%u] logit=%.3f, slot2=output[%u] aux=%.3f)\n",
+                ctx->mesh.index[1], (double)baseline.logit,
+                ctx->mesh.index[2], (double)baseline.aux);
     }
     rc = 0;
     if (ctx->cfg.use_fp16_pass_through) {
@@ -333,10 +531,13 @@ static int self_check(void *opaque, char *err, size_t cap) {
             message = "FaceMesh FP16 pass-through disabled: self-check inference failed";
         } else {
             float diff = fabsf(candidate.logit - baseline.logit);
-            for (int i = 0; i < MESH_POINTS; ++i)
+            for (unsigned i = 0; i < ctx->mesh.points; ++i)
                 for (int j = 0; j < 3; ++j)
                     diff = fmaxf(diff, fabsf(candidate.xyz[i][j] - baseline.xyz[i][j]));
-            ctx->use_fp16 = diff < 1e-3f;
+            /* V1 uses [-1, 1] norm with strict 1e-3f parity; V2 outputs 0..256px
+             * coords with [0, 1] norm where 0.25f px is < 0.001 normalized. */
+            float max_diff = ctx->mesh.unit_norm ? 0.25f : 1e-3f;
+            ctx->use_fp16 = diff < max_diff;
             if (!ctx->use_fp16)
                 message = "FaceMesh FP16 pass-through disabled: UINT8 comparison failed";
         }
@@ -474,10 +675,10 @@ static dv_roi_box_t blend_roi(const dv_roi_box_t *base, dv_roi_box_t next, bool 
     return next;
 }
 
-static void inverse_roi(const dv_roi_box_t *roi, double cs, double sn,
+static void inverse_roi(const dv_roi_box_t *roi, int mesh_size, double cs, double sn,
                         double x, double y, double *u, double *v) {
-    x = ((x + 0.5) / MESH_SIZE - 0.5) * roi->size;
-    y = ((y + 0.5) / MESH_SIZE - 0.5) * roi->size;
+    x = ((x + 0.5) / (double)mesh_size - 0.5) * roi->size;
+    y = ((y + 0.5) / (double)mesh_size - 0.5) * roi->size;
     *u = roi->cx + x * cs - y * sn;
     *v = roi->cy + x * sn + y * cs;
 }
@@ -486,16 +687,18 @@ enum { MESH_OK, MESH_LOST, MESH_INVALID };
 
 static int detect_mesh(detector_t *ctx, const image_t *im, const dv_roi_box_t *roi,
                        float score, bool stabilize, dv_view_landmarks_t *out, dv_detect_timing_t *timing) {
+    int mesh_size = (int)ctx->mesh.size;
     double start = now_ms(), cs = cos(roi->angle_rad), sn = sin(roi->angle_rad);
     if (im->raw) {
-        if (dv_raw10_extract_roi_rgb(im->raw, roi, MESH_SIZE, ctx->mesh_rgb) != 0)
+        if (dv_raw10_extract_roi_rgb(im->raw, roi, mesh_size, ctx->mesh_rgb) != 0)
             return -1;
     } else {
-        for (int y = 0; y < MESH_SIZE; ++y) {
-            for (int x = 0; x < MESH_SIZE; ++x) {
+        for (int y = 0; y < mesh_size; ++y) {
+            for (int x = 0; x < mesh_size; ++x) {
                 double u, v;
-                inverse_roi(roi, cs, sn, x, y, &u, &v);
-                sample_rgb(im->rgb, u, v, false, ctx->mesh_rgb + (y * MESH_SIZE + x) * 3);
+                inverse_roi(roi, mesh_size, cs, sn, x, y, &u, &v);
+                sample_rgb(im->rgb, u, v, false,
+                           ctx->mesh_rgb + ((size_t)y * (size_t)mesh_size + (size_t)x) * 3u);
             }
         }
     }
@@ -515,10 +718,15 @@ static int detect_mesh(detector_t *ctx, const image_t *im, const dv_roi_box_t *r
     if (flag < ctx->cfg.mesh_flag_thresh)
         return MESH_LOST;
 
-    double uv[MESH_POINTS][2];
+    /* Both V1 (192x192, 468 pts) and V2 (256x256, 478 pts; verified on RV1126B
+     * simulator) output landmark coordinates directly in ROI pixel space (0..size),
+     * not normalized [0, 1]. Unproject the 468 canonical face-mesh points (0..467);
+     * V2's extra 10 iris points (468..477) lie inside the eyes and are not needed
+     * for FACE_INDICES or the outer face bounding box. */
+    double uv[MESH_V1_POINTS][2];
     double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
-    for (int i = 0; i < MESH_POINTS; ++i) {
-        inverse_roi(roi, cs, sn, mesh.xyz[i][0], mesh.xyz[i][1], &uv[i][0], &uv[i][1]);
+    for (int i = 0; i < MESH_V1_POINTS; ++i) {
+        inverse_roi(roi, mesh_size, cs, sn, mesh.xyz[i][0], mesh.xyz[i][1], &uv[i][0], &uv[i][1]);
         x0 = fmin(x0, uv[i][0]);
         x1 = fmax(x1, uv[i][0]);
         y0 = fmin(y0, uv[i][1]);
