@@ -93,6 +93,39 @@ static const char *dv_state_str(int state) {
     }
 }
 
+static void dv_send_safe_hold(dv_stm32_uart_t *uart, uint32_t seq, uint64_t now_us, bool park) {
+    if (!uart) {
+        return;
+    }
+    gb01_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.seq = seq;
+    f.timestamp_ms = (uint32_t)(now_us / UINT64_C(1000));
+    f.flags = (uint8_t)(GB01_FLAG_HOLD | (park ? GB01_FLAG_PARK : 0u));
+    f.watchdog_ms = 60u;
+    uint8_t wire[GB01_FRAME_BYTES];
+    gb01_encode(&f, wire);
+    (void)dv_stm32_send_gb01(uart, wire);
+}
+
+static void dv_publish_fault_status(dv_http_server_t *http, uint64_t seq, uint64_t now_us,
+                                    uint8_t target_id, uint32_t reason_mask,
+                                    const char *det_name) {
+    dv_status_snapshot_t fault;
+    memset(&fault, 0, sizeof(fault));
+    fault.seq = seq;
+    fault.timestamp_us = now_us;
+    fault.track_state = DV_STATE_SEARCHING;
+    fault.target_id = target_id;
+    fault.nir25.frame_id = (uint32_t)seq;
+    fault.nir25.target_id = target_id;
+    fault.nir25.safety.cutoff_laser = true;
+    fault.nir25.safety.cutoff_reasons = reason_mask;
+    fault.gimbal_flags = GB01_FLAG_HOLD;
+    dv_copy_str(fault.detector_name, sizeof(fault.detector_name), det_name ? det_name : "rknn");
+    dv_http_publish_status(http, &fault);
+}
+
 static void dv_fill_mock_landmarks(dv_view_landmarks_t *lm,
                                    int w, int h, double phase,
                                    double shift_x, bool used_det,
@@ -308,8 +341,8 @@ int main(int argc, char **argv) {
     dv_copy_str(cam0_cfg.subdev, sizeof(cam0_cfg.subdev), "/dev/v4l-subdev10");
     cam0_cfg.bayer_phase = -1;
     cam0_cfg.flip_180 = 0;
-    cam0_cfg.exposure = 1200;
-    cam0_cfg.gain = 256;
+    cam0_cfg.exposure = 1600;
+    cam0_cfg.gain = 512;
     cam0_cfg.vertical_blanking = 0;
 
     dv_copy_str(cam1_cfg.video_dev, sizeof(cam1_cfg.video_dev), "/dev/video12");
@@ -334,7 +367,7 @@ int main(int argc, char **argv) {
 
     dv_copy_str(trk_cfg.calib_dvsc_path, sizeof(trk_cfg.calib_dvsc_path),
                 "/userdata/dualvision/stereo.dvsc");
-    dv_copy_str(trk_cfg.profile_name, sizeof(trk_cfg.profile_name), "default");
+    trk_cfg.profile_name[0] = '\0';
     trk_cfg.max_epipolar_px = 5.0;
     trk_cfg.min_ray_angle_deg = 1.5;
     trk_cfg.min_confidence = 0.35;
@@ -342,7 +375,7 @@ int main(int argc, char **argv) {
     trk_cfg.max_frame_age_ms = 80.0;
     trk_cfg.spot_reff_mm = NIR25_DEFAULT_SPOT_REFF_MM;
     trk_cfg.post_eval_delay_s = 0.035;
-    trk_cfg.live_rmse_limit_px = 8.0;
+    trk_cfg.live_rmse_limit_px = 15.0;
     trk_cfg.initial_target_id = NIR25_TARGET_NONE;
     trk_cfg.beam_verified = false;
     trk_cfg.det_refresh_hz = 2.0;
@@ -468,6 +501,7 @@ int main(int argc, char **argv) {
     uint8_t *preview0 = (uint8_t *)malloc((size_t)DV_PREVIEW_W * (size_t)DV_PREVIEW_H * 3u);
     uint8_t *preview1 = (uint8_t *)malloc((size_t)DV_PREVIEW_W * (size_t)DV_PREVIEW_H * 3u);
     int exit_code = 0;
+    uint64_t frame_count = 0;
 
     if (!preview0 || !preview1) {
         fprintf(stderr, "[dualvisiond] out of memory allocating preview buffers\n");
@@ -516,10 +550,15 @@ int main(int argc, char **argv) {
     }
 
     if (uart_path[0] != '\0') {
-        uart = dv_stm32_open(uart_path, uart_baud);
-        if (!uart) {
-            fprintf(stderr, "[dualvisiond] warn: failed to open STM32 UART %s @ %d; continuing without UART\n",
-                    uart_path, uart_baud);
+        if (mock_mode && strncmp(uart_path, "/dev/tty", 8) == 0) {
+            fprintf(stderr, "[dualvisiond] safety: refusing real hardware UART %s in --mock-mode\n",
+                    uart_path);
+        } else {
+            uart = dv_stm32_open(uart_path, uart_baud);
+            if (!uart) {
+                fprintf(stderr, "[dualvisiond] warn: failed to open STM32 UART %s @ %d; continuing without UART\n",
+                        uart_path, uart_baud);
+            }
         }
     }
 
@@ -545,7 +584,6 @@ int main(int argc, char **argv) {
     printf("============================================================\n");
     fflush(stdout);
 
-    uint64_t frame_count = 0;
     uint64_t last_loop_us = dv_now_us();
     uint64_t last_log_us = last_loop_us;
     uint64_t win_frames = 0;
@@ -617,7 +655,11 @@ int main(int argc, char **argv) {
 
             if (uart && have_gb01) {
                 uint64_t t_g0 = dv_now_us();
-                (void)dv_stm32_send_gb01(uart, gb01_frame);
+                int tx_rc = g_stop ? -1 : dv_stm32_send_gb01(uart, gb01_frame);
+                if (tx_rc != 0) {
+                    dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), t_g0, g_stop != 0);
+                    snap.gimbal_flags = (uint8_t)((snap.gimbal_flags & ~GB01_FLAG_LASER_ENABLE) | GB01_FLAG_HOLD);
+                }
                 snap.timing.gimbal_ms = (double)(dv_now_us() - t_g0) / 1000.0;
             }
 
@@ -634,10 +676,20 @@ int main(int argc, char **argv) {
             memset(&pair, 0, sizeof(pair));
             int pr = dv_stereo_poll_pair(stereo, 100, &pair);
             if (pr == 0) {
+                uint64_t t_to = dv_now_us();
+                dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), t_to, false);
+                dv_publish_fault_status(http, frame_count + 1u, t_to, active_target_id,
+                                        NIR25_CUTOFF_INVALID_TIMESTAMP,
+                                        det_ops ? det_ops->name : "rknn");
                 continue;
             }
             if (pr < 0) {
+                uint64_t t_err = dv_now_us();
                 fprintf(stderr, "[dualvisiond] fatal V4L2 poll error; stopping\n");
+                dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), t_err, true);
+                dv_publish_fault_status(http, frame_count + 1u, t_err, active_target_id,
+                                        NIR25_CUTOFF_INVALID_INPUT,
+                                        det_ops ? det_ops->name : "rknn");
                 exit_code = 7;
                 break;
             }
@@ -656,12 +708,24 @@ int main(int argc, char **argv) {
             memset(&dt1, 0, sizeof(dt1));
 
             uint64_t t_c0_start = dv_now_us();
-            (void)det_ops->detect_raw10(det_ctx, &pair.cam0, &hint0, force0, &lm0, &dt0);
+            int rc0 = det_ops->detect_raw10(det_ctx, &pair.cam0, &hint0, force0, &lm0, &dt0);
+            if (rc0 != 0) {
+                memset(&lm0, 0, sizeof(lm0));
+                lm0.image_w = pair.cam0.width;
+                lm0.image_h = pair.cam0.height;
+                lm0.timestamp_us = pair.cam0.timestamp_us;
+            }
             uint64_t t_c0_end = dv_now_us();
             timing.cam0_infer_ms = (double)(t_c0_end - t_c0_start) / 1000.0;
 
             uint64_t t_c1_start = t_c0_end;
-            (void)det_ops->detect_raw10(det_ctx, &pair.cam1, &hint1, force1, &lm1, &dt1);
+            int rc1 = det_ops->detect_raw10(det_ctx, &pair.cam1, &hint1, force1, &lm1, &dt1);
+            if (rc1 != 0) {
+                memset(&lm1, 0, sizeof(lm1));
+                lm1.image_w = pair.cam1.width;
+                lm1.image_h = pair.cam1.height;
+                lm1.timestamp_us = pair.cam1.timestamp_us;
+            }
             uint64_t t_c1_end = dv_now_us();
             timing.cam1_infer_ms = (double)(t_c1_end - t_c1_start) / 1000.0;
             last_dt0 = dt0;
@@ -671,12 +735,23 @@ int main(int argc, char **argv) {
             dv_tracker_step(tracker, &lm0, &lm1, t_n25_start, pair.sync_delta_ms,
                             det_ops->name ? det_ops->name : "rknn",
                             &timing, &snap, gb01_frame);
+            if (rc0 != 0 || rc1 != 0 || g_stop) {
+                snap.nir25.safety.cutoff_laser = true;
+                snap.nir25.safety.cutoff_reasons |= NIR25_CUTOFF_INVALID_INPUT;
+                snap.gimbal_flags = (uint8_t)((snap.gimbal_flags & ~GB01_FLAG_LASER_ENABLE) | GB01_FLAG_HOLD);
+            }
             uint64_t t_n25_end = dv_now_us();
             snap.timing.nir25_ms = (double)(t_n25_end - t_n25_start) / 1000.0;
 
             if (uart) {
                 uint64_t t_g0 = dv_now_us();
-                (void)dv_stm32_send_gb01(uart, gb01_frame);
+                if (g_stop || rc0 != 0 || rc1 != 0) {
+                    dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), t_g0, g_stop != 0);
+                } else if (dv_stm32_send_gb01(uart, gb01_frame) != 0) {
+                    fprintf(stderr, "[dualvisiond] warn: STM32 UART send failed\n");
+                    snap.nir25.safety.cutoff_laser = true;
+                    snap.gimbal_flags = (uint8_t)((snap.gimbal_flags & ~GB01_FLAG_LASER_ENABLE) | GB01_FLAG_HOLD);
+                }
                 snap.timing.gimbal_ms = (double)(dv_now_us() - t_g0) / 1000.0;
             }
 
@@ -729,6 +804,7 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
+    dv_send_safe_hold(uart, (uint32_t)(frame_count + 1u), dv_now_us(), true);
     dv_http_stop(http);
     dv_stm32_close(uart);
     dv_tracker_destroy(tracker);

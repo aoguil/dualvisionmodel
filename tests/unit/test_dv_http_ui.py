@@ -672,6 +672,7 @@ void dv_stm32_close(dv_stm32_uart_t *u) { (void)u; }
         str(DV_DIR / "main.c"),
         str(DV_DIR / "http_server.c"),
         str(DV_DIR / "v4l2_stereo.c"),
+        str(ROOT / "edge" / "gimbal" / "gb01.c"),
         str(stubs_c),
         "-lm",
         "-o",
