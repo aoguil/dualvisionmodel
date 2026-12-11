@@ -514,6 +514,11 @@ int main(int argc, char **argv) {
     dv_http_server_t *http = NULL;
     uint8_t *preview0 = (uint8_t *)malloc((size_t)DV_PREVIEW_W * (size_t)DV_PREVIEW_H * 3u);
     uint8_t *preview1 = (uint8_t *)malloc((size_t)DV_PREVIEW_W * (size_t)DV_PREVIEW_H * 3u);
+    nir25_calibration_t dvsc_cal;
+    memset(&dvsc_cal, 0, sizeof(dvsc_cal));
+    bool have_dvsc_cal = false;
+    bool checked_live_dims = false;
+    double last_age_ms = 0.0;
     int exit_code = 0;
     uint64_t frame_count = 0;
     uint64_t status_seq = 0;
@@ -594,15 +599,26 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
+    if (!mock_mode && trk_cfg.calib_dvsc_path[0]) {
+        have_dvsc_cal = nir25_calibration_load(trk_cfg.calib_dvsc_path, &dvsc_cal);
+    }
+
     printf("============================================================\n");
     printf(" dualvisiond (RV1126B Standalone C99 Daemon)\n");
     printf(" mode    : %s\n", mock_mode ? "MOCK (30fps synthetic)" : "HARDWARE (V4L2 + RKNN)");
-    printf(" cam0    : %s (subdev=%s flip=%d exp=%d gain=%d)\n",
-           cam0_cfg.video_dev, cam0_cfg.subdev, cam0_cfg.flip_180, cam0_cfg.exposure, cam0_cfg.gain);
+    printf(" cam0    : %s (subdev=%s flip=%d exp=%d gain=%d vblank=%d)\n",
+           cam0_cfg.video_dev, cam0_cfg.subdev, cam0_cfg.flip_180, cam0_cfg.exposure,
+           cam0_cfg.gain, cam0_cfg.vertical_blanking);
     printf(" cam1    : %s (subdev=%s flip=%d exp=%d gain=%d vblank=%d)\n",
            cam1_cfg.video_dev, cam1_cfg.subdev, cam1_cfg.flip_180, cam1_cfg.exposure,
            cam1_cfg.gain, cam1_cfg.vertical_blanking);
-    printf(" calib   : %s (tracker=%s)\n", trk_cfg.calib_dvsc_path, tracker ? "ready" : "mock-fallback");
+    if (have_dvsc_cal) {
+        printf(" calib   : %s (tracker=%s, dvsc=%ux%u/%ux%u crc=0x%08x)\n",
+               trk_cfg.calib_dvsc_path, tracker ? "ready" : "mock-fallback",
+               dvsc_cal.w0, dvsc_cal.h0, dvsc_cal.w1, dvsc_cal.h1, dvsc_cal.crc32);
+    } else {
+        printf(" calib   : %s (tracker=%s)\n", trk_cfg.calib_dvsc_path, tracker ? "ready" : "mock-fallback");
+    }
     printf(" uart    : %s\n", uart ? uart_path : "disabled");
     printf(" thin-ui : http://%s:%d/\n", http_cfg.bind_host, dv_http_bound_port(http));
     printf("============================================================\n");
@@ -758,6 +774,25 @@ int main(int argc, char **argv) {
             uint64_t t_cap_end = dv_now_us();
             timing.capture_ms = (double)(t_cap_end - t_loop_start) / 1000.0;
 
+            if (!checked_live_dims) {
+                checked_live_dims = true;
+                printf("[dualvisiond] live capture dims: cam0=%dx%d cam1=%dx%d\n",
+                       pair.cam0.width, pair.cam0.height, pair.cam1.width, pair.cam1.height);
+                fflush(stdout);
+                if (have_dvsc_cal &&
+                    ((uint32_t)pair.cam0.width != dvsc_cal.w0 ||
+                     (uint32_t)pair.cam0.height != dvsc_cal.h0 ||
+                     (uint32_t)pair.cam1.width != dvsc_cal.w1 ||
+                     (uint32_t)pair.cam1.height != dvsc_cal.h1)) {
+                    fprintf(stderr,
+                            "[dualvisiond] FATAL: calibration dims (%ux%u / %ux%u) != live V4L2 (%dx%d / %dx%d)\n",
+                            dvsc_cal.w0, dvsc_cal.h0, dvsc_cal.w1, dvsc_cal.h1,
+                            pair.cam0.width, pair.cam0.height, pair.cam1.width, pair.cam1.height);
+                    exit_code = 8;
+                    break;
+                }
+            }
+
             dv_roi_box_t hint0, hint1;
             bool force0 = false, force1 = false;
             dv_tracker_next_hints(tracker, t_cap_end, &hint0, &force0, &hint1, &force1);
@@ -842,6 +877,7 @@ int main(int argc, char **argv) {
                 pair_oldest = t_cap_end;
             }
             last_pair_us = pair_oldest;
+            last_age_ms = (t_done >= pair_oldest) ? ((double)(t_done - pair_oldest) / 1000.0) : 0.0;
             last_snap = snap;
             has_last_snap = true;
             last_cutoff = snap.nir25.safety.cutoff_laser || (rc0 != 0) || (rc1 != 0) || g_stop;
@@ -875,13 +911,20 @@ int main(int argc, char **argv) {
             double det_skip_pct = win_frames ? (100.0 * (double)win_det_skips / (double)win_frames) : 0.0;
             double rmse = (snap.nir25.safety.reproj_valid && isfinite(snap.nir25.safety.reproj_rmse_px))
                           ? snap.nir25.safety.reproj_rmse_px : -1.0;
-            printf("[dualvisiond] seq=%" PRIu64 " fps=%.1f sync_ms=%.2f state=%s rmse=%.2f cutoff=%s "
-                   "cam0_ms=%.2f(r=%.1f,d=%.1f,m=%.1f) cam1_ms=%.2f(r=%.1f,d=%.1f,m=%.1f) nir25_ms=%.2f det_skip=%.0f%%\n",
-                   snap.seq, snap.fps, snap.sync_delta_ms, dv_state_str(snap.track_state),
+            dv_stereo_stats_t st;
+            memset(&st, 0, sizeof(st));
+            if (stereo) {
+                dv_stereo_get_stats(stereo, &st);
+            }
+            printf("[dualvisiond] seq=%" PRIu64 " fps=%.1f sync_ms=%.2f age_ms=%.1f state=%s rmse=%.2f cutoff=%s "
+                   "cam0_ms=%.2f(r=%.1f,d=%.1f,m=%.1f) cam1_ms=%.2f(r=%.1f,d=%.1f,m=%.1f) nir25_ms=%.2f det_skip=%.0f%% "
+                   "pairs=%" PRIu64 " drops=%" PRIu64 " to=%" PRIu64 "\n",
+                   snap.seq, snap.fps, snap.sync_delta_ms, last_age_ms, dv_state_str(snap.track_state),
                    rmse, snap.nir25.safety.cutoff_laser ? "YES" : "NO",
                    snap.timing.cam0_infer_ms, last_dt0.raw_to_roi_ms, last_dt0.det_ms, last_dt0.mesh_ms,
                    snap.timing.cam1_infer_ms, last_dt1.raw_to_roi_ms, last_dt1.det_ms, last_dt1.mesh_ms,
-                   snap.timing.nir25_ms, det_skip_pct);
+                   snap.timing.nir25_ms, det_skip_pct,
+                   st.pairs_emitted, st.sync_drops, st.poll_timeouts);
             fflush(stdout);
             last_log_us = now_us;
             win_frames = 0;

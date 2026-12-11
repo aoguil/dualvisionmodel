@@ -652,10 +652,14 @@ def test_thin_ui_atomic_double_buffering_layout_and_raf(http_harness):
     assert status == 200
     html = body.decode("utf-8")
 
-    # Anti-clip right sidebar layout invariants
+    # Anti-clip right sidebar & anti-reflow two-row stage-bar layout invariants
     assert "minmax(0,1fr) 368px" in html
     assert "overflow-x:hidden" in html
     assert "min-width:0" in html
+    assert ".stage-bar{display:flex;flex-direction:column;" in html
+    assert ".stage-left{display:flex;flex-wrap:nowrap;" in html
+    assert ".pill.pose{min-width:184px;" in html
+    assert 'id="badge-pose" class="pill pose"' in html
 
     scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.DOTALL | re.IGNORECASE)
     assert len(scripts) == 1
@@ -995,6 +999,9 @@ int dv_stm32_send_gb01(dv_stm32_uart_t *u, const uint8_t f[GB01_FRAME_BYTES]) {
     (void)u; (void)f; return 0;
 }
 void dv_stm32_close(dv_stm32_uart_t *u) { (void)u; }
+bool nir25_calibration_load(const char *path, nir25_calibration_t *out) {
+    (void)path; (void)out; return false;
+}
 """,
         encoding="utf-8",
     )
