@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "tracker_core.h"
+#include "../nir25/geometry.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -15,7 +16,7 @@
 typedef struct {
     dv_roi_box_t box;
     double vx, vy, vs, va;
-    uint64_t ts, last_detect;
+    uint64_t ts, interval_us, last_detect;
 } view_hint_t;
 
 struct dv_tracker {
@@ -28,7 +29,8 @@ struct dv_tracker {
     uint64_t seq, previous_ts;
     double fps;
     view_hint_t hints[2];
-    dv_one_euro_t points[NIR25_POINT_COUNT], centroid_filter;
+    dv_one_euro_t display_uv[2][NIR25_POINT_COUNT];
+    dv_one_euro_t points[NIR25_SKULL_COUNT], centroid_filter;
     dv_kalman3d_t lead;
     double previous_xyz[NIR25_SKULL_COUNT][3];
     uint32_t observed;
@@ -49,16 +51,6 @@ static double dot3(const double a[3], const double b[3])
 static double norm3(const double v[3])
 {
     return sqrt(dot3(v, v));
-}
-
-static bool normalize(double v[3])
-{
-    double n = norm3(v);
-    if (!isfinite(n) || n <= 1e-9)
-        return false;
-    for (unsigned i = 0; i < 3; ++i)
-        v[i] /= n;
-    return true;
 }
 
 static double alpha(double cutoff, double dt)
@@ -350,10 +342,14 @@ static bool json_skull(const char *p, double pts[NIR25_SKULL_COUNT][3])
     return have_version && have_points && !*p;
 }
 
+static void reset_pose(dv_tracker_t *t)
+{
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i)
+        dv_one_euro_reset(&t->points[i]);
+}
+
 static void reset_motion(dv_tracker_t *t)
 {
-    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
-        dv_one_euro_reset(&t->points[i]);
     dv_one_euro_reset(&t->centroid_filter);
     dv_kalman3d_reset(&t->lead);
     t->head_speed = 0;
@@ -365,7 +361,33 @@ static void reset_tracking(dv_tracker_t *t)
     t->good_frames = 0;
     t->observed = 0;
     memset(t->hints, 0, sizeof(t->hints));
+    reset_pose(t);
     reset_motion(t);
+    for (unsigned cam = 0; cam < 2; ++cam)
+        for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
+            dv_one_euro_reset(&t->display_uv[cam][i]);
+}
+
+static void set_profile_name(dv_tracker_t *t, const char *path, const char *name)
+{
+    char *out = t->cfg.profile_name;
+    size_t capacity = sizeof(t->cfg.profile_name);
+    /* The CLI supplies "default" when no profile name is selected. */
+    if (name && *name && strcmp(name, "default") != 0) {
+        snprintf(out, capacity, "%s", name);
+        return;
+    }
+    const char *end = strrchr(path, '/');
+    const char *start = end;
+    while (start && start > path && start[-1] != '/')
+        --start;
+    if (start && end > start && !(end - start == 1 && start[0] == '.') &&
+        !(end - start == 2 && start[0] == '.' && start[1] == '.')) {
+        size_t length = (size_t)(end - start);
+        snprintf(out, capacity, "%.*s", (int)(length < capacity ? length : capacity - 1), start);
+    } else {
+        snprintf(out, capacity, "personal");
+    }
 }
 
 bool dv_tracker_load_skull_json(dv_tracker_t *t, const char *path, const char *profile_name)
@@ -389,8 +411,7 @@ bool dv_tracker_load_skull_json(dv_tracker_t *t, const char *path, const char *p
     }
     fclose(file);
     if (loaded) {
-        snprintf(t->cfg.profile_name, sizeof(t->cfg.profile_name), "%s",
-                 profile_name ? profile_name : "");
+        set_profile_name(t, path, profile_name);
         reset_tracking(t);
     }
     return loaded;
@@ -426,8 +447,11 @@ dv_tracker_t *dv_tracker_create(const dv_tracker_cfg_t *cfg)
         dv_tracker_destroy(t);
         return NULL;
     }
-    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i)
         dv_one_euro_init(&t->points[i], 0.8, 8, 1.5);
+    for (unsigned cam = 0; cam < 2; ++cam)
+        for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
+            dv_one_euro_init(&t->display_uv[cam][i], 1.4, 18, 1.5);
     dv_one_euro_init(&t->centroid_filter, 0.8, 8, 1.5);
     dv_kalman3d_init(&t->lead, 4500.0*4500.0, 1.5*1.5);
     return t;
@@ -463,12 +487,17 @@ static bool roi_valid(dv_roi_box_t box)
            isfinite(box.size) && box.size > 0 && isfinite(box.angle_rad);
 }
 
-static void update_hint(view_hint_t *h, const dv_view_landmarks_t *view)
+static void update_hint(view_hint_t *h, const dv_view_landmarks_t *view, uint64_t now)
 {
     const dv_roi_box_t box = view->next_roi_hint;
     uint64_t ts = view->timestamp_us;
-    bool velocity = roi_valid(h->box) && ts > h->ts && ts - h->ts <= DV_MAX_GAP_US;
-    double dt = velocity ? (ts - h->ts)*1e-6 : 1;
+    /* Each ROI follows its own capture clock, including when the stereo
+     * safety gate rejects a delayed evaluation or an unsynchronized pair. */
+    if (ts <= h->ts || ts > now || now - ts > DV_MAX_GAP_US)
+        return;
+    bool velocity = roi_valid(h->box) && ts - h->ts <= DV_MAX_GAP_US;
+    h->interval_us = velocity ? ts - h->ts : 0;
+    double dt = velocity ? h->interval_us*1e-6 : 1;
     h->vx = velocity ? ((double)box.cx - h->box.cx)/dt : 0;
     h->vy = velocity ? ((double)box.cy - h->box.cy)/dt : 0;
     h->vs = velocity ? ((double)box.size - h->box.size)/dt : 0;
@@ -484,8 +513,8 @@ static void next_hint(const dv_tracker_t *t, const view_hint_t *h, uint64_t now,
 {
     dv_roi_box_t predicted = {0};
     bool stable = t->track_state == DV_STATE_LOCKED || t->track_state == DV_STATE_SOFT_3D;
-    if (stable && h->box.valid && now >= h->ts) {
-        double dt = (now - h->ts)*1e-6;
+    if (stable && h->box.valid && now >= h->ts && now - h->ts <= DV_MAX_GAP_US) {
+        double dt = fmin(now - h->ts, h->interval_us)*1e-6;
         predicted = h->box;
         predicted.cx += (float)(h->vx*dt);
         predicted.cy += (float)(h->vy*dt);
@@ -525,6 +554,34 @@ static void copy_view(const dv_view_landmarks_t *view, nir25_view_observation_t 
         uv[i][0] = obs->points[i].u_px;
         uv[i][1] = obs->points[i].v_px;
         conf[i] = obs->points[i].confidence;
+    }
+}
+
+/* Snapshot confidence marks display visibility for projected points only.
+ * NIR25 has already consumed the unmodified observations. */
+static void display_view(dv_tracker_t *t, const dv_view_landmarks_t *view, unsigned cam,
+                         const nir25_frame_result_t *r, bool geometry_ok,
+                         double uv[NIR25_POINT_COUNT][2], double conf[NIR25_POINT_COUNT])
+{
+    double width = view->image_w;
+    double ts = view->timestamp_us*1e-6;
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        dv_one_euro_t *f = &t->display_uv[cam][i];
+        if (!view->face_ok || width <= 0) {
+            dv_one_euro_reset(f);
+            continue;
+        }
+        const nir25_solved_point_t *point = &r->points[i];
+        if (i >= 15 && conf[i] == 0 && geometry_ok && point->source &&
+            nir25_project(&t->session.calibration, cam, vec(point->xyz_cam0_mm), uv[i]))
+            conf[i] = 0.1;
+        double in[3] = {uv[i][0]/width, uv[i][1]/width, 0}, filtered[3];
+        if (f->initialized && hypot(in[0] - f->prev[0], in[1] - f->prev[1]) > 0.15)
+            dv_one_euro_reset(f);
+        if (dv_one_euro_update(f, conf[i] > 0 ? in : NULL, ts, filtered)) {
+            uv[i][0] = filtered[0]*width;
+            uv[i][1] = filtered[1]*width;
+        }
     }
 }
 
@@ -578,66 +635,64 @@ static bool solve_pan_tilt(const gb01_hand_eye_t *h, const double target[3],
     return fabs(*pan) <= 45*DV_PI/180 && fabs(*tilt) <= 35*DV_PI/180;
 }
 
-static bool head_basis(const double pts[NIR25_SKULL_COUNT][3], double axes[3][3])
-{
-    double nose[3];
-    for (unsigned i = 0; i < 3; ++i) {
-        double left = 0.5*(pts[0][i] + pts[1][i]);
-        double right = 0.5*(pts[2][i] + pts[3][i]);
-        double eyes = 0.5*(left + right);
-        axes[0][i] = left - right;
-        axes[1][i] = eyes - 0.5*(pts[9][i] + pts[10][i]);
-        nose[i] = pts[6][i] - eyes;
-    }
-    if (!normalize(axes[0]))
-        return false;
-    double along_eye = dot3(axes[1], axes[0]);
-    for (unsigned i = 0; i < 3; ++i)
-        axes[1][i] -= along_eye*axes[0][i];
-    if (!normalize(axes[1]))
-        return false;
-    for (unsigned i = 0; i < 3; ++i) {
-        unsigned j = (i+1)%3, k = (i+2)%3;
-        axes[2][i] = axes[0][j]*axes[1][k] - axes[0][k]*axes[1][j];
-    }
-    return dot3(axes[2], nose) > 1e-6;
-}
-
 static void head_pose(dv_tracker_t *t, dv_status_snapshot_t *out, double ts)
 {
-    double pts[NIR25_SKULL_COUNT][3], observed[3][3], model[3][3];
-    bool valid[NIR25_POINT_COUNT];
-    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+    double samples[NIR25_SKULL_COUNT][3], model_mean[3] = {0}, obs_mean[3] = {0};
+    const double (*model)[3] = t->session.skull_template_mm;
+    bool valid[NIR25_SKULL_COUNT];
+    unsigned count = 0;
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
         const nir25_solved_point_t *p = &out->nir25.points[i];
-        double filtered[3];
-        valid[i] = dv_one_euro_update(&t->points[i], p->source ? p->xyz_cam0_mm : NULL,
-                                     ts, filtered);
-        if (valid[i] && i < NIR25_SKULL_COUNT)
-            memcpy(pts[i], filtered, sizeof(filtered));
+        const double *xyz = p->source == NIR25_SOURCE_TRIANGULATED ? p->xyz_cam0_mm : NULL;
+        valid[i] = dv_one_euro_update(&t->points[i], xyz, ts, samples[i]);
+        if (!valid[i])
+            continue;
+        ++count;
+        for (unsigned j = 0; j < 3; ++j) {
+            model_mean[j] += model[i][j];
+            obs_mean[j] += samples[i][j];
+        }
     }
-    const unsigned anchors[] = {0, 1, 2, 3, 6, 9, 10};
-    for (unsigned i = 0; i < sizeof(anchors)/sizeof(anchors[0]); ++i)
-        if (!valid[anchors[i]])
-            return;
-    if (!head_basis(pts, observed) || !head_basis(t->session.skull_template_mm, model))
+    if (count < NIR25_MIN_SKULL_COMMON_POINTS || !out->nir25.safety.reproj_valid)
         return;
 
-    /* Map the template's canonical up/forward axes into camera coordinates.
-     * The eye-to-mouth vector itself has nonzero pitch even in a neutral pose. */
-    double up[3] = {0}, forward[3] = {0};
-    for (unsigned i = 0; i < 3; ++i)
-        for (unsigned j = 0; j < 3; ++j) {
-            up[i] += observed[j][i]*model[j][1];
-            forward[i] += observed[j][i]*model[j][2];
-        }
-    out->yaw_deg = atan2(forward[0], -forward[2])*180/DV_PI;
-    out->pitch_deg = atan2(-forward[1], hypot(forward[0], forward[2]))*180/DV_PI;
-    out->roll_deg = atan2(up[0], -up[1])*180/DV_PI;
+    /* Fit a proper rotation to all observed correspondences. High-RMSE
+     * solves can omit template-filled anchors, even with a usable fit. */
+    double cov[4][4] = {{0}}, v[4][4], sigma[4];
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i)
+        if (valid[i])
+            for (unsigned row = 0; row < 3; ++row)
+                for (unsigned col = 0; col < 3; ++col)
+                    cov[row][col] += (samples[i][row] - obs_mean[row]/count) *
+                                     (model[i][col] - model_mean[col]/count);
+    if (!nir25_jacobi(cov, v, 3, sigma))
+        return;
+    unsigned order[] = {0, 1, 2};
+    for (unsigned i = 0; i < 2; ++i)
+        for (unsigned j = i + 1; j < 3; ++j)
+            if (sigma[order[j]] > sigma[order[i]]) {
+                unsigned temp = order[i];
+                order[i] = order[j];
+                order[j] = temp;
+            }
+    unsigned a = order[0], b = order[1];
+    if (!(sigma[a] > 0 && sigma[b] > NIR25_GEOMETRY_EPS*sigma[a]))
+        return;
+    vec3 u0 = {cov[0][a]/sigma[a], cov[1][a]/sigma[a], cov[2][a]/sigma[a]};
+    vec3 u1 = {cov[0][b]/sigma[b], cov[1][b]/sigma[b], cov[2][b]/sigma[b]};
+    vec3 u2 = cross(u0, u1);
+    vec3 v0 = {v[0][a], v[1][a], v[2][a]}, v1 = {v[0][b], v[1][b], v[2][b]};
+    vec3 v2 = cross(v0, v1);
+    vec3 up = add(add(mul(u0, v0.y), mul(u1, v1.y)), mul(u2, v2.y));
+    vec3 forward = add(add(mul(u0, v0.z), mul(u1, v1.z)), mul(u2, v2.z));
+    out->yaw_deg = atan2(forward.x, -forward.z)*180/DV_PI;
+    out->pitch_deg = atan2(-forward.y, hypot(forward.x, forward.z))*180/DV_PI;
+    out->roll_deg = atan2(up.x, -up.y)*180/DV_PI;
     out->head_pose_valid = true;
 }
 
 static void tracking_state(dv_tracker_t *t, nir25_frame_result_t *r,
-                           bool faces, bool bad_input, double ts)
+                           bool faces, bool bad_geometry, bool bad_time, double ts)
 {
     uint32_t seen = 0;
     unsigned common = 0;
@@ -664,10 +719,17 @@ static void tracking_state(dv_tracker_t *t, nir25_frame_result_t *r,
     bool eye_loss = ((t->observed & eye_mask) & ~seen) != 0;
     unsigned previous_count = (unsigned)__builtin_popcount(t->observed);
     bool abrupt_loss = common*2 < previous_count || eye_loss;
-    bool jump = (common && norm3(delta) > 120*common) || (active && (!faces || abrupt_loss));
+    /* A high-residual fit can still guide the next crop. Its triangulated
+     * depth and changing point mask are too noisy for jump classification. */
+    bool soft_fit = s->reproj_valid && s->reproj_rmse_px > NIR25_MAX_REPROJ_RMSE_PX;
+    /* Allow moderate display residuals even with the CLI's 8 px default. */
+    bool visual_outlier = s->reproj_valid &&
+                          s->reproj_rmse_px > fmax(12, t->cfg.live_rmse_limit_px);
+    bool jump = (active && !faces) ||
+                (!soft_fit && ((common && norm3(delta) > 120*common) ||
+                               (active && abrupt_loss)));
     t->observed = seen;
-    bool visual_outlier = s->reproj_valid && s->reproj_rmse_px > t->cfg.live_rmse_limit_px;
-    if (jump || (active && (bad_input || visual_outlier))) {
+    if (jump || (active && (bad_geometry || visual_outlier))) {
         reset_tracking(t);
         t->track_state = DV_STATE_JUMP_REJECT;
         s->cutoff_laser = true;
@@ -675,7 +737,7 @@ static void tracking_state(dv_tracker_t *t, nir25_frame_result_t *r,
         return;
     }
 
-    bool clean = faces && !bad_input && s->reproj_valid &&
+    bool clean = faces && !bad_geometry && !bad_time && s->reproj_valid &&
                  s->reproj_rmse_px <= fmin(t->cfg.live_rmse_limit_px, NIR25_MAX_REPROJ_RMSE_PX) &&
                  (seen & eye_mask) == eye_mask;
     if (clean) {
@@ -696,9 +758,11 @@ static void tracking_state(dv_tracker_t *t, nir25_frame_result_t *r,
             t->head_speed = norm3(t->centroid_filter.velocity);
     } else {
         t->good_frames = 0;
-        t->track_state = faces && !bad_input && !visual_outlier && seen ?
+        t->track_state = faces && !bad_geometry && !visual_outlier && seen ?
                          DV_STATE_SOFT_3D : DV_STATE_SEARCHING;
         reset_motion(t);
+        if (t->track_state == DV_STATE_SEARCHING)
+            reset_pose(t);
     }
 }
 
@@ -821,21 +885,25 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
     nir25_evaluate(&t->session, &in, r);
     clock_gettime(CLOCK_MONOTONIC, &evaluated);
     out->timing.nir25_ms = elapsed_ms(start, evaluated);
-    const uint32_t invalid = NIR25_CUTOFF_INVALID_TIMESTAMP |
-                             NIR25_CUTOFF_NONFINITE_INPUT | NIR25_CUTOFF_INVALID_INPUT;
-    bool bad_input = (r->safety.cutoff_reasons & invalid) ||
+    const uint32_t invalid = NIR25_CUTOFF_NONFINITE_INPUT | NIR25_CUTOFF_INVALID_INPUT;
+    bool bad_geometry = (r->safety.cutoff_reasons & invalid) ||
                      in.cam0.width_px != t->session.calibration.w0 ||
                      in.cam0.height_px != t->session.calibration.h0 ||
                      in.cam1.width_px != t->session.calibration.w1 ||
                      in.cam1.height_px != t->session.calibration.h1;
     double ts = now*1e-6;
-    tracking_state(t, r, cam0->face_ok && cam1->face_ok, bad_input, ts);
-    if (t->track_state != DV_STATE_JUMP_REJECT && !bad_input) {
-        update_hint(&t->hints[0], cam0);
-        update_hint(&t->hints[1], cam1);
-        if (cam0->face_ok && cam1->face_ok)
+    bool bad_time = (r->safety.cutoff_reasons & NIR25_CUTOFF_INVALID_TIMESTAMP) != 0;
+    bool faces = cam0->face_ok && cam1->face_ok;
+    tracking_state(t, r, faces, bad_geometry, bad_time, ts);
+    bool geometry_ok = faces && !bad_geometry && t->track_state != DV_STATE_JUMP_REJECT;
+    if (!bad_geometry && t->track_state != DV_STATE_JUMP_REJECT) {
+        update_hint(&t->hints[0], cam0, now);
+        update_hint(&t->hints[1], cam1, now);
+        if (geometry_ok)
             head_pose(t, out, ts);
     }
+    display_view(t, cam0, 0, r, geometry_ok, out->cam0_uv, out->cam0_conf);
+    display_view(t, cam1, 1, r, geometry_ok, out->cam1_uv, out->cam1_conf);
     uint64_t oldest = cam0->timestamp_us < cam1->timestamp_us ? cam0->timestamp_us : cam1->timestamp_us;
     double age = now >= oldest ? (now - oldest)*1e-6 : 0;
     out->gimbal_flags = gimbal_update(t, r, ts, age, g->head_speed_mm_s) ?

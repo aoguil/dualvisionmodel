@@ -15,7 +15,7 @@ import pytest
 
 from dualvision.gimbal_control import FastFollowKalman3D
 from dualvision.nir25_live import OneEuroFilter
-from test_nir25_edge_core import StereoFixture, skull, points  # noqa: F401
+from test_nir25_edge_core import StereoFixture, skull, points, yaw  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
 VEC = ct.c_double * 3
@@ -27,12 +27,14 @@ HARNESS = r"""
 #include <stdio.h>
 #include <string.h>
 
-dv_tracker_t *fixture_create(const char *calib, const char *profile, bool verified)
+dv_tracker_t *fixture_create(const char *calib, const char *profile, bool verified,
+                             double live_rmse_limit_px)
 {
     dv_tracker_cfg_t cfg = {
         .initial_target_id = NIR25_TARGET_NECK_FRONT,
         .hand_eye_valid = true,
         .beam_verified = verified,
+        .live_rmse_limit_px = live_rmse_limit_px,
         .hand_eye = {
             .rotation_cam0_gimbal = {{1,0,0}, {0,1,0}, {0,0,1}},
             .translation_cam0_mm = {0,140,0}
@@ -40,32 +42,33 @@ dv_tracker_t *fixture_create(const char *calib, const char *profile, bool verifi
     };
     snprintf(cfg.calib_dvsc_path, sizeof(cfg.calib_dvsc_path), "%s", calib);
     snprintf(cfg.skull_json_path, sizeof(cfg.skull_json_path), "%s", profile);
-    snprintf(cfg.profile_name, sizeof(cfg.profile_name), "fixture");
+    snprintf(cfg.profile_name, sizeof(cfg.profile_name), "default");
     return dv_tracker_create(&cfg);
 }
 
-void fixture_step(dv_tracker_t *t, const double *uv, uint64_t ts,
-                  unsigned frame, unsigned occlusion, bool full_det,
-                  double stats[10], uint8_t packet[GB01_FRAME_BYTES])
+void fixture_step(dv_tracker_t *t, const double *uv, const int dims[4],
+                  const uint64_t times[3], unsigned frame, unsigned occlusion,
+                  bool full_det, uint32_t missing, double stats[11],
+                  uint8_t packet[GB01_FRAME_BYTES], double *display, char *profile)
 {
     dv_view_landmarks_t cams[2] = {
-        {.image_w = 1280, .image_h = 720},
-        {.image_w = 1920, .image_h = 1080}
+        {.image_w = dims[0], .image_h = dims[1]},
+        {.image_w = dims[2], .image_h = dims[3]}
     };
     for (unsigned cam = 0; cam < 2; ++cam) {
         dv_view_landmarks_t *v = &cams[cam];
-        v->timestamp_us = ts + 10*cam;
+        v->timestamp_us = times[cam];
         v->face_ok = !(occlusion == 1 && cam == 1);
         v->used_full_detector = full_det;
         v->next_roi_hint = (dv_roi_box_t){true, 600 + 2*frame, 350, 250, 0};
         memcpy(v->pts25_uv, uv + cam*2*NIR25_POINT_COUNT, sizeof(v->pts25_uv));
         for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
-            v->pts25_conf[i] = 0.95;
+            v->pts25_conf[i] = (missing & (UINT32_C(1) << i)) ? 0 : 0.95;
             v->pts25_glare[i] = (occlusion == 2 && cam == 1 && i < 4) ? 0 : 0.9;
         }
     }
     dv_status_snapshot_t s;
-    dv_tracker_step(t, &cams[0], &cams[1], ts + 100, 0.01, "fixture", NULL, &s, packet);
+    dv_tracker_step(t, &cams[0], &cams[1], times[2], 0.01, "fixture", NULL, &s, packet);
     stats[0] = s.track_state;
     stats[1] = s.nir25.safety.cutoff_laser;
     stats[2] = s.nir25.safety.cutoff_reasons;
@@ -76,6 +79,10 @@ void fixture_step(dv_tracker_t *t, const double *uv, uint64_t ts,
     stats[7] = s.pitch_deg;
     stats[8] = s.roll_deg;
     stats[9] = s.fps;
+    stats[10] = s.nir25.safety.skull_common_count;
+    memcpy(display, s.cam0_uv, sizeof(s.cam0_uv));
+    memcpy(display + 2*NIR25_POINT_COUNT, s.cam1_uv, sizeof(s.cam1_uv));
+    memcpy(profile, s.active_profile, sizeof(s.active_profile));
 }
 
 int fixture_hints(dv_tracker_t *t, uint64_t ts, float hints[2])
@@ -158,9 +165,10 @@ def lib(host):
         "dv_kalman3d_init": (None, ct.POINTER(Kalman), ct.c_double, ct.c_double),
         "dv_kalman3d_update": (None, ct.POINTER(Kalman), dptr, ct.c_double, dptr, dptr),
         "dv_kalman3d_predict": (ct.c_bool, ct.POINTER(Kalman), ct.c_double, dptr),
-        "fixture_create": (ptr, ct.c_char_p, ct.c_char_p, ct.c_bool),
-        "fixture_step": (None, ptr, dptr, ct.c_uint64, ct.c_uint, ct.c_uint, ct.c_bool,
-                         dptr, ct.POINTER(ct.c_uint8)),
+        "fixture_create": (ptr, ct.c_char_p, ct.c_char_p, ct.c_bool, ct.c_double),
+        "fixture_step": (None, ptr, dptr, ct.POINTER(ct.c_int), ct.POINTER(ct.c_uint64),
+                         ct.c_uint, ct.c_uint, ct.c_bool, ct.c_uint32, dptr,
+                         ct.POINTER(ct.c_uint8), dptr, ct.POINTER(ct.c_char)),
         "fixture_hints": (ct.c_int, ptr, ct.c_uint64, fptr),
         "dv_tracker_destroy": (None, ptr),
         "dv_tracker_load_skull_json": (ct.c_bool, ptr, ct.c_char_p, ct.c_char_p),
@@ -230,9 +238,10 @@ def profile(tmp_path, skull):
 def tracker(lib, calibration):
     alive = []
 
-    def create(verified=True, profile=None):
+    def create(verified=True, profile=None, live_rmse_limit_px=0):
         handle = lib.fixture_create(os.fsencode(calibration.path),
-                                    os.fsencode(profile) if profile else b"", verified)
+                                    os.fsencode(profile) if profile else b"", verified,
+                                    live_rmse_limit_px)
         assert handle
         alive.append(handle)
         return handle
@@ -244,10 +253,22 @@ def tracker(lib, calibration):
 
 def sample(lib, handle, calibration, xyz, i, *, occlusion=0, full_det=False):
     uv = np.stack([calibration.project(xyz, cam) for cam in range(2)])
-    stats, packet = (ct.c_double * 10)(), PACKET()
-    lib.fixture_step(handle, uv.ctypes.data_as(ct.POINTER(ct.c_double)),
-                     1_000_000 + 32_000*i, i, occlusion, full_det, stats, packet)
-    return list(stats), bytes(packet)
+    stats, packet, _, _ = step_uv(lib, handle, calibration, uv, i,
+                                  occlusion=occlusion, full_det=full_det)
+    return stats, packet
+
+
+def step_uv(lib, handle, calibration, uv, i, *, occlusion=0, full_det=False,
+            missing=(), times=None):
+    ts = 1_000_000 + 32_000*i
+    dims = (ct.c_int * 4)(*calibration.dims[0], *calibration.dims[1])
+    clocks = (ct.c_uint64 * 3)(*(times if times is not None else (ts, ts + 10, ts + 100)))
+    stats, packet = (ct.c_double * 11)(), PACKET()
+    display, profile = np.empty((2, 25, 2)), ct.create_string_buffer(256)
+    lib.fixture_step(handle, uv.ctypes.data_as(ct.POINTER(ct.c_double)), dims, clocks,
+                     i, occlusion, full_det, sum(1 << point for point in missing),
+                     stats, packet, display.ctypes.data_as(ct.POINTER(ct.c_double)), profile)
+    return list(stats), bytes(packet), display, profile.value.decode()
 
 
 def test_skull_json_transaction(lib, tracker, profile, calibration, points, tmp_path):
@@ -284,6 +305,7 @@ def test_lock_refresh_occlusion_and_reacquire(lib, tracker, calibration, points,
         stats, packet = sample(lib, handle, calibration, points, i, full_det=(i == 0))
         assert stats[0] == (1 if i < 4 else 2)
         assert bool(packet[20] & 1) == (verified and i == 4), stats
+        assert bool(int(stats[2]) & (1 << 4)) == (not verified)
         assert stats[5] == 1
         np.testing.assert_allclose(stats[6:9], 0, atol=1e-5)
     assert stats[9] == pytest.approx(31.25)
@@ -332,6 +354,127 @@ def test_visual_soft_3d_keeps_four_pixel_cutoff(lib, tracker, calibration, point
     assert packet[20] == 2
     hints = (ct.c_float * 2)()
     assert lib.fixture_hints(handle, 1_170_000, hints) == 0
+
+
+def test_display_jitter_and_immediate_face_loss(lib, tracker, calibration, points):
+    handle = tracker()
+    uv = np.stack([calibration.project(points, cam) for cam in range(2)])
+    raw, filtered = [], []
+    for i in range(80):
+        jitter = np.array([[3., -3.], [-3., 3.]])[:, None, :] * (-1)**i
+        current = uv + jitter
+        ts = 1_000_000 + 48_780*i
+        stats, packet, display, _ = step_uv(
+            lib, handle, calibration, current, i, times=(ts, ts + 10, ts + 100)
+        )
+        if i >= 10:
+            raw.append(current[:, 6])
+            filtered.append(display[:, 6])
+    assert stats[1] == 0 and packet[20] == 1
+    assert np.all(np.std(filtered, axis=0) < 0.4 * np.std(raw, axis=0))
+
+    ts += 48_780
+    stats, packet, display, _ = step_uv(
+        lib, handle, calibration, uv, 80, occlusion=1, times=(ts, ts + 10, ts + 100)
+    )
+    assert stats[:2] == [4, 1] and packet[20] == 2
+    np.testing.assert_array_equal(display[1], 0)
+    ts += 48_780
+    _, _, display, _ = step_uv(
+        lib, handle, calibration, uv + 3, 81, times=(ts, ts + 10, ts + 100)
+    )
+    np.testing.assert_allclose(display[1], uv[1] + 3, atol=1e-10)
+
+    moved = uv + 3
+    moved[:, 24, 0] += 90
+    ts += 48_780
+    _, _, display, _ = step_uv(
+        lib, handle, calibration, moved, 82, times=(ts, ts + 10, ts + 100)
+    )
+    assert np.all(np.abs(display[:, 24, 0] - moved[:, 24, 0]) < 45)
+
+    moved[:, 24, 0] -= 350
+    ts += 48_780
+    _, _, display, _ = step_uv(
+        lib, handle, calibration, moved, 83, times=(ts, ts + 10, ts + 100)
+    )
+    np.testing.assert_allclose(display[:, 24], moved[:, 24], atol=1e-10)
+
+
+def test_sparse_skull_pose_and_projected_ears(lib, tracker, calibration, points, profile):
+    personal = profile.parent / "me_01" / profile.name
+    personal.parent.mkdir()
+    personal.write_bytes(profile.read_bytes())
+    handle = tracker(profile=personal)
+    xyz = (points - [0, 0, 500]) @ yaw(17).T + [0, 0, 500]
+    uv = np.stack([calibration.project(xyz, cam) for cam in range(2)])
+    visible_skull = {0, 2, 6, 12}
+    missing = set(range(19)) - visible_skull
+    stats, _, display, label = step_uv(lib, handle, calibration, uv, 0, missing=missing)
+    assert label == "me_01"
+    assert stats[10] == 4 and stats[5] == 1
+    np.testing.assert_allclose(stats[6:9], [-17, 0, 0], atol=1e-5)
+    np.testing.assert_allclose(display[:, 15:19], uv[:, 15:19], atol=1e-5)
+
+
+def test_monotonic_timestamps_and_genuine_age_cutoff(lib, tracker, calibration, points):
+    handle = tracker()
+    uv = np.stack([calibration.project(points, cam) for cam in range(2)])
+    for i in range(5):
+        ts = 1_000_000 + i*48_780
+        skew = 25_000 if i % 2 else 0
+        stats, packet, _, _ = step_uv(
+            lib, handle, calibration, uv, i, full_det=(i == 0),
+            times=(ts + skew, ts + 25_000 - skew, ts + 79_000),
+        )
+        assert not int(stats[2]) & (1 << 5)
+    assert stats[0] == 2 and packet[20] == 1
+
+    stats, packet, _, _ = step_uv(
+        lib, handle, calibration, uv, 5, times=(ts + 1, ts + 25_000, ts + 79_001)
+    )
+    assert int(stats[2]) & (1 << 5)  # Repeated cam1 with valid skew and age.
+    assert stats[1] == 1 and packet[20] == 2
+
+    ts += 48_780
+    stats, packet, _, _ = step_uv(
+        lib, handle, calibration, uv, 6, times=(ts, ts + 25_000, ts + 80_001)
+    )
+    assert stats[:2] == [3, 1] and packet[20] == 2
+    assert int(stats[2]) & (1 << 5)
+    assert stats[5] == 1
+    hints = (ct.c_float * 2)()
+    assert lib.fixture_hints(handle, ts + 80_001, hints) == 0
+
+    for i, times in enumerate([
+        (ts + 48_780, ts + 73_781, ts + 100_000),  # 25.001 ms skew, valid age.
+        (ts + 125_000, ts + 125_001, ts + 125_000),  # Future cam1.
+    ], start=7):
+        stats, packet, _, _ = step_uv(lib, handle, calibration, uv, i, times=times)
+        assert int(stats[2]) & (1 << 5)
+        assert stats[1] == 1 and packet[20] == 2
+
+
+def test_4k_1080p_soft_fit_retains_roi(lib, tracker, calibration, points):
+    calibration.K[0][:2] *= 3
+    calibration.dims = ((3840, 2160), (1920, 1080))
+    calibration.write_calibration()
+    handle = tracker(live_rmse_limit_px=8)
+    for i in range(5):
+        stats, packet = sample(lib, handle, calibration, points, i, full_det=(i == 0))
+    assert stats[0] == 2 and packet[20] == 1
+
+    hints = (ct.c_float * 2)()
+    for i in range(5, 15):
+        warped = points.copy()
+        warped[6:15:2, 1] += 4.5 + (i % 3)*1.5
+        uv = np.stack([calibration.project(warped, cam) for cam in range(2)])
+        stats, packet, _, _ = step_uv(lib, handle, calibration, uv, i, missing=(6, i % 4))
+        assert 5 <= stats[4] <= 12, stats
+        assert stats[:2] == [3, 1] and packet[20] == 2
+        assert int(stats[2]) & (1 << 2)
+        assert stats[5] == 1 and np.isfinite(stats[6:9]).all()
+        assert lib.fixture_hints(handle, 1_000_000 + 32_000*i + 1_000, hints) == 0
 
 
 @pytest.mark.parametrize("transport,baud", [("file", 921600), ("fifo", 460800), ("pty", 115200)])
