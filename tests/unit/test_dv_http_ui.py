@@ -155,6 +155,11 @@ int main(void) {
             snap.nir25.safety.incidence_valid = true;
             snap.nir25.safety.incidence_deg = (double)INFINITY;
 
+            snap.aa55 = (dv_aa55_telemetry_t){
+                .enabled=true, .link_ok=true, .armed=true, .v12_ima_mode=true,
+                .last_ctl=33, .act_pitch_deg=-2.3, .cmd_yaw_deg=4.5, .tx_frames=42,
+                .batt_valid=true, .vbatt_mv=12100, .soc_pct=90, .safety_mask=0x100000
+            };
             snap.gimbal_pan_mdeg = -1250;
             snap.gimbal_tilt_mdeg = 640;
             snap.gimbal_flags = GB01_FLAG_LASER_ENABLE;
@@ -279,9 +284,10 @@ def _compile_checked(cmd):
 @pytest.mark.parametrize("compiler_name,cc", [("host_clang", HOST_CC), ("armv7_zig", ARM_CC)])
 def test_zero_warning_compile_all_lane_c_sources(tmp_path, compiler_name, cc):
     """All Lane C C99 sources compile with 0 warnings on both Host Clang and RV1126B ARMv7."""
-    for src in ("v4l2_stereo.c", "http_server.c", "main.c"):
-        obj = tmp_path / f"{compiler_name}_{src}.o"
-        _compile_checked([*cc, "-c", str(DV_DIR / src), "-o", str(obj)])
+    for src in (DV_DIR / "v4l2_stereo.c", DV_DIR / "http_server.c",
+                DV_DIR / "main.c", EDGE_DIR / "dv_jpeg.c"):
+        obj = tmp_path / f"{compiler_name}_{src.name}.o"
+        _compile_checked([*cc, "-c", str(src), "-o", str(obj)])
         assert obj.exists() and obj.stat().st_size > 0
 
 
@@ -325,6 +331,7 @@ def http_harness(tmp_path_factory):
         str(harness_src),
         str(DV_DIR / "http_server.c"),
         str(DV_DIR / "v4l2_stereo.c"),
+        str(EDGE_DIR / "dv_jpeg.c"),
         "-lm",
         "-o",
         str(harness_bin),
@@ -442,6 +449,23 @@ def test_health_endpoint(http_harness):
     assert json.loads(body.decode("utf-8")) == {"ok": True, "service": "dualvisiond"}
 
 
+def test_motion_standalone_bundle(http_harness):
+    base_url, _ = http_harness
+    assert b'href="/motion"' in _http_get(base_url + "/")[2]
+    subprocess.run(["python3", str(DV_DIR / "motion/embed.py"), "--check"], check=True)
+    for path in ("/motion", "/motion/"):
+        status, headers, body = _http_get(base_url + path)
+        assert status == 200 and "text/html" in headers["Content-Type"]
+        assert b"<!--METRICS-->" not in body and b"<!--RECORDER-->" not in body
+        for name in ("metrics.js", "recorder.js"):
+            assert (DV_DIR / "motion" / name).read_bytes() in body
+        assert b"/api/aa55" not in body and b"/api/target" not in body
+        request = urllib.request.Request(base_url + path, method="HEAD")
+        with urllib.request.urlopen(request, timeout=3) as response:
+            assert int(response.headers["Content-Length"]) == len(body)
+            assert not response.read()
+
+
 def test_thin_ui_html_zero_cdn_valid_js_and_no_skin_microscope(http_harness, tmp_path):
     base_url, _ = http_harness
     status, headers, body = _http_get(f"{base_url}/")
@@ -451,6 +475,14 @@ def test_thin_ui_html_zero_cdn_valid_js_and_no_skin_microscope(http_harness, tmp
 
     # Core dual-camera 25-pt tracking thin UI controls
     assert "<canvas" in html
+    assert "AA55 UART 双向状态" in html
+    panel = html.split("AA55 UART 双向状态", 1)[1].split('class="card"', 1)[0]
+    assert "aa-mask" in panel and "<button" not in panel and "<input" not in panel
+    assert "/api/aa55/manual" in html
+    assert "mc-estop" in html
+    for axis, step in (("pitch", "0.01"), ("yaw", "0.5")):
+        assert f'step="{step}"' in html.split(f'id="mc-{axis}"', 1)[1].split(">", 1)[0]
+    assert "mcPitch.value).toFixed(2)" in html
     assert "/api/status" in html
     assert "/api/preview/cam" in html
     assert "/api/target" in html
@@ -495,6 +527,12 @@ def test_status_json_schema_and_nan_safety(http_harness):
     data = json.loads(body.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
 
     assert data["seq"] == 42
+    uart = data["aa55"]
+    assert uart["enabled"] and uart["link_ok"] and uart["armed"] and uart["v12_ima_mode"]
+    assert uart["tx_frames"] == 42 and uart["last_ctl"] == 33
+    assert uart["act_pitch_deg"] == -2.3 and uart["cmd_yaw_deg"] == 4.5
+    assert uart["batt_valid"] and uart["vbatt_mv"] == 12100 and uart["soc_pct"] == 90
+    assert uart["safety_mask"] == 0x100000
     assert data["fps"] == pytest.approx(29.75)
     assert data["sync_delta_ms"] == pytest.approx(1.25)
     assert data["track_state"] == "LOCKED"
@@ -546,8 +584,8 @@ def test_status_json_schema_and_nan_safety(http_harness):
     assert data["profile"] == {"active": True, "name": 'alice "v1"\\ok'}
     assert data["detector_name"] == "rknn_retina_mesh"
     assert set(data["timing"].keys()) == {
-        "capture_ms", "cam0_infer_ms", "cam1_infer_ms",
-        "nir25_ms", "gimbal_ms", "loop_total_ms",
+        "capture_ms", "capture_age_ms", "cam0_infer_ms", "cam1_infer_ms",
+        "inference_ms", "frame_age_ms", "nir25_ms", "gimbal_ms", "loop_total_ms",
     }
 
 
@@ -1009,8 +1047,10 @@ bool nir25_calibration_load(const char *path, nir25_calibration_t *out) {
     _compile_checked([
         *HOST_CC,
         str(DV_DIR / "main.c"),
+        str(DV_DIR / "aa55_follow.c"),
         str(DV_DIR / "http_server.c"),
         str(DV_DIR / "v4l2_stereo.c"),
+        str(EDGE_DIR / "dv_jpeg.c"),
         str(ROOT / "edge" / "gimbal" / "gb01.c"),
         str(stubs_c),
         "-lm",
@@ -1247,6 +1287,7 @@ def test_thread_sanitizer_async_preview_no_races(tmp_path, http_harness):
             str(harness_src),
             str(DV_DIR / "http_server.c"),
             str(DV_DIR / "v4l2_stereo.c"),
+            str(EDGE_DIR / "dv_jpeg.c"),
             "-lm",
             "-o",
             str(tsan_bin),

@@ -43,18 +43,24 @@ typedef struct dv_cam_cfg {
     int exposure;                     /* <= 0 = leave unchanged */
     int gain;                         /* <= 0 = leave unchanged */
     int vertical_blanking;            /* <= 0 = leave unchanged (e.g. 600 for GC2093) */
+    int start_delay_us;               /* One-time phase adjustment before STREAMON */
+    bool borrow_raw;
+    int raw_bits; /* 0 auto, 10 packed LE40, 12 low-aligned LE16 */
+    bool imx415_bin30;
+    int imx415_i2c_bus;
 } dv_cam_cfg_t;
 
 typedef struct dv_raw10_view {
-    const uint8_t *data;              /* packed MIPI RAW10 buffer */
+    const uint8_t *data;              /* LE40 RAW10 or unpacked LE16 RAW12 */
     size_t data_bytes;
     int width;
     int height;
-    int stride;                       /* bytes per row (>= width * 5 / 4) */
+    int stride;                       /* bytes per row, including padding */
     int bayer_phase;                  /* dv_bayer_phase */
     int flip_180;                     /* 0 or 1 */
     uint64_t timestamp_us;            /* CLOCK_MONOTONIC microseconds */
     uint32_t seq;
+    int raw_bits; /* 0/10 packed LE40, 12 low-aligned LE16 */
 } dv_raw10_view_t;
 
 typedef struct dv_rgb_view {
@@ -105,12 +111,26 @@ typedef struct dv_detect_timing {
 
 typedef struct dv_stage_timing {
     double capture_ms;
+    double capture_age_ms;
     double cam0_infer_ms;
     double cam1_infer_ms;
+    double inference_ms;
+    double frame_age_ms;
     double nir25_ms;
     double gimbal_ms;
     double loop_total_ms;
 } dv_stage_timing_t;
+
+typedef struct dv_aa55_telemetry {
+    bool enabled, link_ok, armed, motor_on, v12_ima_mode;
+    uint8_t last_ctl;
+    double cmd_yaw_deg, cmd_pitch_deg, act_yaw_deg, act_pitch_deg;
+    uint16_t cmd_red_ma, cmd_ir_ma, act_red_ma, act_ir_ma;
+    bool current_valid, batt_valid;
+    uint16_t vbatt_mv;
+    uint8_t soc_pct;
+    uint32_t tx_frames, rx_status_frames, rx_batt_frames, rx_crc_errors, tx_timeouts, safety_mask;
+} dv_aa55_telemetry_t;
 
 typedef struct dv_status_snapshot {
     uint64_t seq;
@@ -143,6 +163,7 @@ typedef struct dv_status_snapshot {
     char active_profile[DV_MAX_NAME_LEN];
     char detector_name[DV_MAX_NAME_LEN];
     dv_stage_timing_t timing;
+    dv_aa55_telemetry_t aa55;
 } dv_status_snapshot_t;
 
 #ifdef __cplusplus

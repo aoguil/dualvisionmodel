@@ -2,6 +2,8 @@
 
 #include "http_server.h"
 #include "thin_ui.h"
+#include "motion_ui.h"
+#include "dv_jpeg.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -18,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -46,6 +49,77 @@
 #define DV_HTTP_POLL_SLICE_MS        100
 #define DV_HTTP_SEND_CHUNK_BYTES     65536u
 #define DV_HTTP_SNDBUF_BYTES         (512 * 1024)
+
+#define DV_TRIAL_REC_IDLE            0
+#define DV_TRIAL_REC_RECORDING       1
+#define DV_TRIAL_REC_SEALING         2
+#define DV_TRIAL_REC_SEALED          3
+#define DV_TRIAL_REC_ABORTED         4
+#define DV_TRIAL_REC_ERROR           5
+
+#define DV_TRIAL_MARK_NONE           0
+#define DV_TRIAL_MARK_ARMED          1
+#define DV_TRIAL_MARK_MARKED         2
+
+#define DV_TRIAL_SNAP_IDLE           0
+#define DV_TRIAL_SNAP_ARMED          1
+#define DV_TRIAL_SNAP_WRITING        2
+#define DV_TRIAL_SNAP_READY          3
+#define DV_TRIAL_SNAP_ERROR          4
+
+#define DV_TRIAL_DEFAULT_MAX_PAIRS   3600u
+#define DV_TRIAL_LIMIT_MAX_PAIRS     18000u
+#define DV_TRIAL_DEFAULT_MAX_DUR_S   120u
+#define DV_TRIAL_LIMIT_MAX_DUR_S     600u
+#define DV_TRIAL_DEFAULT_MAX_BYTES   (32u * 1024u * 1024u)
+#define DV_TRIAL_LIMIT_MAX_BYTES     (64u * 1024u * 1024u)
+#define DV_TRIAL_MAX_RAW10_BYTES     (16u * 1024u * 1024u)
+
+typedef struct dv_trial_rec {
+    int state;
+    char session_id[64];
+    char kind[24];
+    char tmp_path[512];
+    char final_path[512];
+    char error_msg[128];
+    FILE *fp;
+    uint64_t started_after_pair_seq;
+    uint64_t first_pair_seq;
+    uint64_t last_pair_seq;
+    uint64_t recorded_pairs;
+    uint64_t bytes_written;
+    uint64_t max_pairs;
+    uint64_t max_bytes;
+    uint64_t max_duration_us;
+    uint64_t start_mono_us;
+    bool has_last_cam[2];
+    uint32_t last_cam_seq[2];
+    uint64_t last_cam_ts[2];
+    int mark_state;
+    uint64_t mark_requested_after_pair_seq;
+    uint64_t move_start_pair_seq;
+    uint64_t stationary_end_pair_seq;
+} dv_trial_rec_t;
+
+typedef struct dv_trial_snap {
+    int state;
+    char snapshot_id[64];
+    char error_msg[128];
+    uint64_t armed_after_pair_seq;
+    uint64_t pair_seq;
+    double sync_delta_ms;
+    uint32_t cam_seq[2];
+    uint64_t cam_ts_us[2];
+    int width[2];
+    int height[2];
+    int stride[2];
+    int bayer_phase[2];
+    int flip_180[2];
+    size_t raw_len[2];
+    uint8_t *raw_buf[2];
+    size_t raw_cap[2];
+    bool has_work;
+} dv_trial_snap_t;
 
 typedef struct dv_preview_buf {
     uint8_t *data;
@@ -102,6 +176,19 @@ struct dv_http_server {
     dv_status_snapshot_t snapshot;
     uint64_t last_preview_req_us;
     dv_preview_cam_t preview[2];
+    pthread_mutex_t trial_mu;
+    bool trial_mu_init;
+    pthread_cond_t trial_snap_cv;
+    bool trial_snap_cv_init;
+    pthread_t trial_snap_thread;
+    bool trial_snap_started;
+    bool trial_snap_stop;
+    dv_trial_caps_t trial_caps;
+    uint64_t trial_latest_pair_seq;
+    dv_trial_rec_t trial_rec;
+    dv_trial_snap_t trial_snap;
+    dv_aa55_manual_fn aa55_manual_cb;
+    void *aa55_manual_ctx;
 };
 
 typedef struct dv_sb {
@@ -370,6 +457,21 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
         ",\"gimbal\":{\"pan_mdeg\":%" PRId32 ",\"tilt_mdeg\":%" PRId32 ",\"flags\":%u}",
         s->gimbal_pan_mdeg, s->gimbal_tilt_mdeg, (unsigned)s->gimbal_flags);
 
+    const dv_aa55_telemetry_t *u = &s->aa55;
+    dv_sb_append_fmt(sb,
+        ",\"aa55\":{\"enabled\":%s,\"link_ok\":%s,\"armed\":%s,\"motor_on\":%s,"
+        "\"v12_ima_mode\":%s,\"last_ctl\":%u,\"cmd_yaw_deg\":%.1f,\"cmd_pitch_deg\":%.1f,"
+        "\"act_yaw_deg\":%.1f,\"act_pitch_deg\":%.1f,\"cmd_red_ma\":%u,\"cmd_ir_ma\":%u,"
+        "\"act_red_ma\":%u,\"act_ir_ma\":%u,\"current_valid\":%s,\"batt_valid\":%s,\"vbatt_mv\":%u,\"soc_pct\":%u,"
+        "\"tx_frames\":%" PRIu32 ",\"rx_status_frames\":%" PRIu32 ",\"rx_batt_frames\":%" PRIu32
+        ",\"rx_crc_errors\":%" PRIu32 ",\"tx_timeouts\":%" PRIu32 ",\"safety_mask\":%" PRIu32 "}",
+        dv_bool_str(u->enabled), dv_bool_str(u->link_ok), dv_bool_str(u->armed),
+        dv_bool_str(u->motor_on), dv_bool_str(u->v12_ima_mode), u->last_ctl,
+        u->cmd_yaw_deg, u->cmd_pitch_deg, u->act_yaw_deg, u->act_pitch_deg,
+        u->cmd_red_ma, u->cmd_ir_ma, u->act_red_ma, u->act_ir_ma, dv_bool_str(u->current_valid), dv_bool_str(u->batt_valid),
+        u->vbatt_mv, u->soc_pct, u->tx_frames, u->rx_status_frames, u->rx_batt_frames,
+        u->rx_crc_errors, u->tx_timeouts, u->safety_mask);
+
     dv_sb_append_fmt(sb, ",\"profile\":{\"active\":%s,\"name\":",
                      dv_bool_str(s->personal_template_active));
     dv_sb_append_json_str(sb, s->active_profile);
@@ -378,10 +480,16 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
 
     dv_sb_append_str(sb, ",\"timing\":{\"capture_ms\":");
     dv_sb_append_double(sb, s->timing.capture_ms);
+    dv_sb_append_str(sb, ",\"capture_age_ms\":");
+    dv_sb_append_double(sb, s->timing.capture_age_ms);
     dv_sb_append_str(sb, ",\"cam0_infer_ms\":");
     dv_sb_append_double(sb, s->timing.cam0_infer_ms);
     dv_sb_append_str(sb, ",\"cam1_infer_ms\":");
     dv_sb_append_double(sb, s->timing.cam1_infer_ms);
+    dv_sb_append_str(sb, ",\"inference_ms\":");
+    dv_sb_append_double(sb, s->timing.inference_ms);
+    dv_sb_append_str(sb, ",\"frame_age_ms\":");
+    dv_sb_append_double(sb, s->timing.frame_age_ms);
     dv_sb_append_str(sb, ",\"nir25_ms\":");
     dv_sb_append_double(sb, s->timing.nir25_ms);
     dv_sb_append_str(sb, ",\"gimbal_ms\":");
@@ -467,590 +575,6 @@ static bool dv_encode_rgb_into_bmp(uint8_t *bmp,
     }
 
     *out_len = total_bytes;
-    return true;
-}
-
-/* ==================================================================== */
-/* Zero-dependency baseline JPEG encoder                                */
-/*   JFIF APP0, Annex-K quant tables scaled to q=75, SOF0 4:2:0 YCbCr,  */
-/*   standard Annex-K Huffman tables, integer Loeffler/AAN 8x8 FDCT.    */
-/* ==================================================================== */
-
-static const uint8_t dv_jpeg_zigzag[64] = {
-     0,  1,  8, 16,  9,  2,  3, 10,
-    17, 24, 32, 25, 18, 11,  4,  5,
-    12, 19, 26, 33, 40, 48, 41, 34,
-    27, 20, 13,  6,  7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36,
-    29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46,
-    53, 60, 61, 54, 47, 55, 62, 63
-};
-
-/* JPEG Annex-K base luminance quantization table (natural order). */
-static const uint8_t dv_jpeg_qt_luma_base[64] = {
-    16, 11, 10, 16, 24, 40, 51, 61,
-    12, 12, 14, 19, 26, 58, 60, 55,
-    14, 13, 16, 24, 40, 57, 69, 56,
-    14, 17, 22, 29, 51, 87, 80, 62,
-    18, 22, 37, 56, 68, 109, 103, 77,
-    24, 35, 55, 64, 81, 104, 113, 92,
-    49, 64, 78, 87, 103, 121, 120, 101,
-    72, 92, 95, 98, 112, 100, 103, 99
-};
-
-/* JPEG Annex-K base chrominance quantization table (natural order). */
-static const uint8_t dv_jpeg_qt_chroma_base[64] = {
-    17, 18, 24, 47, 99, 99, 99, 99,
-    18, 21, 26, 66, 99, 99, 99, 99,
-    24, 26, 56, 99, 99, 99, 99, 99,
-    47, 66, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99
-};
-
-/* Standard Annex-K Huffman tables: bits[1..16] = code count per length. */
-static const uint8_t dv_jpeg_dc_luma_bits[17] = {
-    0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0
-};
-static const uint8_t dv_jpeg_dc_luma_vals[12] = {
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
-};
-static const uint8_t dv_jpeg_dc_chroma_bits[17] = {
-    0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0
-};
-static const uint8_t dv_jpeg_dc_chroma_vals[12] = {
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
-};
-static const uint8_t dv_jpeg_ac_luma_bits[17] = {
-    0, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d
-};
-static const uint8_t dv_jpeg_ac_luma_vals[162] = {
-    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
-    0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
-    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
-    0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
-    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
-    0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
-    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
-    0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
-    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
-    0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
-    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
-    0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
-    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
-    0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
-    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
-    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
-    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
-    0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
-    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
-    0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
-    0xf9, 0xfa
-};
-static const uint8_t dv_jpeg_ac_chroma_bits[17] = {
-    0, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77
-};
-static const uint8_t dv_jpeg_ac_chroma_vals[162] = {
-    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
-    0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
-    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
-    0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
-    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
-    0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
-    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
-    0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
-    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
-    0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
-    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
-    0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
-    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
-    0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
-    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
-    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
-    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
-    0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
-    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
-    0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
-    0xf9, 0xfa
-};
-
-typedef struct dv_jpeg_huff {
-    uint16_t code[256];
-    uint8_t size[256];
-} dv_jpeg_huff_t;
-
-typedef struct dv_jpeg_bw {
-    uint8_t *buf;
-    size_t cap;
-    size_t len;
-    uint32_t acc;
-    int nbits;
-    bool overflow;
-} dv_jpeg_bw_t;
-
-typedef bool (*dv_jpeg_abort_fn)(void *ctx);
-
-static void dv_jpeg_raw_u8(dv_jpeg_bw_t *bw, uint8_t v) {
-    if (bw->len >= bw->cap) {
-        bw->overflow = true;
-        return;
-    }
-    bw->buf[bw->len++] = v;
-}
-
-static void dv_jpeg_raw_u16(dv_jpeg_bw_t *bw, uint16_t v) {
-    dv_jpeg_raw_u8(bw, (uint8_t)(v >> 8));
-    dv_jpeg_raw_u8(bw, (uint8_t)(v & 0xFFu));
-}
-
-/* Entropy-coded bytes must be byte-stuffed after every 0xFF. */
-static void dv_jpeg_entropy_u8(dv_jpeg_bw_t *bw, uint8_t v) {
-    dv_jpeg_raw_u8(bw, v);
-    if (v == 0xFFu) {
-        dv_jpeg_raw_u8(bw, 0x00u);
-    }
-}
-
-static void dv_jpeg_write_bits(dv_jpeg_bw_t *bw, uint32_t code, int nbits) {
-    if (nbits <= 0) {
-        return;
-    }
-    bw->acc = (bw->acc << nbits) | (code & ((UINT32_C(1) << nbits) - 1u));
-    bw->nbits += nbits;
-    while (bw->nbits >= 8) {
-        dv_jpeg_entropy_u8(bw, (uint8_t)((bw->acc >> (bw->nbits - 8)) & 0xFFu));
-        bw->nbits -= 8;
-    }
-}
-
-static void dv_jpeg_flush_bits(dv_jpeg_bw_t *bw) {
-    if (bw->nbits > 0) {
-        int pad = 8 - bw->nbits;
-        dv_jpeg_write_bits(bw, (UINT32_C(1) << pad) - 1u, pad);
-    }
-}
-
-static void dv_jpeg_build_huff(dv_jpeg_huff_t *h,
-                               const uint8_t bits[17],
-                               const uint8_t *vals,
-                               int nvals) {
-    memset(h, 0, sizeof(*h));
-    int code = 0;
-    int k = 0;
-    for (int len = 1; len <= 16; ++len) {
-        for (int i = 0; i < (int)bits[len]; ++i) {
-            if (k < nvals) {
-                h->code[vals[k]] = (uint16_t)code;
-                h->size[vals[k]] = (uint8_t)len;
-                ++k;
-            }
-            ++code;
-        }
-        code <<= 1;
-    }
-}
-
-/* Integer Loeffler-Ligtenberg-Moschytz (LL&M) forward DCT, 11 multiplies per
- * 1-D pass. Input: centered samples [-128,127]. Output: true DCT scaled by 8. */
-#define DV_FDCT_CONST_BITS       13
-#define DV_FDCT_PASS1_BITS       2
-#define DV_FDCT_FIX_0_298631336  2446   /* FIX(0.298631336) */
-#define DV_FDCT_FIX_0_390180644  3196   /* FIX(0.390180644) */
-#define DV_FDCT_FIX_0_541196100  4433   /* FIX(0.541196100) */
-#define DV_FDCT_FIX_0_899976223  7373   /* FIX(0.899976223) */
-#define DV_FDCT_FIX_1_175875602  9633   /* FIX(1.175875602) */
-#define DV_FDCT_FIX_1_306562965 10703   /* FIX(1.306562965) */
-#define DV_FDCT_FIX_1_501321110 12299   /* FIX(1.501321110) */
-#define DV_FDCT_FIX_1_961570560 16069   /* FIX(1.961570560) */
-#define DV_FDCT_FIX_2_053119869 16819   /* FIX(2.053119869) */
-#define DV_FDCT_FIX_2_562915447 20995   /* FIX(2.562915447) */
-#define DV_FDCT_FIX_3_072711026 25172   /* FIX(3.072711026) */
-
-static int32_t dv_fdct_descale(int32_t x, int n) {
-    return (x + (INT32_C(1) << (n - 1))) >> n;
-}
-
-static void dv_fdct_8x8(int16_t blk[64]) {
-    int32_t tmp0, tmp1, tmp2, tmp3, tmp4, tmp5, tmp6, tmp7;
-    int32_t tmp10, tmp11, tmp12, tmp13;
-    int32_t z1, z2, z3, z4, z5;
-
-    /* Pass 1: rows. */
-    for (int i = 0; i < 8; ++i) {
-        int16_t *p = blk + i * 8;
-        tmp0 = (int32_t)p[0] + p[7];
-        tmp7 = (int32_t)p[0] - p[7];
-        tmp1 = (int32_t)p[1] + p[6];
-        tmp6 = (int32_t)p[1] - p[6];
-        tmp2 = (int32_t)p[2] + p[5];
-        tmp5 = (int32_t)p[2] - p[5];
-        tmp3 = (int32_t)p[3] + p[4];
-        tmp4 = (int32_t)p[3] - p[4];
-
-        tmp10 = tmp0 + tmp3;
-        tmp13 = tmp0 - tmp3;
-        tmp11 = tmp1 + tmp2;
-        tmp12 = tmp1 - tmp2;
-
-        p[0] = (int16_t)((tmp10 + tmp11) << DV_FDCT_PASS1_BITS);
-        p[4] = (int16_t)((tmp10 - tmp11) << DV_FDCT_PASS1_BITS);
-
-        /* Even rotator: sqrt(2) * (c2*e2 +/- c6*e3). */
-        z1 = tmp13 * DV_FDCT_FIX_1_306562965 + tmp12 * DV_FDCT_FIX_0_541196100;
-        z2 = tmp13 * DV_FDCT_FIX_0_541196100 - tmp12 * DV_FDCT_FIX_1_306562965;
-        p[2] = (int16_t)dv_fdct_descale(z1, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
-        p[6] = (int16_t)dv_fdct_descale(z2, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
-
-        /* Odd part per LL&M figure 8 (cK = cos(K*pi/16)). */
-        z1 = tmp4 + tmp7;
-        z2 = tmp5 + tmp6;
-        z3 = tmp4 + tmp6;
-        z4 = tmp5 + tmp7;
-        z5 = (z3 + z4) * DV_FDCT_FIX_1_175875602; /* sqrt(2) * c3 */
-
-        tmp4 = tmp4 * DV_FDCT_FIX_0_298631336;
-        tmp5 = tmp5 * DV_FDCT_FIX_2_053119869;
-        tmp6 = tmp6 * DV_FDCT_FIX_3_072711026;
-        tmp7 = tmp7 * DV_FDCT_FIX_1_501321110;
-        z1 = z1 * -DV_FDCT_FIX_0_899976223;
-        z2 = z2 * -DV_FDCT_FIX_2_562915447;
-        z3 = z3 * -DV_FDCT_FIX_1_961570560;
-        z4 = z4 * -DV_FDCT_FIX_0_390180644;
-
-        z3 += z5;
-        z4 += z5;
-
-        p[7] = (int16_t)dv_fdct_descale(tmp4 + z1 + z3, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
-        p[5] = (int16_t)dv_fdct_descale(tmp5 + z2 + z4, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
-        p[3] = (int16_t)dv_fdct_descale(tmp6 + z2 + z3, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
-        p[1] = (int16_t)dv_fdct_descale(tmp7 + z1 + z4, DV_FDCT_CONST_BITS - DV_FDCT_PASS1_BITS);
-    }
-
-    /* Pass 2: columns. */
-    for (int i = 0; i < 8; ++i) {
-        int16_t *p = blk + i;
-        tmp0 = (int32_t)p[0] + p[56];
-        tmp7 = (int32_t)p[0] - p[56];
-        tmp1 = (int32_t)p[8] + p[48];
-        tmp6 = (int32_t)p[8] - p[48];
-        tmp2 = (int32_t)p[16] + p[40];
-        tmp5 = (int32_t)p[16] - p[40];
-        tmp3 = (int32_t)p[24] + p[32];
-        tmp4 = (int32_t)p[24] - p[32];
-
-        tmp10 = tmp0 + tmp3;
-        tmp13 = tmp0 - tmp3;
-        tmp11 = tmp1 + tmp2;
-        tmp12 = tmp1 - tmp2;
-
-        p[0] = (int16_t)dv_fdct_descale(tmp10 + tmp11, DV_FDCT_PASS1_BITS);
-        p[32] = (int16_t)dv_fdct_descale(tmp10 - tmp11, DV_FDCT_PASS1_BITS);
-
-        z1 = tmp13 * DV_FDCT_FIX_1_306562965 + tmp12 * DV_FDCT_FIX_0_541196100;
-        z2 = tmp13 * DV_FDCT_FIX_0_541196100 - tmp12 * DV_FDCT_FIX_1_306562965;
-        p[16] = (int16_t)dv_fdct_descale(z1, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
-        p[48] = (int16_t)dv_fdct_descale(z2, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
-
-        z1 = tmp4 + tmp7;
-        z2 = tmp5 + tmp6;
-        z3 = tmp4 + tmp6;
-        z4 = tmp5 + tmp7;
-        z5 = (z3 + z4) * DV_FDCT_FIX_1_175875602;
-
-        tmp4 = tmp4 * DV_FDCT_FIX_0_298631336;
-        tmp5 = tmp5 * DV_FDCT_FIX_2_053119869;
-        tmp6 = tmp6 * DV_FDCT_FIX_3_072711026;
-        tmp7 = tmp7 * DV_FDCT_FIX_1_501321110;
-        z1 = z1 * -DV_FDCT_FIX_0_899976223;
-        z2 = z2 * -DV_FDCT_FIX_2_562915447;
-        z3 = z3 * -DV_FDCT_FIX_1_961570560;
-        z4 = z4 * -DV_FDCT_FIX_0_390180644;
-
-        z3 += z5;
-        z4 += z5;
-
-        p[56] = (int16_t)dv_fdct_descale(tmp4 + z1 + z3, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
-        p[40] = (int16_t)dv_fdct_descale(tmp5 + z2 + z4, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
-        p[24] = (int16_t)dv_fdct_descale(tmp6 + z2 + z3, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
-        p[8] = (int16_t)dv_fdct_descale(tmp7 + z1 + z4, DV_FDCT_CONST_BITS + DV_FDCT_PASS1_BITS);
-    }
-}
-
-static void dv_jpeg_build_qtables(int quality, int qt_luma[64], int qt_chroma[64]) {
-    if (quality < 1) {
-        quality = 1;
-    } else if (quality > 100) {
-        quality = 100;
-    }
-    int scale = (quality < 50) ? (5000 / quality) : (200 - quality * 2);
-    for (int i = 0; i < 64; ++i) {
-        int l = ((int)dv_jpeg_qt_luma_base[i] * scale + 50) / 100;
-        int c = ((int)dv_jpeg_qt_chroma_base[i] * scale + 50) / 100;
-        if (l < 1) l = 1;
-        if (l > 255) l = 255;
-        if (c < 1) c = 1;
-        if (c > 255) c = 255;
-        qt_luma[i] = l;
-        qt_chroma[i] = c;
-    }
-}
-
-static int dv_jpeg_bit_len(int v) {
-    int n = 0;
-    while (v) {
-        ++n;
-        v >>= 1;
-    }
-    return n;
-}
-
-static void dv_jpeg_emit_amp(dv_jpeg_bw_t *bw, int v, int nbits) {
-    if (nbits <= 0) {
-        return;
-    }
-    if (v < 0) {
-        v += (1 << nbits) - 1;
-    }
-    dv_jpeg_write_bits(bw, (uint32_t)v, nbits);
-}
-
-static int dv_jpeg_quantize(int coef, int q) {
-    int div = q * 8; /* integer FDCT output is scaled up by 8 */
-    if (coef < 0) {
-        return -((-coef + div / 2) / div);
-    }
-    return (coef + div / 2) / div;
-}
-
-static void dv_jpeg_encode_block(dv_jpeg_bw_t *bw,
-                                 const dv_jpeg_huff_t *dc,
-                                 const dv_jpeg_huff_t *ac,
-                                 const int16_t blk[64],
-                                 const int qt[64],
-                                 int *prev_dc) {
-    int q[64];
-    for (int i = 0; i < 64; ++i) {
-        q[i] = dv_jpeg_quantize(blk[i], qt[i]);
-    }
-
-    int diff = q[0] - *prev_dc;
-    *prev_dc = q[0];
-    int cat = dv_jpeg_bit_len(diff < 0 ? -diff : diff);
-    dv_jpeg_write_bits(bw, dc->code[cat], dc->size[cat]);
-    dv_jpeg_emit_amp(bw, diff, cat);
-
-    int run = 0;
-    for (int k = 1; k < 64; ++k) {
-        int val = q[dv_jpeg_zigzag[k]];
-        if (val == 0) {
-            ++run;
-            continue;
-        }
-        while (run > 15) {
-            dv_jpeg_write_bits(bw, ac->code[0xF0], ac->size[0xF0]);
-            run -= 16;
-        }
-        cat = dv_jpeg_bit_len(val < 0 ? -val : val);
-        int sym = (run << 4) | cat;
-        dv_jpeg_write_bits(bw, ac->code[sym], ac->size[sym]);
-        dv_jpeg_emit_amp(bw, val, cat);
-        run = 0;
-    }
-    if (run > 0) {
-        dv_jpeg_write_bits(bw, ac->code[0x00], ac->size[0x00]);
-    }
-}
-
-static void dv_jpeg_write_dht(dv_jpeg_bw_t *bw, uint8_t class_id,
-                              const uint8_t bits[17], const uint8_t *vals, int nvals) {
-    dv_jpeg_raw_u8(bw, 0xFF);
-    dv_jpeg_raw_u8(bw, 0xC4);
-    dv_jpeg_raw_u16(bw, (uint16_t)(2 + 1 + 16 + nvals));
-    dv_jpeg_raw_u8(bw, class_id);
-    for (int i = 1; i <= 16; ++i) {
-        dv_jpeg_raw_u8(bw, bits[i]);
-    }
-    for (int i = 0; i < nvals; ++i) {
-        dv_jpeg_raw_u8(bw, vals[i]);
-    }
-}
-
-/* Encodes packed RGB888 as a baseline 4:2:0 JFIF JPEG into dst.
- * Returns false on invalid input, buffer overflow, or cooperative abort. */
-static bool dv_jpeg_encode_rgb(const uint8_t *rgb, int w, int h, int quality,
-                               uint8_t *dst, size_t dst_cap, size_t *out_len,
-                               dv_jpeg_abort_fn abort_fn, void *abort_ctx) {
-    if (!rgb || !dst || !out_len || w <= 0 || h <= 0) {
-        return false;
-    }
-    *out_len = 0;
-
-    int qt_luma[64];
-    int qt_chroma[64];
-    dv_jpeg_build_qtables(quality, qt_luma, qt_chroma);
-
-    dv_jpeg_huff_t dc_luma, ac_luma, dc_chroma, ac_chroma;
-    dv_jpeg_build_huff(&dc_luma, dv_jpeg_dc_luma_bits, dv_jpeg_dc_luma_vals, 12);
-    dv_jpeg_build_huff(&ac_luma, dv_jpeg_ac_luma_bits, dv_jpeg_ac_luma_vals, 162);
-    dv_jpeg_build_huff(&dc_chroma, dv_jpeg_dc_chroma_bits, dv_jpeg_dc_chroma_vals, 12);
-    dv_jpeg_build_huff(&ac_chroma, dv_jpeg_ac_chroma_bits, dv_jpeg_ac_chroma_vals, 162);
-
-    dv_jpeg_bw_t bw;
-    memset(&bw, 0, sizeof(bw));
-    bw.buf = dst;
-    bw.cap = dst_cap;
-
-    /* SOI + JFIF APP0. */
-    dv_jpeg_raw_u8(&bw, 0xFF);
-    dv_jpeg_raw_u8(&bw, 0xD8);
-    dv_jpeg_raw_u8(&bw, 0xFF);
-    dv_jpeg_raw_u8(&bw, 0xE0);
-    dv_jpeg_raw_u16(&bw, 16);
-    dv_jpeg_raw_u8(&bw, 'J');
-    dv_jpeg_raw_u8(&bw, 'F');
-    dv_jpeg_raw_u8(&bw, 'I');
-    dv_jpeg_raw_u8(&bw, 'F');
-    dv_jpeg_raw_u8(&bw, 0x00);
-    dv_jpeg_raw_u8(&bw, 1); /* major */
-    dv_jpeg_raw_u8(&bw, 1); /* minor */
-    dv_jpeg_raw_u8(&bw, 0); /* density units */
-    dv_jpeg_raw_u16(&bw, 1);
-    dv_jpeg_raw_u16(&bw, 1);
-    dv_jpeg_raw_u8(&bw, 0);
-    dv_jpeg_raw_u8(&bw, 0);
-
-    /* DQT: luminance table 0, chrominance table 1. */
-    dv_jpeg_raw_u8(&bw, 0xFF);
-    dv_jpeg_raw_u8(&bw, 0xDB);
-    dv_jpeg_raw_u16(&bw, 2 + 65 + 65);
-    dv_jpeg_raw_u8(&bw, 0x00);
-    for (int i = 0; i < 64; ++i) {
-        dv_jpeg_raw_u8(&bw, (uint8_t)qt_luma[dv_jpeg_zigzag[i]]);
-    }
-    dv_jpeg_raw_u8(&bw, 0x01);
-    for (int i = 0; i < 64; ++i) {
-        dv_jpeg_raw_u8(&bw, (uint8_t)qt_chroma[dv_jpeg_zigzag[i]]);
-    }
-
-    /* SOF0: 8-bit, 3 components, Y 2x2, Cb/Cr 1x1 (4:2:0). */
-    dv_jpeg_raw_u8(&bw, 0xFF);
-    dv_jpeg_raw_u8(&bw, 0xC0);
-    dv_jpeg_raw_u16(&bw, 17);
-    dv_jpeg_raw_u8(&bw, 8);
-    dv_jpeg_raw_u16(&bw, (uint16_t)h);
-    dv_jpeg_raw_u16(&bw, (uint16_t)w);
-    dv_jpeg_raw_u8(&bw, 3);
-    dv_jpeg_raw_u8(&bw, 1);
-    dv_jpeg_raw_u8(&bw, 0x22);
-    dv_jpeg_raw_u8(&bw, 0);
-    dv_jpeg_raw_u8(&bw, 2);
-    dv_jpeg_raw_u8(&bw, 0x11);
-    dv_jpeg_raw_u8(&bw, 1);
-    dv_jpeg_raw_u8(&bw, 3);
-    dv_jpeg_raw_u8(&bw, 0x11);
-    dv_jpeg_raw_u8(&bw, 1);
-
-    /* DHT: standard Annex-K tables. */
-    dv_jpeg_write_dht(&bw, 0x00, dv_jpeg_dc_luma_bits, dv_jpeg_dc_luma_vals, 12);
-    dv_jpeg_write_dht(&bw, 0x10, dv_jpeg_ac_luma_bits, dv_jpeg_ac_luma_vals, 162);
-    dv_jpeg_write_dht(&bw, 0x01, dv_jpeg_dc_chroma_bits, dv_jpeg_dc_chroma_vals, 12);
-    dv_jpeg_write_dht(&bw, 0x11, dv_jpeg_ac_chroma_bits, dv_jpeg_ac_chroma_vals, 162);
-
-    /* SOS. */
-    dv_jpeg_raw_u8(&bw, 0xFF);
-    dv_jpeg_raw_u8(&bw, 0xDA);
-    dv_jpeg_raw_u16(&bw, 12);
-    dv_jpeg_raw_u8(&bw, 3);
-    dv_jpeg_raw_u8(&bw, 1);
-    dv_jpeg_raw_u8(&bw, 0x00);
-    dv_jpeg_raw_u8(&bw, 2);
-    dv_jpeg_raw_u8(&bw, 0x11);
-    dv_jpeg_raw_u8(&bw, 3);
-    dv_jpeg_raw_u8(&bw, 0x11);
-    dv_jpeg_raw_u8(&bw, 0);
-    dv_jpeg_raw_u8(&bw, 63);
-    dv_jpeg_raw_u8(&bw, 0);
-
-    if (bw.overflow) {
-        return false;
-    }
-
-    int prev_dc[3] = {0, 0, 0};
-    int mcu_w = (w + 15) / 16;
-    int mcu_h = (h + 15) / 16;
-    int16_t yblk[4][64];
-    int16_t cbblk[64];
-    int16_t crblk[64];
-
-    for (int my = 0; my < mcu_h; ++my) {
-        if (abort_fn && (my & 3) == 0 && abort_fn(abort_ctx)) {
-            return false;
-        }
-        for (int mx = 0; mx < mcu_w; ++mx) {
-            memset(cbblk, 0, sizeof(cbblk));
-            memset(crblk, 0, sizeof(crblk));
-
-            for (int yy = 0; yy < 16; ++yy) {
-                int sy = my * 16 + yy;
-                if (sy >= h) {
-                    sy = h - 1;
-                }
-                const uint8_t *row = rgb + (size_t)sy * (size_t)w * 3u;
-                for (int xx = 0; xx < 16; ++xx) {
-                    int sx = mx * 16 + xx;
-                    if (sx >= w) {
-                        sx = w - 1;
-                    }
-                    const uint8_t *px = row + (size_t)sx * 3u;
-                    int r = px[0];
-                    int g = px[1];
-                    int b = px[2];
-                    int yv = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
-                    int cbv = (-11059 * r - 21709 * g + 32768 * b + 8421376) >> 16;
-                    int crv = (32768 * r - 27439 * g - 5329 * b + 8421376) >> 16;
-                    if (yv < 0) yv = 0; else if (yv > 255) yv = 255;
-                    if (cbv < 0) cbv = 0; else if (cbv > 255) cbv = 255;
-                    if (crv < 0) crv = 0; else if (crv > 255) crv = 255;
-
-                    int bi = ((yy >> 3) << 1) | (xx >> 3);
-                    int bo = (yy & 7) * 8 + (xx & 7);
-                    yblk[bi][bo] = (int16_t)(yv - 128);
-                    int ci = (yy >> 1) * 8 + (xx >> 1);
-                    cbblk[ci] = (int16_t)(cbblk[ci] + cbv);
-                    crblk[ci] = (int16_t)(crblk[ci] + crv);
-                }
-            }
-            for (int i = 0; i < 64; ++i) {
-                /* 2x2 chroma average, then level-shift to signed samples. */
-                cbblk[i] = (int16_t)(((cbblk[i] + 2) >> 2) - 128);
-                crblk[i] = (int16_t)(((crblk[i] + 2) >> 2) - 128);
-            }
-
-            for (int bi = 0; bi < 4; ++bi) {
-                dv_fdct_8x8(yblk[bi]);
-                dv_jpeg_encode_block(&bw, &dc_luma, &ac_luma, yblk[bi], qt_luma, &prev_dc[0]);
-            }
-            dv_fdct_8x8(cbblk);
-            dv_jpeg_encode_block(&bw, &dc_chroma, &ac_chroma, cbblk, qt_chroma, &prev_dc[1]);
-            dv_fdct_8x8(crblk);
-            dv_jpeg_encode_block(&bw, &dc_chroma, &ac_chroma, crblk, qt_chroma, &prev_dc[2]);
-
-            if (bw.overflow) {
-                return false;
-            }
-        }
-    }
-
-    dv_jpeg_flush_bits(&bw);
-    dv_jpeg_raw_u8(&bw, 0xFF);
-    dv_jpeg_raw_u8(&bw, 0xD9); /* EOI */
-    if (bw.overflow) {
-        return false;
-    }
-    *out_len = bw.len;
     return true;
 }
 
@@ -1247,6 +771,533 @@ static bool dv_parse_target_id_json(const char *body, int *out_tid) {
     }
     *out_tid = (int)val;
     return true;
+}
+
+static bool dv_trial_valid_id(const char *s) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    size_t n = 0;
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '-')) {
+            return false;
+        }
+        if (++n > 48u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const char *dv_json_find_value(const char *body, const char *key_name) {
+    if (!body || !key_name) {
+        return NULL;
+    }
+    char needle[64];
+    int n = snprintf(needle, sizeof(needle), "\"%s\"", key_name);
+    if (n <= 0 || (size_t)n >= sizeof(needle)) {
+        return NULL;
+    }
+    const char *k = strstr(body, needle);
+    if (!k) {
+        return NULL;
+    }
+    const char *p = k + (size_t)n;
+    while (*p && isspace((unsigned char)*p)) {
+        ++p;
+    }
+    if (*p != ':') {
+        return NULL;
+    }
+    ++p;
+    while (*p && isspace((unsigned char)*p)) {
+        ++p;
+    }
+    return p;
+}
+
+static bool dv_json_get_string(const char *body, const char *key_name, char *out, size_t cap) {
+    if (!out || cap == 0) {
+        return false;
+    }
+    const char *p = dv_json_find_value(body, key_name);
+    if (!p || *p != '"') {
+        return false;
+    }
+    ++p;
+    size_t len = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\') {
+            return false;
+        }
+        if (len + 1u >= cap) {
+            return false;
+        }
+        out[len++] = *p++;
+    }
+    if (*p != '"') {
+        return false;
+    }
+    out[len] = '\0';
+    return true;
+}
+
+static bool dv_json_get_u64(const char *body, const char *key_name, uint64_t *out) {
+    if (!out) {
+        return false;
+    }
+    const char *p = dv_json_find_value(body, key_name);
+    if (!p || !isdigit((unsigned char)*p)) {
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(p, &end, 10);
+    if (errno != 0 || end == p) {
+        return false;
+    }
+    if (*end != '\0' && !isspace((unsigned char)*end) && *end != ',' && *end != '}') {
+        return false;
+    }
+    *out = (uint64_t)v;
+    return true;
+}
+
+static bool dv_json_get_bool(const char *body, const char *key_name, bool *out) {
+    if (!out) {
+        return false;
+    }
+    const char *p = dv_json_find_value(body, key_name);
+    if (!p) {
+        return false;
+    }
+    if (strncmp(p, "true", 4) == 0) {
+        *out = true;
+        return true;
+    }
+    if (strncmp(p, "false", 5) == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool dv_json_get_double(const char *body, const char *key_name, double *out) {
+    if (!out) {
+        return false;
+    }
+    const char *p = dv_json_find_value(body, key_name);
+    if (!p) {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (errno != 0 || end == p || !isfinite(v)) {
+        return false;
+    }
+    if (*end != '\0' && !isspace((unsigned char)*end) && *end != ',' && *end != '}') {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool dv_query_get_param(const char *query, const char *key, char *out, size_t cap) {
+    if (!query || !key || !out || cap == 0) {
+        return false;
+    }
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t seg_len = amp ? (size_t)(amp - p) : strlen(p);
+        if (seg_len > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            size_t vlen = seg_len - klen - 1u;
+            if (vlen + 1u > cap) {
+                return false;
+            }
+            memcpy(out, p + klen + 1u, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+        if (!amp) {
+            break;
+        }
+        p = amp + 1;
+    }
+    return false;
+}
+
+static const char *dv_trial_rec_state_str(int s) {
+    switch (s) {
+        case DV_TRIAL_REC_IDLE:      return "idle";
+        case DV_TRIAL_REC_RECORDING: return "recording";
+        case DV_TRIAL_REC_SEALING:   return "sealing";
+        case DV_TRIAL_REC_SEALED:    return "sealed";
+        case DV_TRIAL_REC_ABORTED:   return "aborted";
+        case DV_TRIAL_REC_ERROR:     return "error";
+        default:                     return "error";
+    }
+}
+
+static const char *dv_trial_mark_state_str(int s) {
+    switch (s) {
+        case DV_TRIAL_MARK_NONE:   return "none";
+        case DV_TRIAL_MARK_ARMED:  return "armed";
+        case DV_TRIAL_MARK_MARKED: return "marked";
+        default:                   return "none";
+    }
+}
+
+static const char *dv_trial_snap_state_str(int s) {
+    switch (s) {
+        case DV_TRIAL_SNAP_IDLE:    return "idle";
+        case DV_TRIAL_SNAP_ARMED:   return "armed";
+        case DV_TRIAL_SNAP_WRITING: return "writing";
+        case DV_TRIAL_SNAP_READY:   return "ready";
+        case DV_TRIAL_SNAP_ERROR:   return "error";
+        default:                    return "error";
+    }
+}
+
+static const char *dv_bayer_phase_str(int p) {
+    switch (p) {
+        case DV_BAYER_RG10: return "RG10";
+        case DV_BAYER_BG10: return "BG10";
+        case DV_BAYER_GB10: return "GB10";
+        case DV_BAYER_GR10: return "GR10";
+        default:            return "BG10";
+    }
+}
+
+static void dv_trial_copy_str(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1u;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static bool dv_trial_write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, p + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool dv_trial_write_file_atomic(const char *final_path, const void *buf, size_t len) {
+    char tmp[576];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", final_path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        return false;
+    }
+    (void)unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    bool ok = dv_trial_write_all_fd(fd, buf, len);
+    if (ok && fsync(fd) != 0) {
+        ok = false;
+    }
+    if (close(fd) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        (void)unlink(tmp);
+        return false;
+    }
+    if (rename(tmp, final_path) != 0) {
+        (void)unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+/* Seal or abort a detached recording FILE outside trial_mu so vision loop never stalls on fsync. */
+static bool dv_trial_finish_detached_file(FILE *fp, const char *tmp_path, const char *final_path,
+                                          uint64_t recorded_pairs, bool seal) {
+    if (!fp) {
+        return false;
+    }
+    bool ok = true;
+    if (seal) {
+        if (fprintf(fp, "{\"recorded_pairs\":%" PRIu64 "}\n", recorded_pairs) < 0) {
+            ok = false;
+        }
+        if (ok && fflush(fp) != 0) {
+            ok = false;
+        }
+        int fd = fileno(fp);
+        if (ok && fd >= 0 && fsync(fd) != 0) {
+            ok = false;
+        }
+    }
+    if (fclose(fp) != 0) {
+        ok = false;
+    }
+    if (seal && ok) {
+        if (rename(tmp_path, final_path) != 0) {
+            (void)unlink(tmp_path);
+            return false;
+        }
+        return true;
+    }
+    (void)unlink(tmp_path);
+    return false;
+}
+
+static void dv_trial_format_status_json(dv_http_server_t *srv, dv_sb_t *sb) {
+    dv_trial_caps_t caps;
+    uint64_t latest_pair_seq;
+    dv_trial_rec_t rec;
+    dv_trial_snap_t snap;
+
+    pthread_mutex_lock(&srv->trial_mu);
+    caps = srv->trial_caps;
+    latest_pair_seq = srv->trial_latest_pair_seq;
+    rec = srv->trial_rec;
+    snap = srv->trial_snap;
+    pthread_mutex_unlock(&srv->trial_mu);
+
+    char crc_str[16];
+    if (caps.has_calib) {
+        snprintf(crc_str, sizeof(crc_str), "%08" PRIx32, caps.calib_crc32);
+    } else {
+        crc_str[0] = '\0';
+    }
+
+    bool rec_active = (rec.state == DV_TRIAL_REC_RECORDING || rec.state == DV_TRIAL_REC_SEALING);
+    char buf[2048];
+    int n = snprintf(
+        buf, sizeof(buf),
+        "{\"ok\":true,\"enabled\":%s,\"v2_fp16_active\":%s,\"has_calib\":%s,"
+        "\"calib_crc32\":\"%s\",\"sizes\":[[%u,%u],[%u,%u]],\"flip_180\":[%d,%d],"
+        "\"bayer_phase\":[\"%s\",\"%s\"],\"stream_gen\":%" PRIu64 ",\"latest_pair_seq\":%" PRIu64 ","
+        "\"recording\":{\"active\":%s,\"state\":\"%s\",\"kind\":\"%s\",\"session_id\":\"%s\","
+        "\"started_after_pair_seq\":%" PRIu64 ",\"first_pair_seq\":%" PRIu64 ",\"last_pair_seq\":%" PRIu64 ","
+        "\"recorded_pairs\":%" PRIu64 ",\"bytes_written\":%" PRIu64 ","
+        "\"mark_state\":\"%s\",\"mark_requested_after_pair_seq\":%" PRIu64 ","
+        "\"move_start_pair_seq\":%" PRIu64 ",\"stationary_end_pair_seq\":%" PRIu64 ","
+        "\"error\":\"%s\"},"
+        "\"snapshot\":{\"state\":\"%s\",\"snapshot_id\":\"%s\",\"pair_seq\":%" PRIu64 ","
+        "\"sync_delta_ms\":%.3f,\"cam0_seq\":%" PRIu32 ",\"cam1_seq\":%" PRIu32 ","
+        "\"cam0_ts_us\":%" PRIu64 ",\"cam1_ts_us\":%" PRIu64 ","
+        "\"sizes\":[[%d,%d],[%d,%d]],\"error\":\"%s\"}}",
+        caps.enabled ? "true" : "false",
+        caps.v2_fp16_active ? "true" : "false",
+        caps.has_calib ? "true" : "false",
+        crc_str,
+        caps.w0, caps.h0, caps.w1, caps.h1,
+        caps.flip_180[0], caps.flip_180[1],
+        dv_bayer_phase_str(caps.bayer_phase[0]),
+        dv_bayer_phase_str(caps.bayer_phase[1]),
+        caps.stream_gen,
+        latest_pair_seq,
+        rec_active ? "true" : "false",
+        dv_trial_rec_state_str(rec.state),
+        rec.kind,
+        rec.session_id,
+        rec.started_after_pair_seq,
+        rec.first_pair_seq,
+        rec.last_pair_seq,
+        rec.recorded_pairs,
+        rec.bytes_written,
+        dv_trial_mark_state_str(rec.mark_state),
+        rec.mark_requested_after_pair_seq,
+        rec.move_start_pair_seq,
+        rec.stationary_end_pair_seq,
+        rec.error_msg,
+        dv_trial_snap_state_str(snap.state),
+        snap.snapshot_id,
+        snap.pair_seq,
+        isfinite(snap.sync_delta_ms) ? snap.sync_delta_ms : 0.0,
+        snap.cam_seq[0], snap.cam_seq[1],
+        snap.cam_ts_us[0], snap.cam_ts_us[1],
+        snap.width[0], snap.height[0], snap.width[1], snap.height[1],
+        snap.error_msg);
+    if (n > 0) {
+        size_t len = (size_t)n;
+        if (len >= sizeof(buf)) {
+            len = sizeof(buf) - 1u;
+        }
+        dv_sb_append_mem(sb, buf, len);
+    }
+}
+
+static int dv_send_file_no_store(dv_http_server_t *srv, int cfd, const char *path,
+                                 const char *content_type, bool is_head, bool use_ka) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        const char *nf = "{\"ok\":false,\"error\":\"not found\"}";
+        return dv_send_response(srv, cfd, 404, "Not Found", "application/json",
+                                NULL, nf, strlen(nf), 0, use_ka);
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        const char *nf = "{\"ok\":false,\"error\":\"not found\"}";
+        return dv_send_response(srv, cfd, 404, "Not Found", "application/json",
+                                NULL, nf, strlen(nf), 0, use_ka);
+    }
+    size_t fsize = (size_t)st.st_size;
+    int rc = dv_send_response(srv, cfd, 200, "OK", content_type, NULL,
+                              NULL, 0, fsize, use_ka);
+    if (rc != 0 || is_head || fsize == 0) {
+        close(fd);
+        return rc;
+    }
+    uint8_t chunk[32768];
+    size_t sent = 0;
+    while (sent < fsize) {
+        size_t to_read = fsize - sent;
+        if (to_read > sizeof(chunk)) {
+            to_read = sizeof(chunk);
+        }
+        ssize_t r = read(fd, chunk, to_read);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            rc = -1;
+            break;
+        }
+        if (r == 0) {
+            rc = -1;
+            break;
+        }
+        if (dv_send_all(srv, cfd, chunk, (size_t)r) != 0) {
+            rc = -1;
+            break;
+        }
+        sent += (size_t)r;
+    }
+    close(fd);
+    return rc;
+}
+
+static void *dv_trial_snap_writer_main(void *arg) {
+    dv_http_server_t *srv = (dv_http_server_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&srv->trial_mu);
+        while (!srv->trial_snap_stop && !srv->trial_snap.has_work) {
+            pthread_cond_wait(&srv->trial_snap_cv, &srv->trial_mu);
+        }
+        if (srv->trial_snap_stop) {
+            pthread_mutex_unlock(&srv->trial_mu);
+            break;
+        }
+        /* Extract job metadata; buffers stay exclusively owned by writer while state == WRITING. */
+        char snap_id[64];
+        dv_trial_copy_str(snap_id, sizeof(snap_id), srv->trial_snap.snapshot_id);
+        char trial_dir[DV_MAX_PATH_LEN];
+        dv_trial_copy_str(trial_dir, sizeof(trial_dir), srv->cfg.trial_dir);
+        dv_trial_caps_t caps = srv->trial_caps;
+        uint64_t pair_seq = srv->trial_snap.pair_seq;
+        double sync_delta_ms = srv->trial_snap.sync_delta_ms;
+        uint32_t cam_seq[2] = {srv->trial_snap.cam_seq[0], srv->trial_snap.cam_seq[1]};
+        uint64_t cam_ts[2] = {srv->trial_snap.cam_ts_us[0], srv->trial_snap.cam_ts_us[1]};
+        int width[2] = {srv->trial_snap.width[0], srv->trial_snap.width[1]};
+        int height[2] = {srv->trial_snap.height[0], srv->trial_snap.height[1]};
+        int stride[2] = {srv->trial_snap.stride[0], srv->trial_snap.stride[1]};
+        int bayer[2] = {srv->trial_snap.bayer_phase[0], srv->trial_snap.bayer_phase[1]};
+        int flip[2] = {srv->trial_snap.flip_180[0], srv->trial_snap.flip_180[1]};
+        size_t raw_len[2] = {srv->trial_snap.raw_len[0], srv->trial_snap.raw_len[1]};
+        const uint8_t *raw_ptr[2] = {srv->trial_snap.raw_buf[0], srv->trial_snap.raw_buf[1]};
+        pthread_mutex_unlock(&srv->trial_mu);
+
+        bool ok = true;
+        char err[128];
+        err[0] = '\0';
+
+        char snap_dir[512];
+        char p_cam0[576], p_cam1[576], p_manifest[576];
+        int dn = snprintf(snap_dir, sizeof(snap_dir), "%s/snap_%s", trial_dir, snap_id);
+        if (dn <= 0 || (size_t)dn >= sizeof(snap_dir)) {
+            ok = false;
+            dv_trial_copy_str(err, sizeof(err), "snapshot_path_too_long");
+        }
+        if (ok) {
+            (void)mkdir(trial_dir, 0700);
+            if (mkdir(snap_dir, 0700) != 0 && errno != EEXIST) {
+                ok = false;
+                dv_trial_copy_str(err, sizeof(err), "mkdir_failed");
+            }
+        }
+        if (ok) {
+            snprintf(p_cam0, sizeof(p_cam0), "%s/cam0.raw10", snap_dir);
+            snprintf(p_cam1, sizeof(p_cam1), "%s/cam1.raw10", snap_dir);
+            snprintf(p_manifest, sizeof(p_manifest), "%s/manifest.json", snap_dir);
+            if (!dv_trial_write_file_atomic(p_cam0, raw_ptr[0], raw_len[0]) ||
+                !dv_trial_write_file_atomic(p_cam1, raw_ptr[1], raw_len[1])) {
+                ok = false;
+                dv_trial_copy_str(err, sizeof(err), "raw10_write_failed");
+            }
+        }
+        if (ok) {
+            char crc_str[16];
+            if (caps.has_calib) {
+                snprintf(crc_str, sizeof(crc_str), "%08" PRIx32, caps.calib_crc32);
+            } else {
+                crc_str[0] = '\0';
+            }
+            char manifest[1024];
+            int mn = snprintf(
+                manifest, sizeof(manifest),
+                "{\"version\":1,\"snapshot_id\":\"%s\",\"pair_seq\":%" PRIu64 ","
+                "\"stream_gen\":%" PRIu64 ",\"calib_crc32\":\"%s\",\"sync_delta_ms\":%.4f,"
+                "\"cams\":["
+                "{\"cam\":0,\"seq\":%" PRIu32 ",\"timestamp_us\":%" PRIu64 ","
+                "\"width\":%d,\"height\":%d,\"stride\":%d,\"bayer_phase\":\"%s\","
+                "\"flip_180\":%d,\"data_bytes\":%zu},"
+                "{\"cam\":1,\"seq\":%" PRIu32 ",\"timestamp_us\":%" PRIu64 ","
+                "\"width\":%d,\"height\":%d,\"stride\":%d,\"bayer_phase\":\"%s\","
+                "\"flip_180\":%d,\"data_bytes\":%zu}]}\n",
+                snap_id, pair_seq, caps.stream_gen, crc_str,
+                isfinite(sync_delta_ms) ? sync_delta_ms : 0.0,
+                cam_seq[0], cam_ts[0], width[0], height[0], stride[0],
+                dv_bayer_phase_str(bayer[0]), flip[0], raw_len[0],
+                cam_seq[1], cam_ts[1], width[1], height[1], stride[1],
+                dv_bayer_phase_str(bayer[1]), flip[1], raw_len[1]);
+            if (mn <= 0 || (size_t)mn >= sizeof(manifest) ||
+                !dv_trial_write_file_atomic(p_manifest, manifest, (size_t)mn)) {
+                ok = false;
+                dv_trial_copy_str(err, sizeof(err), "manifest_write_failed");
+            }
+        }
+
+        pthread_mutex_lock(&srv->trial_mu);
+        srv->trial_snap.has_work = false;
+        if (ok) {
+            srv->trial_snap.state = DV_TRIAL_SNAP_READY;
+            srv->trial_snap.error_msg[0] = '\0';
+        } else {
+            srv->trial_snap.state = DV_TRIAL_SNAP_ERROR;
+            dv_trial_copy_str(srv->trial_snap.error_msg, sizeof(srv->trial_snap.error_msg), err);
+        }
+        pthread_mutex_unlock(&srv->trial_mu);
+    }
+    return NULL;
 }
 
 static int dv_ci_prefix(const char *line, const char *prefix) {
@@ -1455,6 +1506,12 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
             send_rc = dv_send_response(srv, cfd,200, "OK", "text/html; charset=utf-8", NULL,
                                        is_head ? NULL : DV_THIN_UI_HTML,
                                        is_head ? 0 : ui_len, ui_len, use_ka);
+        } else if ((is_get || is_head) &&
+                   (!strcmp(raw_path, "/motion") || !strcmp(raw_path, "/motion/"))) {
+            size_t len = sizeof(DV_MOTION_HTML) - 1;
+            send_rc = dv_send_response(srv, cfd, 200, "OK", "text/html; charset=utf-8",
+                                       NULL, is_head ? NULL : DV_MOTION_HTML,
+                                       is_head ? 0 : len, len, use_ka);
         } else if ((is_get || is_head) && strcmp(raw_path, "/api/health") == 0) {
             const char *body = "{\"ok\":true,\"service\":\"dualvisiond\"}";
             size_t blen = strlen(body);
@@ -1482,7 +1539,11 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
         } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/target") == 0) {
             const char *body = req + hdr_len;
             int tid = -1;
-            if (!dv_parse_target_id_json(body, &tid)) {
+            if (srv->cfg.target_read_only) {
+                const char *err = "{\"ok\":false,\"error\":\"CLI target locked\"}";
+                send_rc = dv_send_response(srv,cfd,403,"Forbidden","application/json",
+                                           NULL,err,strlen(err),0,use_ka);
+            } else if (!dv_parse_target_id_json(body, &tid)) {
                 const char *err = "{\"ok\":false,\"error\":\"invalid target_id (expected 0..9)\"}";
                 send_rc = dv_send_response(srv, cfd,400, "Bad Request", "application/json",
                                            NULL, err, strlen(err), 0, use_ka);
@@ -1499,6 +1560,44 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                 char resp[64];
                 int rn = snprintf(resp, sizeof(resp), "{\"ok\":true,\"target_id\":%d}", tid);
                 send_rc = dv_send_response(srv, cfd,200, "OK", "application/json", NULL,
+                                           resp, (size_t)rn, 0, use_ka);
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/aa55/manual") == 0) {
+            const char *body = req + hdr_len;
+            dv_aa55_manual_req_t mreq;
+            memset(&mreq, 0, sizeof(mreq));
+            (void)dv_json_get_bool(body, "active", &mreq.active);
+            (void)dv_json_get_bool(body, "motor_on", &mreq.motor_on);
+            (void)dv_json_get_bool(body, "red_on", &mreq.red_on);
+            (void)dv_json_get_bool(body, "ir_on", &mreq.ir_on);
+            double dv = 0.0;
+            if (dv_json_get_double(body, "yaw_deg", &dv)) mreq.yaw_deg = dv;
+            if (dv_json_get_double(body, "pitch_deg", &dv)) mreq.pitch_deg = dv;
+            if (dv_json_get_double(body, "red_ma", &dv)) mreq.red_ma = (int)lround(dv);
+            if (dv_json_get_double(body, "ir_ma", &dv)) mreq.ir_ma = (int)lround(dv);
+
+            pthread_mutex_lock(srv->mu);
+            dv_aa55_manual_fn mcb = srv->aa55_manual_cb;
+            void *mctx = srv->aa55_manual_ctx;
+            if (mcb) {
+                mcb(&mreq, mctx);
+            }
+            pthread_mutex_unlock(srv->mu);
+
+            if (!mcb) {
+                const char *err = "{\"ok\":false,\"error\":\"aa55 uart not attached\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                char resp[160];
+                int rn = snprintf(resp, sizeof(resp),
+                                  "{\"ok\":true,\"active\":%s,\"motor_on\":%s,\"yaw_deg\":%.1f,\"pitch_deg\":%.1f,\"red_ma\":%d,\"ir_ma\":%d}",
+                                  mreq.active ? "true" : "false",
+                                  mreq.motor_on ? "true" : "false",
+                                  mreq.yaw_deg, mreq.pitch_deg,
+                                  (mreq.active && mreq.red_on) ? mreq.red_ma : 0,
+                                  (mreq.active && mreq.ir_on) ? mreq.ir_ma : 0);
+                send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
                                            resp, (size_t)rn, 0, use_ka);
             }
         } else if ((is_get || is_head) &&
@@ -1620,6 +1719,390 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                                                               : "Internal Server Error",
                                            "application/json", NULL,
                                            fail_msg, strlen(fail_msg), 0, use_ka);
+            }
+        } else if (is_get && strcmp(raw_path, "/api/trial/status") == 0) {
+            sb->len = 0;
+            sb->oom = false;
+            dv_trial_format_status_json(srv, sb);
+            if (sb->oom || !sb->data) {
+                const char *err = "{\"ok\":false,\"error\":\"oom\"}";
+                send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                           NULL, err, strlen(err), 0, false);
+                use_ka = false;
+            } else {
+                send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
+                                           sb->data, sb->len, 0, use_ka);
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/trial/record/start") == 0) {
+            const char *body = req + hdr_len;
+            char sid[64], kind[24];
+            uint64_t max_pairs = DV_TRIAL_DEFAULT_MAX_PAIRS;
+            uint64_t max_dur_s = DV_TRIAL_DEFAULT_MAX_DUR_S;
+            uint64_t max_bytes = DV_TRIAL_DEFAULT_MAX_BYTES;
+            if (!dv_json_get_string(body, "session_id", sid, sizeof(sid)) || !dv_trial_valid_id(sid) ||
+                !dv_json_get_string(body, "kind", kind, sizeof(kind)) ||
+                (strcmp(kind, "enrollment") != 0 && strcmp(kind, "holdout") != 0)) {
+                const char *err = "{\"ok\":false,\"error\":\"invalid session_id or kind\"}";
+                send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                (void)dv_json_get_u64(body, "max_pairs", &max_pairs);
+                (void)dv_json_get_u64(body, "max_duration_s", &max_dur_s);
+                (void)dv_json_get_u64(body, "max_bytes", &max_bytes);
+                if (max_pairs == 0 || max_pairs > DV_TRIAL_LIMIT_MAX_PAIRS) {
+                    max_pairs = DV_TRIAL_LIMIT_MAX_PAIRS;
+                }
+                if (max_dur_s == 0 || max_dur_s > DV_TRIAL_LIMIT_MAX_DUR_S) {
+                    max_dur_s = DV_TRIAL_LIMIT_MAX_DUR_S;
+                }
+                if (max_bytes < 4096u) {
+                    max_bytes = 4096u;
+                }
+                if (max_bytes > DV_TRIAL_LIMIT_MAX_BYTES) {
+                    max_bytes = DV_TRIAL_LIMIT_MAX_BYTES;
+                }
+
+                int http_code = 200;
+                const char *http_reason = "OK";
+                const char *err_json = NULL;
+
+                pthread_mutex_lock(&srv->trial_mu);
+                if (!srv->trial_caps.enabled || srv->cfg.trial_dir[0] == '\0') {
+                    http_code = 403;
+                    http_reason = "Forbidden";
+                    err_json = "{\"ok\":false,\"error\":\"trial API is disabled\"}";
+                } else if (!srv->trial_caps.has_calib || !srv->trial_caps.v2_fp16_active) {
+                    http_code = 503;
+                    http_reason = "Service Unavailable";
+                    err_json = "{\"ok\":false,\"error\":\"requires DVSC calibration and active FaceMesh V2 FP16\"}";
+                } else if (srv->trial_rec.state == DV_TRIAL_REC_RECORDING ||
+                           srv->trial_rec.state == DV_TRIAL_REC_SEALING) {
+                    if (strcmp(srv->trial_rec.session_id, sid) == 0 &&
+                        strcmp(srv->trial_rec.kind, kind) == 0) {
+                        /* Idempotent start for the same active session. */
+                        http_code = 200;
+                    } else {
+                        http_code = 409;
+                        http_reason = "Conflict";
+                        err_json = "{\"ok\":false,\"error\":\"another trial recording is already active\"}";
+                    }
+                } else {
+                    (void)mkdir(srv->cfg.trial_dir, 0700);
+                    char tmp_path[512], final_path[512];
+                    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/rec_%s.jsonl.tmp",
+                                      srv->cfg.trial_dir, sid);
+                    int fn = snprintf(final_path, sizeof(final_path), "%s/rec_%s.jsonl",
+                                      srv->cfg.trial_dir, sid);
+                    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path) ||
+                        fn <= 0 || (size_t)fn >= sizeof(final_path)) {
+                        http_code = 500;
+                        http_reason = "Internal Server Error";
+                        err_json = "{\"ok\":false,\"error\":\"recording path too long\"}";
+                    } else {
+                        (void)unlink(tmp_path);
+                        int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                        FILE *fp = (fd >= 0) ? fdopen(fd, "w") : NULL;
+                        if (!fp) {
+                            if (fd >= 0) {
+                                close(fd);
+                            }
+                            http_code = 500;
+                            http_reason = "Internal Server Error";
+                            err_json = "{\"ok\":false,\"error\":\"failed to create recording file\"}";
+                        } else {
+                            int hn = fprintf(
+                                fp,
+                                "{\"version\":1,\"source\":\"rknn_facemesh_v2_fp16\","
+                                "\"calib_crc32\":\"%08" PRIx32 "\",\"sizes\":[[%u,%u],[%u,%u]],"
+                                "\"flip_180\":[%d,%d],\"stream_gen\":%" PRIu64 "}\n",
+                                srv->trial_caps.calib_crc32,
+                                srv->trial_caps.w0, srv->trial_caps.h0,
+                                srv->trial_caps.w1, srv->trial_caps.h1,
+                                srv->trial_caps.flip_180[0], srv->trial_caps.flip_180[1],
+                                srv->trial_caps.stream_gen);
+                            if (hn < 0 || fflush(fp) != 0) {
+                                fclose(fp);
+                                (void)unlink(tmp_path);
+                                http_code = 500;
+                                http_reason = "Internal Server Error";
+                                err_json = "{\"ok\":false,\"error\":\"failed to write recording header\"}";
+                            } else {
+                                memset(&srv->trial_rec, 0, sizeof(srv->trial_rec));
+                                srv->trial_rec.state = DV_TRIAL_REC_RECORDING;
+                                dv_trial_copy_str(srv->trial_rec.session_id, sizeof(srv->trial_rec.session_id), sid);
+                                dv_trial_copy_str(srv->trial_rec.kind, sizeof(srv->trial_rec.kind), kind);
+                                dv_trial_copy_str(srv->trial_rec.tmp_path, sizeof(srv->trial_rec.tmp_path), tmp_path);
+                                dv_trial_copy_str(srv->trial_rec.final_path, sizeof(srv->trial_rec.final_path), final_path);
+                                srv->trial_rec.fp = fp;
+                                srv->trial_rec.started_after_pair_seq = srv->trial_latest_pair_seq;
+                                srv->trial_rec.bytes_written = (uint64_t)hn;
+                                srv->trial_rec.max_pairs = max_pairs;
+                                srv->trial_rec.max_bytes = max_bytes;
+                                srv->trial_rec.max_duration_us = max_dur_s * UINT64_C(1000000);
+                                srv->trial_rec.start_mono_us = dv_http_now_us();
+                                srv->trial_rec.mark_state = DV_TRIAL_MARK_NONE;
+                            }
+                        }
+                    }
+                }
+                pthread_mutex_unlock(&srv->trial_mu);
+
+                if (err_json) {
+                    send_rc = dv_send_response(srv, cfd, http_code, http_reason, "application/json",
+                                               NULL, err_json, strlen(err_json), 0, use_ka);
+                } else {
+                    sb->len = 0;
+                    sb->oom = false;
+                    dv_trial_format_status_json(srv, sb);
+                    send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json",
+                                               NULL, sb->data, sb->len, 0, use_ka);
+                }
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/trial/record/mark") == 0) {
+            const char *body = req + hdr_len;
+            char sid[64];
+            if (!dv_json_get_string(body, "session_id", sid, sizeof(sid)) || !dv_trial_valid_id(sid)) {
+                const char *err = "{\"ok\":false,\"error\":\"invalid session_id\"}";
+                send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                int http_code = 200;
+                const char *http_reason = "OK";
+                const char *err_json = NULL;
+                pthread_mutex_lock(&srv->trial_mu);
+                if (!srv->trial_caps.enabled) {
+                    http_code = 403;
+                    http_reason = "Forbidden";
+                    err_json = "{\"ok\":false,\"error\":\"trial API is disabled\"}";
+                } else if (srv->trial_rec.state != DV_TRIAL_REC_RECORDING ||
+                           strcmp(srv->trial_rec.session_id, sid) != 0 ||
+                           strcmp(srv->trial_rec.kind, "holdout") != 0) {
+                    http_code = 409;
+                    http_reason = "Conflict";
+                    err_json = "{\"ok\":false,\"error\":\"no matching active holdout recording\"}";
+                } else if (srv->trial_rec.mark_state == DV_TRIAL_MARK_NONE) {
+                    srv->trial_rec.mark_state = DV_TRIAL_MARK_ARMED;
+                    srv->trial_rec.mark_requested_after_pair_seq = srv->trial_latest_pair_seq;
+                }
+                pthread_mutex_unlock(&srv->trial_mu);
+
+                if (err_json) {
+                    send_rc = dv_send_response(srv, cfd, http_code, http_reason, "application/json",
+                                               NULL, err_json, strlen(err_json), 0, use_ka);
+                } else {
+                    sb->len = 0;
+                    sb->oom = false;
+                    dv_trial_format_status_json(srv, sb);
+                    send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json",
+                                               NULL, sb->data, sb->len, 0, use_ka);
+                }
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/trial/record/stop") == 0) {
+            const char *body = req + hdr_len;
+            char sid[64];
+            bool cancel = false;
+            (void)dv_json_get_bool(body, "cancel", &cancel);
+            if (!dv_json_get_string(body, "session_id", sid, sizeof(sid)) || !dv_trial_valid_id(sid)) {
+                const char *err = "{\"ok\":false,\"error\":\"invalid session_id\"}";
+                send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                int http_code = 200;
+                const char *http_reason = "OK";
+                const char *err_json = NULL;
+                FILE *detach_fp = NULL;
+                char tmp_path[512], final_path[512];
+                uint64_t rec_pairs = 0;
+                tmp_path[0] = '\0';
+                final_path[0] = '\0';
+
+                pthread_mutex_lock(&srv->trial_mu);
+                if (!srv->trial_caps.enabled) {
+                    http_code = 403;
+                    http_reason = "Forbidden";
+                    err_json = "{\"ok\":false,\"error\":\"trial API is disabled\"}";
+                } else if (srv->trial_rec.state == DV_TRIAL_REC_RECORDING) {
+                    if (strcmp(srv->trial_rec.session_id, sid) != 0) {
+                        http_code = 409;
+                        http_reason = "Conflict";
+                        err_json = "{\"ok\":false,\"error\":\"active recording belongs to another session\"}";
+                    } else {
+                        detach_fp = srv->trial_rec.fp;
+                        srv->trial_rec.fp = NULL;
+                        dv_trial_copy_str(tmp_path, sizeof(tmp_path), srv->trial_rec.tmp_path);
+                        dv_trial_copy_str(final_path, sizeof(final_path), srv->trial_rec.final_path);
+                        rec_pairs = srv->trial_rec.recorded_pairs;
+                        srv->trial_rec.state = DV_TRIAL_REC_SEALING;
+                    }
+                } else if (strcmp(srv->trial_rec.session_id, sid) == 0 &&
+                           (srv->trial_rec.state == DV_TRIAL_REC_SEALED ||
+                            srv->trial_rec.state == DV_TRIAL_REC_ABORTED ||
+                            srv->trial_rec.state == DV_TRIAL_REC_ERROR)) {
+                    /* Idempotent stop on an already finished session. */
+                    http_code = 200;
+                } else if (srv->trial_rec.state == DV_TRIAL_REC_SEALING) {
+                    http_code = 409;
+                    http_reason = "Conflict";
+                    err_json = "{\"ok\":false,\"error\":\"recording is currently sealing\"}";
+                } else {
+                    http_code = 409;
+                    http_reason = "Conflict";
+                    err_json = "{\"ok\":false,\"error\":\"no matching trial recording\"}";
+                }
+                pthread_mutex_unlock(&srv->trial_mu);
+
+                if (detach_fp) {
+                    bool ok = dv_trial_finish_detached_file(detach_fp, tmp_path, final_path,
+                                                            rec_pairs, !cancel);
+                    pthread_mutex_lock(&srv->trial_mu);
+                    if (cancel) {
+                        srv->trial_rec.state = DV_TRIAL_REC_ABORTED;
+                        dv_trial_copy_str(srv->trial_rec.error_msg, sizeof(srv->trial_rec.error_msg), "cancelled");
+                    } else if (ok) {
+                        srv->trial_rec.state = DV_TRIAL_REC_SEALED;
+                        srv->trial_rec.error_msg[0] = '\0';
+                    } else {
+                        srv->trial_rec.state = DV_TRIAL_REC_ERROR;
+                        dv_trial_copy_str(srv->trial_rec.error_msg, sizeof(srv->trial_rec.error_msg), "seal_failed");
+                    }
+                    pthread_mutex_unlock(&srv->trial_mu);
+                }
+
+                if (err_json) {
+                    send_rc = dv_send_response(srv, cfd, http_code, http_reason, "application/json",
+                                               NULL, err_json, strlen(err_json), 0, use_ka);
+                } else {
+                    sb->len = 0;
+                    sb->oom = false;
+                    dv_trial_format_status_json(srv, sb);
+                    send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json",
+                                               NULL, sb->data, sb->len, 0, use_ka);
+                }
+            }
+        } else if ((is_get || is_head) && strcmp(raw_path, "/api/trial/record/file") == 0) {
+            char sid[64];
+            if (!srv->trial_caps.enabled || srv->cfg.trial_dir[0] == '\0') {
+                const char *err = "{\"ok\":false,\"error\":\"trial API is disabled\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else if (!dv_query_get_param(query, "session_id", sid, sizeof(sid)) || !dv_trial_valid_id(sid)) {
+                const char *err = "{\"ok\":false,\"error\":\"invalid session_id\"}";
+                send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                char fpath[512];
+                int n = snprintf(fpath, sizeof(fpath), "%s/rec_%s.jsonl", srv->cfg.trial_dir, sid);
+                if (n <= 0 || (size_t)n >= sizeof(fpath)) {
+                    const char *err = "{\"ok\":false,\"error\":\"path too long\"}";
+                    send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                               NULL, err, strlen(err), 0, use_ka);
+                } else {
+                    send_rc = dv_send_file_no_store(srv, cfd, fpath, "application/x-ndjson", is_head, use_ka);
+                }
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/trial/snapshot") == 0) {
+            const char *body = req + hdr_len;
+            char snap_id[64];
+            if (!dv_json_get_string(body, "snapshot_id", snap_id, sizeof(snap_id)) || !dv_trial_valid_id(snap_id)) {
+                const char *err = "{\"ok\":false,\"error\":\"invalid snapshot_id\"}";
+                send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                int http_code = 200;
+                const char *http_reason = "OK";
+                const char *err_json = NULL;
+
+                pthread_mutex_lock(&srv->trial_mu);
+                if (!srv->trial_caps.enabled || srv->cfg.trial_dir[0] == '\0') {
+                    http_code = 403;
+                    http_reason = "Forbidden";
+                    err_json = "{\"ok\":false,\"error\":\"trial API is disabled\"}";
+                } else if (srv->trial_snap.state == DV_TRIAL_SNAP_ARMED ||
+                           srv->trial_snap.state == DV_TRIAL_SNAP_WRITING) {
+                    if (strcmp(srv->trial_snap.snapshot_id, snap_id) == 0) {
+                        http_code = 200;
+                    } else {
+                        http_code = 409;
+                        http_reason = "Conflict";
+                        err_json = "{\"ok\":false,\"error\":\"another snapshot is already in progress\"}";
+                    }
+                } else if (srv->trial_snap.state == DV_TRIAL_SNAP_READY &&
+                           strcmp(srv->trial_snap.snapshot_id, snap_id) == 0) {
+                    http_code = 200;
+                } else {
+                    srv->trial_snap.state = DV_TRIAL_SNAP_ARMED;
+                    dv_trial_copy_str(srv->trial_snap.snapshot_id, sizeof(srv->trial_snap.snapshot_id), snap_id);
+                    srv->trial_snap.error_msg[0] = '\0';
+                    srv->trial_snap.armed_after_pair_seq = srv->trial_latest_pair_seq;
+                    srv->trial_snap.pair_seq = 0;
+                    srv->trial_snap.sync_delta_ms = 0.0;
+                    srv->trial_snap.cam_seq[0] = 0;
+                    srv->trial_snap.cam_seq[1] = 0;
+                    srv->trial_snap.cam_ts_us[0] = 0;
+                    srv->trial_snap.cam_ts_us[1] = 0;
+                    srv->trial_snap.width[0] = 0;
+                    srv->trial_snap.height[0] = 0;
+                    srv->trial_snap.width[1] = 0;
+                    srv->trial_snap.height[1] = 0;
+                }
+                pthread_mutex_unlock(&srv->trial_mu);
+
+                if (err_json) {
+                    send_rc = dv_send_response(srv, cfd, http_code, http_reason, "application/json",
+                                               NULL, err_json, strlen(err_json), 0, use_ka);
+                } else {
+                    sb->len = 0;
+                    sb->oom = false;
+                    dv_trial_format_status_json(srv, sb);
+                    send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json",
+                                               NULL, sb->data, sb->len, 0, use_ka);
+                }
+            }
+        } else if ((is_get || is_head) && strcmp(raw_path, "/api/trial/snapshot/manifest") == 0) {
+            char snap_id[64];
+            if (!srv->trial_caps.enabled || srv->cfg.trial_dir[0] == '\0') {
+                const char *err = "{\"ok\":false,\"error\":\"trial API is disabled\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else if (!dv_query_get_param(query, "snapshot_id", snap_id, sizeof(snap_id)) || !dv_trial_valid_id(snap_id)) {
+                const char *err = "{\"ok\":false,\"error\":\"invalid snapshot_id\"}";
+                send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                char fpath[512];
+                int n = snprintf(fpath, sizeof(fpath), "%s/snap_%s/manifest.json", srv->cfg.trial_dir, snap_id);
+                if (n <= 0 || (size_t)n >= sizeof(fpath)) {
+                    const char *err = "{\"ok\":false,\"error\":\"path too long\"}";
+                    send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                               NULL, err, strlen(err), 0, use_ka);
+                } else {
+                    send_rc = dv_send_file_no_store(srv, cfd, fpath, "application/json", is_head, use_ka);
+                }
+            }
+        } else if ((is_get || is_head) && strcmp(raw_path, "/api/trial/snapshot/raw") == 0) {
+            char snap_id[64], cam_s[8];
+            if (!srv->trial_caps.enabled || srv->cfg.trial_dir[0] == '\0') {
+                const char *err = "{\"ok\":false,\"error\":\"trial API is disabled\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else if (!dv_query_get_param(query, "snapshot_id", snap_id, sizeof(snap_id)) ||
+                       !dv_trial_valid_id(snap_id) ||
+                       !dv_query_get_param(query, "cam", cam_s, sizeof(cam_s)) ||
+                       (strcmp(cam_s, "0") != 0 && strcmp(cam_s, "1") != 0)) {
+                const char *err = "{\"ok\":false,\"error\":\"invalid snapshot_id or cam\"}";
+                send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                char fpath[512];
+                int n = snprintf(fpath, sizeof(fpath), "%s/snap_%s/cam%s.raw10",
+                                 srv->cfg.trial_dir, snap_id, cam_s);
+                if (n <= 0 || (size_t)n >= sizeof(fpath)) {
+                    const char *err = "{\"ok\":false,\"error\":\"path too long\"}";
+                    send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                               NULL, err, strlen(err), 0, use_ka);
+                } else {
+                    send_rc = dv_send_file_no_store(srv, cfd, fpath, "application/octet-stream", is_head, use_ka);
+                }
             }
         } else {
             const char *not_found = "{\"ok\":false,\"error\":\"not found\"}";
@@ -1938,6 +2421,21 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
     }
     srv->preview_cv_init = true;
 
+    if (pthread_mutex_init(&srv->trial_mu, NULL) != 0) {
+        dv_http_stop(srv);
+        return NULL;
+    }
+    srv->trial_mu_init = true;
+    if (pthread_cond_init(&srv->trial_snap_cv, NULL) != 0) {
+        dv_http_stop(srv);
+        return NULL;
+    }
+    srv->trial_snap_cv_init = true;
+    if (srv->cfg.trial_dir[0] != '\0') {
+        srv->trial_caps.enabled = true;
+        srv->trial_caps.stream_gen = dv_http_now_us() | UINT64_C(1);
+    }
+
     if (pipe(srv->wake_pipe) != 0) {
         dv_http_stop(srv);
         return NULL;
@@ -1993,6 +2491,12 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
         return NULL;
     }
     srv->preview_enc_started = true;
+
+    if (pthread_create(&srv->trial_snap_thread, NULL, dv_trial_snap_writer_main, srv) != 0) {
+        dv_http_stop(srv);
+        return NULL;
+    }
+    srv->trial_snap_started = true;
 
     if (pthread_create(&srv->thread, NULL, dv_http_thread_main, srv) != 0) {
         dv_http_stop(srv);
@@ -2077,6 +2581,346 @@ void dv_http_publish_preview_rgb(dv_http_server_t *srv,
     pthread_mutex_unlock(srv->mu);
 }
 
+void dv_http_trial_set_caps(dv_http_server_t *srv, const dv_trial_caps_t *caps) {
+    if (!srv || !srv->trial_mu_init || !caps) {
+        return;
+    }
+    pthread_mutex_lock(&srv->trial_mu);
+    uint64_t existing_gen = srv->trial_caps.stream_gen;
+    srv->trial_caps = *caps;
+    if (srv->cfg.trial_dir[0] == '\0') {
+        srv->trial_caps.enabled = false;
+    }
+    if (srv->trial_caps.stream_gen == 0) {
+        srv->trial_caps.stream_gen = existing_gen ? existing_gen : (dv_http_now_us() | UINT64_C(1));
+    }
+    pthread_mutex_unlock(&srv->trial_mu);
+}
+
+static size_t dv_trial_format_pair_line(char *out, size_t cap,
+                                        uint64_t pair_seq,
+                                        uint64_t stream_gen,
+                                        const dv_raw10_view_t *cam0,
+                                        const dv_raw10_view_t *cam1,
+                                        const dv_view_landmarks_t *lm0,
+                                        const dv_view_landmarks_t *lm1) {
+    size_t pos = 0;
+    int n = snprintf(out + pos, cap - pos, "{\"pair_seq\":%" PRIu64 ",\"views\":[", pair_seq);
+    if (n <= 0 || (size_t)n >= cap - pos) {
+        return 0;
+    }
+    pos += (size_t)n;
+
+    const dv_raw10_view_t *raws[2] = {cam0, cam1};
+    const dv_view_landmarks_t *lms[2] = {lm0, lm1};
+    for (int c = 0; c < 2; ++c) {
+        if (c != 0) {
+            if (pos + 1u >= cap) {
+                return 0;
+            }
+            out[pos++] = ',';
+        }
+        n = snprintf(out + pos, cap - pos,
+                     "{\"seq\":%" PRIu32 ",\"timestamp_us\":%" PRIu64 ",\"stream_gen\":%" PRIu64 ",\"points\":[",
+                     raws[c]->seq, raws[c]->timestamp_us, stream_gen);
+        if (n <= 0 || (size_t)n >= cap - pos) {
+            return 0;
+        }
+        pos += (size_t)n;
+
+        const dv_view_landmarks_t *lm = lms[c];
+        for (unsigned i = 0; i < NIR25_P15_LEFT_TRAGUS; ++i) {
+            if (i != 0u) {
+                if (pos + 1u >= cap) {
+                    return 0;
+                }
+                out[pos++] = ',';
+            }
+            double u = lm ? lm->pts25_uv[i][0] : 0.0;
+            double v = lm ? lm->pts25_uv[i][1] : 0.0;
+            double conf = lm ? lm->pts25_conf[i] : 0.0;
+            double glare = lm ? lm->pts25_glare[i] : 0.0;
+            if (lm && lm->face_ok && isfinite(u) && isfinite(v) && isfinite(conf) && isfinite(glare)) {
+                n = snprintf(out + pos, cap - pos, "[%.9g,%.9g,%.9g,%.9g]", u, v, conf, glare);
+            } else {
+                n = snprintf(out + pos, cap - pos, "null");
+            }
+            if (n <= 0 || (size_t)n >= cap - pos) {
+                return 0;
+            }
+            pos += (size_t)n;
+        }
+        n = snprintf(out + pos, cap - pos, "]}");
+        if (n <= 0 || (size_t)n >= cap - pos) {
+            return 0;
+        }
+        pos += (size_t)n;
+    }
+
+    n = snprintf(out + pos, cap - pos, "]}\n");
+    if (n <= 0 || (size_t)n >= cap - pos) {
+        return 0;
+    }
+    pos += (size_t)n;
+    return pos;
+}
+
+void dv_http_trial_on_pair(dv_http_server_t *srv,
+                           uint64_t pair_seq,
+                           const dv_raw10_view_t *cam0,
+                           const dv_raw10_view_t *cam1,
+                           double sync_delta_ms,
+                           const dv_view_landmarks_t *lm0,
+                           const dv_view_landmarks_t *lm1,
+                           bool v2_fp16_active,
+                           uint64_t now_us) {
+    if (!srv || !srv->trial_mu_init || !cam0 || !cam1) {
+        return;
+    }
+    if (now_us == 0) {
+        now_us = dv_http_now_us();
+    }
+
+    FILE *detach_fp = NULL;
+    bool detach_seal = false;
+    char detach_tmp[512], detach_final[512];
+    uint64_t detach_pairs = 0;
+    char detach_err[128];
+    detach_tmp[0] = '\0';
+    detach_final[0] = '\0';
+    detach_err[0] = '\0';
+
+    pthread_mutex_lock(&srv->trial_mu);
+    srv->trial_latest_pair_seq = pair_seq;
+    srv->trial_caps.v2_fp16_active = v2_fp16_active;
+    if (cam0->bayer_phase >= 0) {
+        srv->trial_caps.bayer_phase[0] = cam0->bayer_phase;
+    }
+    if (cam1->bayer_phase >= 0) {
+        srv->trial_caps.bayer_phase[1] = cam1->bayer_phase;
+    }
+
+    /* 1. Active recording path */
+    if (srv->trial_rec.state == DV_TRIAL_REC_RECORDING &&
+        pair_seq > srv->trial_rec.started_after_pair_seq) {
+        if (!v2_fp16_active) {
+            detach_fp = srv->trial_rec.fp;
+            srv->trial_rec.fp = NULL;
+            detach_seal = false;
+            dv_trial_copy_str(detach_tmp, sizeof(detach_tmp), srv->trial_rec.tmp_path);
+            dv_trial_copy_str(detach_final, sizeof(detach_final), srv->trial_rec.final_path);
+            detach_pairs = srv->trial_rec.recorded_pairs;
+            dv_trial_copy_str(detach_err, sizeof(detach_err), "v2_fp16_unavailable");
+            srv->trial_rec.state = DV_TRIAL_REC_SEALING;
+        } else {
+            bool dup0 = srv->trial_rec.has_last_cam[0] &&
+                        cam0->seq == srv->trial_rec.last_cam_seq[0] &&
+                        cam0->timestamp_us == srv->trial_rec.last_cam_ts[0];
+            bool dup1 = srv->trial_rec.has_last_cam[1] &&
+                        cam1->seq == srv->trial_rec.last_cam_seq[1] &&
+                        cam1->timestamp_us == srv->trial_rec.last_cam_ts[1];
+            bool dur_exceeded = (now_us >= srv->trial_rec.start_mono_us) &&
+                                ((now_us - srv->trial_rec.start_mono_us) >= srv->trial_rec.max_duration_us);
+            if (dur_exceeded || srv->trial_rec.recorded_pairs >= srv->trial_rec.max_pairs) {
+                detach_fp = srv->trial_rec.fp;
+                srv->trial_rec.fp = NULL;
+                detach_seal = true;
+                dv_trial_copy_str(detach_tmp, sizeof(detach_tmp), srv->trial_rec.tmp_path);
+                dv_trial_copy_str(detach_final, sizeof(detach_final), srv->trial_rec.final_path);
+                detach_pairs = srv->trial_rec.recorded_pairs;
+                srv->trial_rec.state = DV_TRIAL_REC_SEALING;
+            } else if (!dup0 && !dup1 && srv->trial_rec.fp) {
+                char line[4096];
+                size_t llen = dv_trial_format_pair_line(
+                    line, sizeof(line), pair_seq, srv->trial_caps.stream_gen,
+                    cam0, cam1, lm0, lm1);
+                if (llen == 0) {
+                    detach_fp = srv->trial_rec.fp;
+                    srv->trial_rec.fp = NULL;
+                    detach_seal = false;
+                    dv_trial_copy_str(detach_tmp, sizeof(detach_tmp), srv->trial_rec.tmp_path);
+                    dv_trial_copy_str(detach_final, sizeof(detach_final), srv->trial_rec.final_path);
+                    detach_pairs = srv->trial_rec.recorded_pairs;
+                    dv_trial_copy_str(detach_err, sizeof(detach_err), "format_overflow");
+                    srv->trial_rec.state = DV_TRIAL_REC_SEALING;
+                } else if (srv->trial_rec.bytes_written + llen + 64u > srv->trial_rec.max_bytes) {
+                    detach_fp = srv->trial_rec.fp;
+                    srv->trial_rec.fp = NULL;
+                    detach_seal = true;
+                    dv_trial_copy_str(detach_tmp, sizeof(detach_tmp), srv->trial_rec.tmp_path);
+                    dv_trial_copy_str(detach_final, sizeof(detach_final), srv->trial_rec.final_path);
+                    detach_pairs = srv->trial_rec.recorded_pairs;
+                    srv->trial_rec.state = DV_TRIAL_REC_SEALING;
+                } else if (fwrite(line, 1u, llen, srv->trial_rec.fp) != llen || ferror(srv->trial_rec.fp)) {
+                    detach_fp = srv->trial_rec.fp;
+                    srv->trial_rec.fp = NULL;
+                    detach_seal = false;
+                    dv_trial_copy_str(detach_tmp, sizeof(detach_tmp), srv->trial_rec.tmp_path);
+                    dv_trial_copy_str(detach_final, sizeof(detach_final), srv->trial_rec.final_path);
+                    detach_pairs = srv->trial_rec.recorded_pairs;
+                    dv_trial_copy_str(detach_err, sizeof(detach_err), "write_failed");
+                    srv->trial_rec.state = DV_TRIAL_REC_SEALING;
+                } else {
+                    if (srv->trial_rec.mark_state == DV_TRIAL_MARK_ARMED &&
+                        pair_seq > srv->trial_rec.mark_requested_after_pair_seq) {
+                        if (srv->trial_rec.recorded_pairs > 0) {
+                            srv->trial_rec.stationary_end_pair_seq = srv->trial_rec.last_pair_seq;
+                        }
+                        srv->trial_rec.move_start_pair_seq = pair_seq;
+                        srv->trial_rec.mark_state = DV_TRIAL_MARK_MARKED;
+                    }
+                    if (srv->trial_rec.recorded_pairs == 0) {
+                        srv->trial_rec.first_pair_seq = pair_seq;
+                    }
+                    srv->trial_rec.last_pair_seq = pair_seq;
+                    srv->trial_rec.recorded_pairs++;
+                    srv->trial_rec.bytes_written += llen;
+                    srv->trial_rec.has_last_cam[0] = true;
+                    srv->trial_rec.last_cam_seq[0] = cam0->seq;
+                    srv->trial_rec.last_cam_ts[0] = cam0->timestamp_us;
+                    srv->trial_rec.has_last_cam[1] = true;
+                    srv->trial_rec.last_cam_seq[1] = cam1->seq;
+                    srv->trial_rec.last_cam_ts[1] = cam1->timestamp_us;
+
+                    if (srv->trial_rec.recorded_pairs >= srv->trial_rec.max_pairs) {
+                        detach_fp = srv->trial_rec.fp;
+                        srv->trial_rec.fp = NULL;
+                        detach_seal = true;
+                        dv_trial_copy_str(detach_tmp, sizeof(detach_tmp), srv->trial_rec.tmp_path);
+                        dv_trial_copy_str(detach_final, sizeof(detach_final), srv->trial_rec.final_path);
+                        detach_pairs = srv->trial_rec.recorded_pairs;
+                        srv->trial_rec.state = DV_TRIAL_REC_SEALING;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Armed single-pair native RAW10 snapshot path (copy before next dv_stereo_poll_pair) */
+    if (srv->trial_snap.state == DV_TRIAL_SNAP_ARMED &&
+        pair_seq > srv->trial_snap.armed_after_pair_seq) {
+        bool dims_ok = true;
+        if (srv->trial_caps.has_calib) {
+            dims_ok = ((uint32_t)cam0->width == srv->trial_caps.w0 &&
+                       (uint32_t)cam0->height == srv->trial_caps.h0 &&
+                       (uint32_t)cam1->width == srv->trial_caps.w1 &&
+                       (uint32_t)cam1->height == srv->trial_caps.h1);
+        }
+        if (!dims_ok) {
+            srv->trial_snap.state = DV_TRIAL_SNAP_ERROR;
+            dv_trial_copy_str(srv->trial_snap.error_msg, sizeof(srv->trial_snap.error_msg), "calibration_size_mismatch");
+        } else if (!cam0->data || !cam1->data ||
+                   cam0->data_bytes == 0 || cam1->data_bytes == 0 ||
+                   cam0->data_bytes > DV_TRIAL_MAX_RAW10_BYTES ||
+                   cam1->data_bytes > DV_TRIAL_MAX_RAW10_BYTES) {
+            srv->trial_snap.state = DV_TRIAL_SNAP_ERROR;
+            dv_trial_copy_str(srv->trial_snap.error_msg, sizeof(srv->trial_snap.error_msg), "invalid_raw10_buffer");
+        } else {
+            const dv_raw10_view_t *views[2] = {cam0, cam1};
+            bool alloc_ok = true;
+            for (int c = 0; c < 2; ++c) {
+                if (srv->trial_snap.raw_cap[c] < views[c]->data_bytes) {
+                    uint8_t *p = (uint8_t *)realloc(srv->trial_snap.raw_buf[c], views[c]->data_bytes);
+                    if (!p) {
+                        alloc_ok = false;
+                        break;
+                    }
+                    srv->trial_snap.raw_buf[c] = p;
+                    srv->trial_snap.raw_cap[c] = views[c]->data_bytes;
+                }
+            }
+            if (!alloc_ok) {
+                srv->trial_snap.state = DV_TRIAL_SNAP_ERROR;
+                dv_trial_copy_str(srv->trial_snap.error_msg, sizeof(srv->trial_snap.error_msg), "oom");
+            } else {
+                for (int c = 0; c < 2; ++c) {
+                    memcpy(srv->trial_snap.raw_buf[c], views[c]->data, views[c]->data_bytes);
+                    srv->trial_snap.raw_len[c] = views[c]->data_bytes;
+                    srv->trial_snap.cam_seq[c] = views[c]->seq;
+                    srv->trial_snap.cam_ts_us[c] = views[c]->timestamp_us;
+                    srv->trial_snap.width[c] = views[c]->width;
+                    srv->trial_snap.height[c] = views[c]->height;
+                    srv->trial_snap.stride[c] = views[c]->stride;
+                    srv->trial_snap.bayer_phase[c] = views[c]->bayer_phase;
+                    srv->trial_snap.flip_180[c] = views[c]->flip_180;
+                }
+                srv->trial_snap.pair_seq = pair_seq;
+                srv->trial_snap.sync_delta_ms = sync_delta_ms;
+                srv->trial_snap.state = DV_TRIAL_SNAP_WRITING;
+                srv->trial_snap.has_work = true;
+                pthread_cond_signal(&srv->trial_snap_cv);
+            }
+        }
+    }
+    pthread_mutex_unlock(&srv->trial_mu);
+
+    if (detach_fp) {
+        bool ok = dv_trial_finish_detached_file(detach_fp, detach_tmp, detach_final,
+                                                detach_pairs, detach_seal);
+        pthread_mutex_lock(&srv->trial_mu);
+        if (detach_seal && ok) {
+            srv->trial_rec.state = DV_TRIAL_REC_SEALED;
+            srv->trial_rec.error_msg[0] = '\0';
+        } else {
+            srv->trial_rec.state = DV_TRIAL_REC_ERROR;
+            dv_trial_copy_str(srv->trial_rec.error_msg, sizeof(srv->trial_rec.error_msg),
+                              detach_err[0] ? detach_err : "seal_failed");
+        }
+        pthread_mutex_unlock(&srv->trial_mu);
+    }
+}
+
+void dv_http_trial_on_idle(dv_http_server_t *srv, uint64_t now_us) {
+    if (!srv || !srv->trial_mu_init) {
+        return;
+    }
+    if (now_us == 0) {
+        now_us = dv_http_now_us();
+    }
+    FILE *detach_fp = NULL;
+    char detach_tmp[512], detach_final[512];
+    uint64_t detach_pairs = 0;
+    detach_tmp[0] = '\0';
+    detach_final[0] = '\0';
+
+    pthread_mutex_lock(&srv->trial_mu);
+    if (srv->trial_rec.state == DV_TRIAL_REC_RECORDING &&
+        now_us >= srv->trial_rec.start_mono_us &&
+        (now_us - srv->trial_rec.start_mono_us) >= srv->trial_rec.max_duration_us) {
+        detach_fp = srv->trial_rec.fp;
+        srv->trial_rec.fp = NULL;
+        dv_trial_copy_str(detach_tmp, sizeof(detach_tmp), srv->trial_rec.tmp_path);
+        dv_trial_copy_str(detach_final, sizeof(detach_final), srv->trial_rec.final_path);
+        detach_pairs = srv->trial_rec.recorded_pairs;
+        srv->trial_rec.state = DV_TRIAL_REC_SEALING;
+    }
+    pthread_mutex_unlock(&srv->trial_mu);
+
+    if (detach_fp) {
+        bool ok = dv_trial_finish_detached_file(detach_fp, detach_tmp, detach_final,
+                                                detach_pairs, true);
+        pthread_mutex_lock(&srv->trial_mu);
+        if (ok) {
+            srv->trial_rec.state = DV_TRIAL_REC_SEALED;
+            srv->trial_rec.error_msg[0] = '\0';
+        } else {
+            srv->trial_rec.state = DV_TRIAL_REC_ERROR;
+            dv_trial_copy_str(srv->trial_rec.error_msg, sizeof(srv->trial_rec.error_msg), "seal_failed");
+        }
+        pthread_mutex_unlock(&srv->trial_mu);
+    }
+}
+
+void dv_http_set_aa55_manual(dv_http_server_t *srv, dv_aa55_manual_fn cb, void *user_ctx) {
+    if (!srv || !srv->mu) {
+        return;
+    }
+    pthread_mutex_lock(srv->mu);
+    srv->aa55_manual_cb = cb;
+    srv->aa55_manual_ctx = user_ctx;
+    pthread_mutex_unlock(srv->mu);
+}
+
 void dv_http_stop(dv_http_server_t *srv) {
     if (!srv) {
         return;
@@ -2109,6 +2953,16 @@ void dv_http_stop(dv_http_server_t *srv) {
     if (srv->preview_enc_started) {
         pthread_join(srv->preview_enc_thread, NULL);
         srv->preview_enc_started = false;
+    }
+    if (srv->trial_mu_init && srv->trial_snap_cv_init) {
+        pthread_mutex_lock(&srv->trial_mu);
+        srv->trial_snap_stop = true;
+        pthread_cond_broadcast(&srv->trial_snap_cv);
+        pthread_mutex_unlock(&srv->trial_mu);
+    }
+    if (srv->trial_snap_started) {
+        pthread_join(srv->trial_snap_thread, NULL);
+        srv->trial_snap_started = false;
     }
     if (srv->queue_mu_init && srv->queue_cv_init) {
         pthread_mutex_lock(&srv->queue_mu);
@@ -2152,6 +3006,27 @@ void dv_http_stop(dv_http_server_t *srv) {
     if (srv->preview_cv_init) {
         pthread_cond_destroy(&srv->preview_cv);
         srv->preview_cv_init = false;
+    }
+    if (srv->trial_mu_init) {
+        if (srv->trial_rec.fp) {
+            fclose(srv->trial_rec.fp);
+            srv->trial_rec.fp = NULL;
+            if (srv->trial_rec.tmp_path[0] != '\0') {
+                (void)unlink(srv->trial_rec.tmp_path);
+            }
+        }
+        free(srv->trial_snap.raw_buf[0]);
+        free(srv->trial_snap.raw_buf[1]);
+        srv->trial_snap.raw_buf[0] = NULL;
+        srv->trial_snap.raw_buf[1] = NULL;
+    }
+    if (srv->trial_snap_cv_init) {
+        pthread_cond_destroy(&srv->trial_snap_cv);
+        srv->trial_snap_cv_init = false;
+    }
+    if (srv->trial_mu_init) {
+        pthread_mutex_destroy(&srv->trial_mu);
+        srv->trial_mu_init = false;
     }
     if (srv->queue_cv_init) {
         pthread_cond_destroy(&srv->queue_cv);

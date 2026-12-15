@@ -7,3 +7,4 @@ artifacts/
 captures/
 log/
 ipc50-dual-camera/*.fit
+outputs/

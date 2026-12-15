@@ -44,6 +44,8 @@ typedef struct dv_detector_ops {
                       bool force_full_detect,
                       dv_view_landmarks_t *out,
                       dv_detect_timing_t *timing);
+    /* Optional. Reports the backend selected after self-check and any runtime fallback. */
+    bool (*uses_v2_fp16)(const void *ctx);
 } dv_detector_ops_t;
 
 /* Phase 1 RKNN backend (implemented in edge/dualvisiond/rknn_detector.c) */

@@ -1,8 +1,11 @@
+import json
+
 import cv2
 import numpy as np
 import pytest
 
-from dualvision.calibration import CameraIntrinsics, StereoCalibration, epipolar_matrices
+from dualvision.calibration import CameraIntrinsics, StereoCalibration, epipolar_matrices, save_calibration_bin
+from dualvision.head_profile_trial import run_head_profile_trial
 from dualvision.personal_skull import (
     DEFAULT_SKULL_TEMPLATE,
     POSE_BINS,
@@ -16,7 +19,8 @@ from dualvision.personal_skull import (
 )
 
 
-def _scene(*, bins=POSE_BINS, noise_px=0.32, cam1_extra_noise_px=0.0, frames_per_bin=5):
+def _scene(*, bins=POSE_BINS, noise_px=0.32, cam1_extra_noise_px=0.0, frames_per_bin=5,
+           sparse_profile=True, seed=376):
     distortion = np.array([-0.04, 0.01, 0.0, 0.0, 0.0])
     k0 = np.array([[1240., 0., 720.], [0., 1230., 540.], [0., 0., 1.]])
     k1 = np.array([[870., 0., 480.], [0., 865., 360.], [0., 0., 1.]])
@@ -32,7 +36,7 @@ def _scene(*, bins=POSE_BINS, noise_px=0.32, cam1_extra_noise_px=0.0, frames_per
     skull[15:, 2] += [8., -8., 8., -8.]
     poses = dict(front=(0., 0.), left=(45., 0.), right=(-45., 0.),
                  up=(0., 18.), down=(0., -18.))
-    rng = np.random.default_rng(376)
+    rng = np.random.default_rng(seed)
     observations = []
     for name in bins:
         for k in range(frames_per_bin):
@@ -52,11 +56,11 @@ def _scene(*, bins=POSE_BINS, noise_px=0.32, cam1_extra_noise_px=0.0, frames_per
             pixels1 += rng.normal(0., cam1_extra_noise_px, pixels1.shape)
             vis0 = np.arange(19) < 15
             vis1 = vis0.copy()
-            if name in ("left", "right"):
+            if sparse_profile and name in ("left", "right"):
                 near = [0, 7, 13, 15, 16] if name == "left" else [2, 8, 14, 17, 18]
                 vis0 = np.isin(np.arange(19), [4, 6, 12, *near])
                 vis1 = np.isin(np.arange(19), [5, 6, 12, *near[1:]])
-            if k == 1 and name in ("left", "right"):
+            if sparse_profile and k == 1 and name in ("left", "right"):
                 vis0[:] = False  # Exercise cam1-only PnP and subsequent cam0 pose conversion.
             pixels0[~vis0] = 10_000.
             pixels1[~vis1] = -10_000.
@@ -99,6 +103,53 @@ def test_multiview_recovers_asymmetric_head_and_observed_ears(tmp_path):
     path = tmp_path / "profiles" / "me_01" / "skull_template.json"
     assert path.stat().st_size < 32768
     assert load_personal_skull(path) == profile
+
+
+def test_head_profile_trial_uses_independent_frames_and_preserves_active_profile(tmp_path):
+    _seed_profile(tmp_path, "me_01")
+    old_template = tmp_path / "profiles" / "me_01" / "skull_template.json"
+    active = tmp_path / "profiles" / "active.json"
+    before = active.read_bytes(), old_template.read_bytes()
+    calib, _, enrollment = _scene(sparse_profile=False)
+    _, _, holdout = _scene(sparse_profile=False, frames_per_bin=3, seed=781)
+    calibration = save_calibration_bin(calib, tmp_path / "stereo.dvsc")
+    signature = f"{int.from_bytes(calibration.read_bytes()[24:28], 'little'):08x}"
+
+    def write_recording(path, observations, start_us, *, missing_last=False):
+        records = [{"version": 1, "source": "rknn_facemesh_v2_fp16", "calib_crc32": signature,
+                    "sizes": [[1440, 1080], [960, 720]], "flip_180": [0, 1]}]
+        for i, obs in enumerate(observations, 1):
+            views = []
+            for camera, pixels in enumerate((obs.obs0_px, obs.obs1_px)):
+                points = [[float(u), float(v), 0.9, 0.9] for u, v in pixels[:15]]
+                if missing_last and i == len(observations) and camera == 1:
+                    points = [None] * 15
+                views.append({"seq": i, "timestamp_us": start_us + i * 40000 + camera * 1000,
+                              "points": points})
+            records.append({"pair_seq": i, "views": views})
+        records.append({"recorded_pairs": len(observations)})
+        path.write_text("\n".join(map(json.dumps, records)) + "\n", encoding="utf-8")
+
+    train_path, test_path = tmp_path / "enrollment.jsonl", tmp_path / "holdout.jsonl"
+    write_recording(train_path, enrollment, 1000000)
+    write_recording(test_path, holdout, 6000000, missing_last=True)
+    result_dir = tmp_path / "trial"
+    args = dict(enrollment_log=train_path, calibration_path=calibration, old_template=old_template)
+    with pytest.raises(ValueError, match="share camera frames"):
+        run_head_profile_trial(**args, holdout_log=train_path, output_dir=result_dir)
+    assert not result_dir.exists()
+    report = run_head_profile_trial(**args, holdout_log=test_path, output_dir=result_dir,
+                                    stationary_pairs=(1, 3))
+    assert report["paired_holdout_pairs"] == len(holdout) - 1
+    assert report["enrollment_pairs_by_pose"] == dict.fromkeys(POSE_BINS, 5)
+    assert report["candidate_observed_points"][15:] == [0] * 4
+    assert set(report["templates"]) == {"generic", "existing", "candidate"}
+    for metrics in report["templates"].values():
+        assert metrics["unavailable_pair_rate"] == pytest.approx(1 / len(holdout))
+        assert metrics["stationary_steps"]["step_count"] == 2
+    assert (result_dir / "candidate.json").exists()
+    assert (result_dir / "head_profile_trial.json").exists()
+    assert (active.read_bytes(), old_template.read_bytes()) == before
 
 
 def test_multiview_requires_profile_bins_and_preserves_active_profile(tmp_path):

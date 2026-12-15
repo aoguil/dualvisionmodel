@@ -1,6 +1,7 @@
 """Offline local Web Studio for operating live RV1126B dual cameras and viewing 3D scans."""
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timezone
 import base64
 from http import HTTPStatus
@@ -39,7 +40,11 @@ from .capture import (
     CameraFrame,
     FixtureFrameSource,
     StereoFramePair,
+    demosaic_and_normalize_raw10,
+    estimate_raw10_black_level,
     load_exposure_config,
+    unpack_rkcif_raw10,
+    unpack_rkcif_raw12,
 )
 from .edge_bridge import (
     deploy_edge_bundle_ssh,
@@ -98,6 +103,13 @@ except ImportError:
 from .spec_25pt import CutoffReason, TargetId
 from .triangulation import project_cam0_points, triangulate_landmarks
 from .web_viewer import VIEWER_HTML_NAME, export_web_viewer
+from .head_trial_html import HEAD_TRIAL_HTML_TEMPLATE
+from .head_trial_studio import (
+    HeadTrialManager,
+    TrialConflictError,
+    TrialNotFoundError,
+    TrialUnavailableError,
+)
 
 try:
     from . import skin_detail  # type: ignore[attr-defined]
@@ -668,6 +680,21 @@ def _select_best_bracket_index(step_items: list[dict[str, Any]]) -> tuple[int, d
     return best_idx, extra_cmp
 
 
+class _LiveRate:
+    """Observed stream cadence over at most 30 intervals. Never infer from frame IDs."""
+
+    def __init__(self) -> None:
+        self.times: deque[float] = deque(maxlen=31)
+
+    def sample(self, seconds: float) -> float:
+        if self.times and seconds <= self.times[-1]:
+            self.times.clear()
+        self.times.append(seconds)
+        if len(self.times) < 2:
+            return 0.0
+        return round((len(self.times) - 1) / (seconds - self.times[0]), 2)
+
+
 class StudioSession:
     """Thread-safe controller backing the RV1126B Dual-Camera Web Studio."""
 
@@ -686,6 +713,9 @@ class StudioSession:
         profiles_dir: str | Path | None = None,
         captures_dir: str | Path | None = None,
         max_sync_ms: float = 16.7,
+        daemon_url: str | None = None,
+        webrtc_cam0_url: str = "",
+        webrtc_cam1_url: str = "",
     ) -> None:
         self.source_factory = source_factory
         self.transport_label = transport_label
@@ -713,7 +743,9 @@ class StudioSession:
         self._live_seq: int = 0
         self._live_telemetry: dict[str, Any] = {"running": False}
         self._live_mode: str = "track"
-        self._live_latest_frames: tuple[int, np.ndarray, np.ndarray, float, tuple[int, int], tuple[int, int]] | None = None
+        self._live_latest_frames: tuple[
+            int, np.ndarray, np.ndarray, float, tuple[int, int], tuple[int, int], tuple[int, int]
+        ] | None = None
         self._calib_live_corners: dict[str, Any] = {
             "cam0_corners": 0, "cam1_corners": 0, "shared_corners": 0, "pts0_norm": [], "pts1_norm": [],
         }
@@ -757,6 +789,21 @@ class StudioSession:
         self._cam_probed_once = False
         self._load_camera_names_disk()
         self._discover_latest_skin_capture()
+        self._daemon_url: str | None = (
+            daemon_url.rstrip("/") if isinstance(daemon_url, str) and daemon_url.strip() else None
+        )
+        self._daemon_snap_slot: int = 0
+        self._daemon_snap_lock = threading.Lock()
+        self.head_trial = HeadTrialManager(
+            captures_dir=self.captures_dir,
+            calib_bin_path=self.calib_bin_path,
+            profiles_dir=self.profiles_dir,
+            detector_getter=self._get_detector,
+            daemon_url=daemon_url,
+            transport_label=self.transport_label,
+            webrtc_cam0_url=webrtc_cam0_url,
+            webrtc_cam1_url=webrtc_cam1_url,
+        )
 
     def close(self) -> None:
         self.stop_live_stream()
@@ -1109,7 +1156,112 @@ class StudioSession:
             "job": job_copy,
         }
 
+    def _capture_pair_from_daemon(self) -> tuple[StereoFramePair, str]:
+        """Capture a native full-resolution synchronized stereo pair via dualvisiond /api/trial/snapshot."""
+        import urllib.parse
+        import urllib.request
+
+        base = self._daemon_url
+        if not base:
+            raise RuntimeError("daemon_url is not configured")
+
+        with self._daemon_snap_lock:
+            self._daemon_snap_slot = (self._daemon_snap_slot + 1) % 2
+            snap_id = f"calib_slot_{self._daemon_snap_slot}"
+
+            def _http_json(path: str, payload: dict[str, Any] | None = None, timeout: float = 5.0) -> dict[str, Any]:
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=data,
+                    headers={"Content-Type": "application/json"} if data is not None else {},
+                    method="POST" if data is not None else "GET",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            def _http_bytes(path: str, timeout: float = 15.0) -> bytes:
+                with urllib.request.urlopen(f"{base}{path}", timeout=timeout) as resp:
+                    return resp.read()
+
+            _http_json("/api/trial/snapshot", {"snapshot_id": snap_id}, timeout=5.0)
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                st = _http_json("/api/trial/status", timeout=3.0)
+                snap = st.get("snapshot") if isinstance(st, dict) else None
+                state = str((snap or {}).get("state") or "")
+                if state == "ready" and str((snap or {}).get("snapshot_id") or "") == snap_id:
+                    break
+                if state == "error":
+                    raise RuntimeError(f"Board snapshot failed: {(snap or {}).get('error') or 'unknown'}")
+                time.sleep(0.05)
+            else:
+                raise TimeoutError("Timed out waiting for dualvisiond native full-res snapshot")
+
+            qs = urllib.parse.urlencode({"snapshot_id": snap_id})
+            manifest = _http_json(f"/api/trial/snapshot/manifest?{qs}", timeout=5.0)
+            cams_meta = manifest.get("cams")
+            if not isinstance(cams_meta, list) or len(cams_meta) < 2:
+                raise RuntimeError("Invalid snapshot manifest from dualvisiond")
+
+            frames: list[CameraFrame] = []
+            for idx in (0, 1):
+                cm = cams_meta[idx]
+                w = int(cm["width"])
+                h = int(cm["height"])
+                stride = int(cm["stride"])
+                bayer = str(cm.get("bayer_phase") or ("RG10" if idx == 0 else "GB10"))
+                flip_mode = "180" if int(cm.get("flip_180", 0)) else "none"
+                raw_qs = urllib.parse.urlencode({"snapshot_id": snap_id, "cam": str(idx)})
+                raw_bytes = _http_bytes(f"/api/trial/snapshot/raw?{raw_qs}", timeout=15.0)
+                is_raw12 = stride >= w * 2
+                if is_raw12:
+                    raw10 = unpack_rkcif_raw12(raw_bytes, w, h, stride=stride)
+                    bl = 48.0
+                else:
+                    raw10 = unpack_rkcif_raw10(raw_bytes, w, h, stride=stride)
+                    bl = estimate_raw10_black_level(raw10, "auto")
+                bgr = demosaic_and_normalize_raw10(
+                    raw10,
+                    bayer,
+                    flip=flip_mode,
+                    auto_wb=True,
+                    gamma=2.2,
+                    auto_exposure=True,
+                    black_level=bl,
+                )
+                sensor_id = (
+                    CAM0_DEFAULTS["sensor_id"]
+                    if idx == 0
+                    else ("cam1_imx415" if is_raw12 else CAM1_DEFAULTS["sensor_id"])
+                )
+                frames.append(
+                    CameraFrame(
+                        sensor_id=sensor_id,
+                        image_bgr=bgr,
+                        timestamp_ms=float(cm.get("timestamp_us", 0)) / 1000.0,
+                        frame_index=int(cm.get("seq", manifest.get("pair_seq", 0))),
+                        raw_metadata={
+                            "from_daemon_snapshot": True,
+                            "bayer_phase": bayer,
+                            "raw_bits": 12 if is_raw12 else 10,
+                            "flip_180": int(cm.get("flip_180", 0)),
+                        },
+                    )
+                )
+
+            pair = StereoFramePair(
+                pair_id=int(manifest.get("pair_seq", 0)),
+                cam0=frames[0],
+                cam1=frames[1],
+                sync_delta_ms=float(manifest.get("sync_delta_ms", 0.0)),
+                source_mode="dualvisiond_snapshot",
+            )
+            return pair, f"daemon:{base}"
+
     def _capture_one_pair(self) -> tuple[StereoFramePair, str]:
+        if self._daemon_url:
+            return self._capture_pair_from_daemon()
         self.stop_live_stream()
         with self.capture_lock:
             with self.source_factory() as source:
@@ -1269,6 +1421,39 @@ class StudioSession:
 
             latest = None
             finished = False
+            preview_passthrough = False
+            pair_rate, receive_rate, preview_rate = _LiveRate(), _LiveRate(), _LiveRate()
+
+            def _run_preview() -> None:
+                # A slow JPEG encoder may skip stale pairs, never block socket reads.
+                processed = -1
+                while True:
+                    with self._live_cond:
+                        self._live_cond.wait_for(
+                            lambda: finished or self._live_stop.is_set()
+                            or (latest is not None and latest[0] != processed))
+                        if finished or self._live_stop.is_set():
+                            return
+                        processed, frames = latest[:2]
+                        if preview_passthrough:
+                            # DVL5 already carries board-encoded JPEGs; reuse them.
+                            continue
+                    try:
+                        jpg0, jpg1 = (_encode_preview_jpeg(img, max_width=860, quality=76) for img in frames)
+                    except Exception as exc:
+                        with self._live_cond:
+                            if not finished:
+                                self._live_telemetry["preview_error"] = str(exc)
+                                self._live_telemetry["preview_fps"] = 0.0
+                        continue
+                    with self._live_cond:
+                        if finished or self._live_stop.is_set():
+                            return
+                        self._image_cache.update(live_cam0=jpg0, live_cam1=jpg1)
+                        self._live_telemetry.pop("preview_error", None)
+                        self._live_telemetry.update(
+                            preview_seq=processed, preview_fps=preview_rate.sample(_time.monotonic()))
+                        self._live_cond.notify_all()
 
             def _run_tracker() -> None:
                 processed, generation = -1, -1
@@ -1344,6 +1529,8 @@ class StudioSession:
 
             tracking = threading.Thread(target=_run_tracker, name="studio-nir25", daemon=True)
             tracking.start()
+            preview = threading.Thread(target=_run_preview, name="studio-preview", daemon=True)
+            preview.start()
 
             def _set_stage(msg: str) -> None:
                 with self._live_cond:
@@ -1351,18 +1538,25 @@ class StudioSession:
                         self._live_telemetry = {**self._live_telemetry, "running": True, "stage": msg, "message": msg}
                         self._live_cond.notify_all()
 
-            def _publish_frames(bgr0, bgr1, sync_ms, t_prev, timestamps, dimensions):
-                nonlocal latest
+            def _publish_frames(bgr0, bgr1, sync_ms, timestamps, dimensions, source_seq, protocol, jpegs=None):
+                nonlocal latest, preview_passthrough
                 t_now = _time.monotonic()
-                fps = round(1.0 / max(1e-3, t_now - t_prev), 1)
-                jpg0 = _encode_preview_jpeg(bgr0, max_width=860, quality=76)
-                jpg1 = _encode_preview_jpeg(bgr1, max_width=860, quality=76)
+                fps = receive_rate.sample(t_now)
+                # DVL2 has no capture clock. Its timestamp is only a host-side estimate.
+                pair_fps = None if protocol == "DVL2" else pair_rate.sample(timestamps[0] / 1e6)
                 with self._live_cond:
-                    self._image_cache["live_cam0"] = jpg0
-                    self._image_cache["live_cam1"] = jpg1
                     self._live_seq += 1
                     latest = (self._live_seq, (bgr0, bgr1), timestamps, dimensions, t_now, fps)
-                    self._live_latest_frames = (self._live_seq, bgr0, bgr1, float(sync_ms), dimensions[0], dimensions[1])
+                    if jpegs is not None:
+                        preview_passthrough = True
+                        self._image_cache.update(live_cam0=jpegs[0], live_cam1=jpegs[1])
+                        self._live_telemetry = {
+                            **self._live_telemetry,
+                            "preview_seq": self._live_seq,
+                            "preview_fps": preview_rate.sample(t_now),
+                            "preview_error": None,
+                        }
+                    self._live_latest_frames = (self._live_seq, bgr0, bgr1, float(sync_ms), dimensions[0], dimensions[1], timestamps)
                     nw0, nh0 = int(dimensions[0][0]), int(dimensions[0][1])
                     nw1, nh1 = int(dimensions[1][0]), int(dimensions[1][1])
                     self._update_detected_camera_info(
@@ -1372,6 +1566,11 @@ class StudioSession:
                     cam_info = self.get_camera_names(probe=False)
                     self._live_telemetry = {
                         "running": True, "seq": self._live_seq, "fps": fps,
+                        "source_seq": source_seq, "timestamps_us": timestamps, "protocol": protocol,
+                        "pair_fps": pair_fps, "receive_fps": fps,
+                        "preview_seq": self._live_telemetry.get("preview_seq", 0),
+                        "preview_fps": self._live_telemetry.get("preview_fps", 0.0),
+                        "preview_error": self._live_telemetry.get("preview_error"),
                         "sync_delta_ms": round(float(sync_ms), 2),
                         "stage": "双目实时流已就绪",
                         "cam0_corners": int(self._calib_live_corners["cam0_corners"]),
@@ -1385,10 +1584,84 @@ class StudioSession:
                         "cam1_native_size": [nw1, nh1],
                     }
                     self._live_cond.notify_all()
-                return t_now
 
-            t_prev = _time.monotonic()
             try:
+                if self._daemon_url:
+                    import http.client
+                    import urllib.parse
+
+                    parsed_u = urllib.parse.urlparse(self._daemon_url)
+                    d_host = parsed_u.hostname or "127.0.0.1"
+                    d_port = parsed_u.port or (443 if parsed_u.scheme == "https" else 80)
+                    _set_stage(f"1/2 正在连接板端双摄守护进程 ({d_host}:{d_port})...")
+                    conn = http.client.HTTPConnection(d_host, d_port, timeout=4.0)
+                    try:
+                        conn.request("GET", "/api/status", headers={"Connection": "keep-alive"})
+                        r_st = conn.getresponse()
+                        st_raw = r_st.read()
+                        if r_st.status != 200:
+                            raise RuntimeError(f"dualvisiond /api/status HTTP {r_st.status}")
+                        st0 = json.loads(st_raw.decode("utf-8"))
+                        sz0 = st0.get("cam0_size") or [3840, 2160]
+                        sz1 = st0.get("cam1_size") or [1920, 1080]
+                        native_dims = ((int(sz0[0]), int(sz0[1])), (int(sz1[0]), int(sz1[1])))
+                        self._update_detected_camera_info(
+                            cam0_detected="GC8613" if native_dims[0] == (3840, 2160) else None,
+                            cam1_detected="IMX415" if native_dims[1] == (1920, 1080) else None,
+                            cam0_size=list(native_dims[0]),
+                            cam1_size=list(native_dims[1]),
+                        )
+                        _set_stage("2/2 已接入板端 30fps 双摄预览流")
+                        deadline = _time.monotonic() + max_duration_s
+                        frame_idx = 0
+                        last_status_t = _time.monotonic()
+                        sync_ms = float(st0.get("sync_delta_ms", 0.0))
+                        while not self._live_stop.is_set() and _time.monotonic() < deadline:
+                            try:
+                                now_m = _time.monotonic()
+                                if now_m - last_status_t >= 1.0:
+                                    conn.request("GET", "/api/status", headers={"Connection": "keep-alive"})
+                                    rs = conn.getresponse()
+                                    body_s = rs.read()
+                                    if rs.status == 200:
+                                        sd = json.loads(body_s.decode("utf-8"))
+                                        sync_ms = float(sd.get("sync_delta_ms", sync_ms))
+                                    last_status_t = now_m
+
+                                conn.request("GET", f"/api/preview/cam0?t={frame_idx}", headers={"Connection": "keep-alive"})
+                                r0 = conn.getresponse()
+                                b0 = r0.read()
+                                conn.request("GET", f"/api/preview/cam1?t={frame_idx}", headers={"Connection": "keep-alive"})
+                                r1 = conn.getresponse()
+                                b1 = r1.read()
+                                if r0.status == 200 and r1.status == 200 and b0 and b1:
+                                    img0 = cv2.imdecode(np.frombuffer(b0, dtype=np.uint8), cv2.IMREAD_COLOR)
+                                    img1 = cv2.imdecode(np.frombuffer(b1, dtype=np.uint8), cv2.IMREAD_COLOR)
+                                    if img0 is not None and img1 is not None:
+                                        ts_us = int(_time.monotonic() * 1_000_000)
+                                        _publish_frames(
+                                            img0, img1, sync_ms,
+                                            (ts_us, ts_us), native_dims, frame_idx, "dualvisiond_http",
+                                        )
+                                        frame_idx += 1
+                                        _time.sleep(0.03)
+                                        continue
+                                _time.sleep(0.05)
+                            except (OSError, http.client.HTTPException):
+                                try:
+                                    conn.close()
+                                except Exception:
+                                    pass
+                                if self._live_stop.is_set():
+                                    break
+                                _time.sleep(0.2)
+                                conn = http.client.HTTPConnection(d_host, d_port, timeout=4.0)
+                    finally:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    return
                 with self.capture_lock:
                     with self.source_factory() as source:
                         hold_fn = getattr(source, "hold_capture_session", None)
@@ -1419,7 +1692,7 @@ class StudioSession:
                                         raise RuntimeError(f"Upload live streamer failed: {up.stderr.decode(errors='replace')}")
                                 import socket as _socket
 
-                                def _recv_exact(sock: _socket.socket, n: int) -> bytes | None:
+                                def _recv_exact(sock: _socket.socket, n: int) -> bytearray | None:
                                     buf = bytearray(n)
                                     mv = memoryview(buf)
                                     off = 0
@@ -1428,7 +1701,7 @@ class StudioSession:
                                         if r <= 0:
                                             return None
                                         off += r
-                                    return bytes(buf)
+                                    return buf
 
                                 tcp_port = 18765
                                 cam_meta = self.get_camera_names(probe=True)
@@ -1436,10 +1709,15 @@ class StudioSession:
                                     str(cam_meta.get("cam0_detected") or "").upper() == "GC8613"
                                     or cam_meta.get("cam0_native_size") == [3840, 2160]
                                 ) else 1
+                                # DVL5 = color 4:2:0 JPEG: cam0 scale 6 (640x360), cam1 scale 4
+                                # (480x270). Raw DVL3 needs 29 MB/s at 30 fps, above the
+                                # 100BASE-TX direct link; DVL5 needs ~1.5-2 MB/s. cam1 keeps
+                                # 480x270 because stereo depth is built from its native
+                                # pixels: 320x180 nearly doubles the landmark error.
                                 proc = subprocess.Popen(
-                                    [*base, f"{shlex.quote(remote_bin)} 15 {tcp_port} 4 {flip0_arg} 1 DVL3"],
+                                    [*base, f"{shlex.quote(remote_bin)} 30 {tcp_port} 6 {flip0_arg} 1 DVL5 0 96 0 4"],
                                     stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL,
                                 )
                                 sock: _socket.socket | None = None
                                 try:
@@ -1459,14 +1737,39 @@ class StudioSession:
                                         hdr = _recv_exact(sock, 28)
                                         if hdr is None:
                                             break
+                                        magic = bytes(hdr[:4])
                                         w0, h0, w1, h1, sync_us, _seq = struct.unpack("<6I", hdr[4:])
-                                        if hdr[:4] == b"DVL3":
+                                        jpegs = None
+                                        if magic == b"DVL5":
+                                            extension = _recv_exact(sock, 32)
+                                            if extension is None:
+                                                break
+                                            t0, t1, nw0, nh0, nw1, nh1 = struct.unpack("<2Q4I", extension)
+                                            lengths = _recv_exact(sock, 8)
+                                            if lengths is None:
+                                                break
+                                            j0, j1 = struct.unpack("<2I", lengths)
+                                            if not (0 < j0 <= (1 << 20) and 0 < j1 <= (1 << 20)):
+                                                raise ValueError("Invalid DVL5 JPEG length")
+                                            b0 = _recv_exact(sock, j0)
+                                            b1 = _recv_exact(sock, j1)
+                                            if b0 is None or b1 is None:
+                                                break
+                                            bgr0 = cv2.imdecode(np.frombuffer(b0, dtype=np.uint8), cv2.IMREAD_COLOR)
+                                            bgr1 = cv2.imdecode(np.frombuffer(b1, dtype=np.uint8), cv2.IMREAD_COLOR)
+                                            if (bgr0 is None or bgr1 is None
+                                                    or bgr0.shape[:2] != (h0, w0)
+                                                    or bgr1.shape[:2] != (h1, w1)):
+                                                raise ValueError("Invalid DVL5 JPEG frame")
+                                            dimensions = ((nw0, nh0), (nw1, nh1))
+                                            jpegs = (bytes(b0), bytes(b1))
+                                        elif magic == b"DVL3":
                                             extension = _recv_exact(sock, 32)
                                             if extension is None:
                                                 break
                                             t0, t1, nw0, nh0, nw1, nh1 = struct.unpack("<2Q4I", extension)
                                             dimensions = ((nw0, nh0), (nw1, nh1))
-                                        elif hdr[:4] == b"DVL2":
+                                        elif magic == b"DVL2":
                                             t0 = _time.monotonic_ns() // 1000
                                             t1 = t0 - sync_us
                                             dimensions = NATIVE_SIZES
@@ -1480,17 +1783,19 @@ class StudioSession:
                                             for d, limit in zip((w0, h0, w1, h1), (*dimensions[0], *dimensions[1]))
                                         ):
                                             raise ValueError("Invalid DVL stream dimensions")
-                                        n0 = (w0 * h0 * 3) // 2
-                                        n1 = (w1 * h1 * 3) // 2
-                                        b0 = _recv_exact(sock, n0)
-                                        b1 = _recv_exact(sock, n1)
-                                        if b0 is None or b1 is None:
-                                            break
-                                        yuv0 = np.frombuffer(b0, dtype=np.uint8).reshape((h0 * 3) // 2, w0)
-                                        yuv1 = np.frombuffer(b1, dtype=np.uint8).reshape((h1 * 3) // 2, w1)
-                                        bgr0 = cv2.cvtColor(yuv0, cv2.COLOR_YUV2BGR_I420)
-                                        bgr1 = cv2.cvtColor(yuv1, cv2.COLOR_YUV2BGR_I420)
-                                        t_prev = _publish_frames(bgr0, bgr1, sync_us / 1000.0, t_prev, (t0, t1), dimensions)
+                                        if jpegs is None:
+                                            n0 = (w0 * h0 * 3) // 2
+                                            n1 = (w1 * h1 * 3) // 2
+                                            b0 = _recv_exact(sock, n0)
+                                            b1 = _recv_exact(sock, n1)
+                                            if b0 is None or b1 is None:
+                                                break
+                                            yuv0 = np.frombuffer(b0, dtype=np.uint8).reshape((h0 * 3) // 2, w0)
+                                            yuv1 = np.frombuffer(b1, dtype=np.uint8).reshape((h1 * 3) // 2, w1)
+                                            bgr0 = cv2.cvtColor(yuv0, cv2.COLOR_YUV2BGR_I420)
+                                            bgr1 = cv2.cvtColor(yuv1, cv2.COLOR_YUV2BGR_I420)
+                                        _publish_frames(bgr0, bgr1, sync_us / 1000.0, (t0, t1),
+                                                        dimensions, _seq, magic.decode("ascii"), jpegs=jpegs)
                                 finally:
                                     if sock is not None:
                                         try:
@@ -1520,8 +1825,8 @@ class StudioSession:
                                     frames = (pair.cam0, pair.cam1)
                                     timestamps = tuple(max(0, round(f.timestamp_ms * 1000)) for f in frames)
                                     dimensions = tuple((f.image_bgr.shape[1], f.image_bgr.shape[0]) for f in frames)
-                                    t_prev = _publish_frames(*(f.image_bgr for f in frames), pair.sync_delta_ms,
-                                                             t_prev, timestamps, dimensions)
+                                    _publish_frames(*(f.image_bgr for f in frames), pair.sync_delta_ms,
+                                                    timestamps, dimensions, pair.cam0.frame_index, "capture_pair")
             except Exception as exc:
                 with self._live_cond:
                     self._live_telemetry = {"running": False, "error": str(exc), "seq": self._live_seq}
@@ -1535,13 +1840,16 @@ class StudioSession:
                         self._live_telemetry = {**self._live_telemetry, "running": False}
                     self._live_cond.notify_all()
                 tracking.join(timeout=2)
+                preview.join(timeout=2)
 
         with self._live_cond:
             if self._live_thread is not None and self._live_thread.is_alive():
                 return dict(self._live_telemetry)
             self._live_stop.clear()
             self._nir25_state = unavailable_state()
-            self._live_telemetry = {"running": True, "seq": self._live_seq, "message": "正在连接 RV1126B 启动高速双目流..."}
+            self._image_cache.pop("live_cam0", None)
+            self._image_cache.pop("live_cam1", None)
+            self._live_telemetry = {"running": True, "seq": self._live_seq, "preview_seq": 0, "message": "正在连接 RV1126B 启动高速双目流..."}
             self._live_thread = threading.Thread(target=_live_worker, name="studio-video", daemon=True)
             self._live_thread.start()
             return dict(self._live_telemetry)
@@ -1559,25 +1867,14 @@ class StudioSession:
             return dict(self._live_telemetry)
 
     def capture_calib_pose(self, *, min_shared_corners: int = 6, force: bool = False) -> dict[str, Any]:
-        live_snap = None
-        with self._live_cond:
-            if self._live_telemetry.get("running") and self._live_latest_frames is not None:
-                live_snap = self._live_latest_frames
-        if live_snap is not None:
-            seq, bgr0_s, bgr1_s, sync_ms, native0, native1 = live_snap
-            img0 = bgr0_s if (bgr0_s.shape[1], bgr0_s.shape[0]) == native0 else cv2.resize(bgr0_s, native0, interpolation=cv2.INTER_CUBIC)
-            img1 = bgr1_s if (bgr1_s.shape[1], bgr1_s.shape[0]) == native1 else cv2.resize(bgr1_s, native1, interpolation=cv2.INTER_CUBIC)
-            ts_ms = float(seq) * 66.67
-            pair = StereoFramePair(
-                pair_id=seq,
-                cam0=CameraFrame(CAM0_DEFAULTS["sensor_id"], img0, ts_ms, seq, {"from_live": True}),
-                cam1=CameraFrame(CAM1_DEFAULTS["sensor_id"], img1, ts_ms + float(sync_ms), seq, {"from_live": True}),
-                sync_delta_ms=float(sync_ms),
-                source_mode="live_calib",
-            )
-            serial = self.transport_label
+        if self._daemon_url:
+            pair, serial = self._capture_pair_from_daemon()
         else:
-            pair, serial = self._capture_one_pair()
+            pair = self._snapshot_live_pair("live_calib")
+            if pair is None:
+                pair, serial = self._capture_one_pair()
+            else:
+                serial = self.transport_label
         pts0, pts1, shared = self._detect_board_corners(pair)
         vis0 = _draw_overlays(pair.cam0.image_bgr, board_corners=pts0)
         vis1 = _draw_overlays(pair.cam1.image_bgr, board_corners=pts1)
@@ -1664,14 +1961,13 @@ class StudioSession:
                 live_snap = self._live_latest_frames
         if live_snap is None:
             return None
-        seq, bgr0_s, bgr1_s, sync_ms, native0, native1 = live_snap
+        seq, bgr0_s, bgr1_s, sync_ms, native0, native1, timestamps = live_snap
         img0 = bgr0_s.copy() if (bgr0_s.shape[1], bgr0_s.shape[0]) == native0 else cv2.resize(bgr0_s, native0, interpolation=cv2.INTER_CUBIC)
         img1 = bgr1_s.copy() if (bgr1_s.shape[1], bgr1_s.shape[0]) == native1 else cv2.resize(bgr1_s, native1, interpolation=cv2.INTER_CUBIC)
-        ts_ms = float(seq) * 66.67
         return StereoFramePair(
             pair_id=seq,
-            cam0=CameraFrame(CAM0_DEFAULTS["sensor_id"], img0, ts_ms, seq, {"from_live": True}),
-            cam1=CameraFrame(CAM1_DEFAULTS["sensor_id"], img1, ts_ms + float(sync_ms), seq, {"from_live": True}),
+            cam0=CameraFrame(CAM0_DEFAULTS["sensor_id"], img0, timestamps[0] / 1000, seq, {"from_live": True}),
+            cam1=CameraFrame(CAM1_DEFAULTS["sensor_id"], img1, timestamps[1] / 1000, seq, {"from_live": True}),
             sync_delta_ms=float(sync_ms),
             source_mode=source_mode,
         )
@@ -3562,6 +3858,7 @@ def create_studio_server(
 ) -> tuple[ThreadingHTTPServer, str]:
     """Create local HTTP server serving the offline DualVision Web Studio and live camera API."""
     studio_html_bytes = _STUDIO_HTML_TEMPLATE.encode("utf-8")
+    head_trial_html_bytes = HEAD_TRIAL_HTML_TEMPLATE.encode("utf-8")
 
     class _StudioHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -3592,6 +3889,77 @@ def create_studio_server(
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(studio_html_bytes)
+                return
+            if path_part in ("/head-trial", "/head-trial/"):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(head_trial_html_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(head_trial_html_bytes)
+                return
+            if path_part.startswith("/api/head-trial/"):
+                try:
+                    sub = path_part[len("/api/head-trial/"):]
+                    if sub == "config":
+                        self._send_json(session.head_trial.get_config())
+                        return
+                    if sub == "daemon":
+                        self._send_json(session.head_trial.get_daemon_overview())
+                        return
+                    if sub == "trials":
+                        self._send_json({"trials": session.head_trial.list_trials()})
+                        return
+                    if sub in ("preview/cam0", "preview/cam1"):
+                        cam_idx = 0 if sub.endswith("cam0") else 1
+                        img_bytes, ctype, extra_hdrs = session.head_trial.proxy_preview(cam_idx)
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(len(img_bytes)))
+                        self.send_header("Cache-Control", "no-store")
+                        for hk, hv in extra_hdrs.items():
+                            self.send_header(hk, hv)
+                        self.end_headers()
+                        self.wfile.write(img_bytes)
+                        return
+                    parts = [p for p in sub.split("/") if p]
+                    if len(parts) == 1:
+                        self._send_json(session.head_trial.get_trial(parts[0]))
+                        return
+                    if len(parts) == 2 and parts[1] == "viewer":
+                        html_bytes = session.head_trial.resolve_trial_viewer_html(parts[0])
+                        if html_bytes is None:
+                            self.send_error(HTTPStatus.NOT_FOUND, "Trial 3D viewer not found")
+                            return
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(html_bytes)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(html_bytes)
+                        return
+                    if len(parts) == 4 and parts[1] == "mesh-pairs" and parts[3] in ("cam0.jpg", "cam1.jpg"):
+                        cam_idx = 0 if parts[3] == "cam0.jpg" else 1
+                        jpg = session.head_trial.resolve_mesh_pair_thumb(parts[0], parts[2], cam_idx)
+                        if jpg is None:
+                            self.send_error(HTTPStatus.NOT_FOUND, "Mesh pair thumbnail not found")
+                            return
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "image/jpeg")
+                        self.send_header("Content-Length", str(len(jpg)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(jpg)
+                        return
+                    self.send_error(HTTPStatus.NOT_FOUND, "Unknown head-trial endpoint")
+                except TrialNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                except TrialConflictError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+                except TrialUnavailableError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.SERVICE_UNAVAILABLE)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
             if path_part == "/api/status":
                 subject_id = None
@@ -3655,9 +4023,11 @@ def create_studio_server(
                 try:
                     while True:
                         with session._live_cond:
-                            if session._live_seq == last_seq and session._live_telemetry.get("running", True):
-                                session._live_cond.wait(timeout=2.0)
-                            seq = session._live_seq
+                            session._live_cond.wait_for(
+                                lambda: not session._live_telemetry.get("running") or
+                                session._live_telemetry.get("preview_seq", 0) > max(last_seq, 0),
+                                timeout=2.0)
+                            seq = session._live_telemetry.get("preview_seq", 0)
                             running = bool(session._live_telemetry.get("running", False))
                             jpg = session._image_cache.get(key)
                         if jpg is not None and seq != last_seq:
@@ -3669,7 +4039,7 @@ def create_studio_server(
                             self.wfile.write(jpg)
                             self.wfile.write(b"\r\n")
                             self.wfile.flush()
-                        elif not running and seq == last_seq:
+                        elif not running:
                             break
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
@@ -3894,7 +4264,109 @@ def create_studio_server(
                 if route == "/api/faceid/reconstruct":
                     self._send_json(session.start_faceid_reconstruct(str(body.get("subject_id", "me_01"))))
                     return
+                if route.startswith("/api/head-trial/"):
+                    sub = route[len("/api/head-trial/"):]
+                    if sub == "config":
+                        self._send_json(
+                            session.head_trial.set_config(
+                                daemon_url=body.get("daemon_url") if "daemon_url" in body else None,
+                                webrtc_cam0_url=body.get("webrtc_cam0_url") if "webrtc_cam0_url" in body else None,
+                                webrtc_cam1_url=body.get("webrtc_cam1_url") if "webrtc_cam1_url" in body else None,
+                            )
+                        )
+                        return
+                    if sub == "trials":
+                        self._send_json(
+                            session.head_trial.create_trial(
+                                existing_template_id=body.get("existing_template_id"),
+                                note=str(body.get("note", "")),
+                            )
+                        )
+                        return
+                    parts = [p for p in sub.split("/") if p]
+                    if len(parts) == 3 and parts[1] == "enrollment":
+                        tid, action = parts[0], parts[2]
+                        if action == "start":
+                            self._send_json(
+                                session.head_trial.start_enrollment_recording(
+                                    tid,
+                                    request_id=body.get("request_id"),
+                                    max_pairs=int(body.get("max_pairs", 3600)),
+                                    max_duration_s=int(body.get("max_duration_s", 120)),
+                                )
+                            )
+                            return
+                        if action == "stop":
+                            self._send_json(
+                                session.head_trial.stop_enrollment_recording(
+                                    tid, cancel=bool(body.get("cancel", False))
+                                )
+                            )
+                            return
+                        if action == "reset":
+                            self._send_json(session.head_trial.reset_enrollment(tid))
+                            return
+                    if len(parts) == 3 and parts[1] == "holdout":
+                        tid, action = parts[0], parts[2]
+                        if action == "start":
+                            self._send_json(
+                                session.head_trial.start_holdout_recording(
+                                    tid,
+                                    request_id=body.get("request_id"),
+                                    max_pairs=int(body.get("max_pairs", 3600)),
+                                    max_duration_s=int(body.get("max_duration_s", 120)),
+                                )
+                            )
+                            return
+                        if action == "mark":
+                            self._send_json(session.head_trial.mark_holdout_move_start(tid))
+                            return
+                        if action == "stop":
+                            self._send_json(
+                                session.head_trial.stop_holdout_recording(
+                                    tid, cancel=bool(body.get("cancel", False))
+                                )
+                            )
+                            return
+                        if action == "reset":
+                            self._send_json(session.head_trial.reset_holdout(tid))
+                            return
+                    if len(parts) == 3 and parts[1] == "mesh-pairs":
+                        tid, action = parts[0], parts[2]
+                        if action == "capture":
+                            self._send_json(
+                                session.head_trial.capture_mesh_pair(
+                                    tid,
+                                    pose_hint=str(body.get("pose_hint", "")),
+                                    request_id=body.get("request_id"),
+                                )
+                            )
+                            return
+                        if action == "delete":
+                            self._send_json(
+                                session.head_trial.delete_mesh_pair(tid, str(body.get("snapshot_id", "")))
+                            )
+                            return
+                    if len(parts) == 2 and parts[1] == "compare":
+                        self._send_json(
+                            session.head_trial.start_compare_job(
+                                parts[0],
+                                existing_template_id=body.get("existing_template_id"),
+                            )
+                        )
+                        return
+                    if len(parts) == 2 and parts[1] == "reconstruct":
+                        self._send_json(session.head_trial.start_mesh_job(parts[0]))
+                        return
+                    self.send_error(HTTPStatus.NOT_FOUND, "Unknown head-trial endpoint")
+                    return
                 self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
+            except TrialNotFoundError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+            except TrialConflictError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            except TrialUnavailableError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.SERVICE_UNAVAILABLE)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
@@ -4627,6 +5099,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   </nav>
 
   <div class="hdr-right">
+    <a class="btn-ghost" id="btn-head-trial" href="/head-trial" style="text-decoration:none;">头模试录</a>
     <button class="btn-ghost" id="btn-eng-toggle">工程师工具</button>
   </div>
 </header>
@@ -5410,13 +5883,13 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
             cam1_native_size: st.cam1_native_size,
           });
         }
-        if (st.seq > 0) {
+        if (st.preview_seq > 0) {
           if (!liveAttached) {
             attachMjpeg();
-            mjpegLastSeq = st.seq;
+            mjpegLastSeq = st.preview_seq;
             mjpegStallTicks = 0;
-          } else if (st.seq > mjpegLastSeq) {
-            mjpegLastSeq = st.seq;
+          } else if (st.preview_seq > mjpegLastSeq) {
+            mjpegLastSeq = st.preview_seq;
             var img0 = $("preview-img-0");
             if (!img0.naturalWidth) {
               mjpegStallTicks++;
@@ -5428,12 +5901,12 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
               mjpegStallTicks = 0;
             }
           }
-          $("feed-stats").textContent = num(st.fps) + " fps · 同步 " + num(st.sync_delta_ms) + " ms";
+          $("feed-stats").textContent = (st.pair_fps == null ? "配对 —" : num(st.pair_fps) + " 对/s") + " · 预览 " + num(st.preview_fps) + " fps · 同步 " + num(st.sync_delta_ms) + " ms";
           $("chk-stream").classList.add("ok");
           $("chk-face0").classList.toggle("ok", !!st.cam0_face_ok);
           $("chk-face1").classList.toggle("ok", !!st.cam1_face_ok);
           $("live-message").className = "notice ok";
-          $("live-message").innerHTML = "<strong>双目画面已连通（" + num(st.fps) + " fps）</strong>确认左右两张画面清晰正立后，点击下方按钮进入下一步。";
+          $("live-message").innerHTML = "<strong>双目画面已连通（接收 " + num(st.receive_fps) + " 对/s）</strong>确认左右两张画面清晰正立后，点击下方按钮进入下一步。";
           if (currentStep === 2 && st.calib_corners) {
             handleLiveCalibrationCorners(st.calib_corners);
           }
@@ -6326,6 +6799,17 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       // LIVE mode
       if (!ov.points) continue;
+      var localIds = (nirState.diag && nirState.diag.local_ids) || [];
+      if (tState !== "LOCKED" && nirState.diag && nirState.diag.local_stable) {
+        ctx.save();
+        ctx.font = '600 11px "PingFang SC", sans-serif';
+        var localText = "眼鼻局部跟踪 " + nirState.diag.local_frames + " 帧 · 3D 未锁定";
+        ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+        ctx.fillRect(8, h - 31, ctx.measureText(localText).width + 16, 23);
+        ctx.fillStyle = "#bae6fd";
+        ctx.fillText(localText, 16, h - 15);
+        ctx.restore();
+      }
       var minFaceX = Infinity, maxFaceX = -Infinity;
       for (var i = 0; i < 25; i++) {
         var pt = ov.points[i];
@@ -6449,7 +6933,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         } else {
           ctx.fillStyle = col;
           ctx.fill();
-          ctx.strokeStyle = "rgba(15, 23, 42, 0.90)";
+          ctx.strokeStyle = localIds.indexOf(j) >= 0 ? "#bae6fd" : "rgba(15, 23, 42, 0.90)";
           ctx.lineWidth = hl ? 2.4 : 1.6;
           ctx.stroke();
         }

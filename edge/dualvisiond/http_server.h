@@ -15,20 +15,57 @@ typedef struct dv_http_server dv_http_server_t;
 
 typedef void (*dv_target_change_fn)(uint8_t target_id, void *user_ctx);
 
+typedef struct dv_aa55_manual_req {
+    bool active;
+    bool motor_on;
+    bool red_on;
+    bool ir_on;
+    double yaw_deg;
+    double pitch_deg;
+    int red_ma;
+    int ir_ma;
+} dv_aa55_manual_req_t;
+
+typedef void (*dv_aa55_manual_fn)(const dv_aa55_manual_req_t *req, void *user_ctx);
+
 typedef struct dv_http_cfg {
     char bind_host[64];               /* e.g. "0.0.0.0" or "127.0.0.1" */
     int port;                         /* e.g. 8765 (0 = ephemeral port for unit tests) */
     dv_target_change_fn on_target_change;
     void *user_ctx;
+    char trial_dir[DV_MAX_PATH_LEN];  /* opt-in private dir for head-profile trial API; empty = disabled */
+    bool target_read_only;
 } dv_http_cfg_t;
+
+typedef struct dv_trial_caps {
+    bool enabled;
+    bool v2_fp16_active;
+    bool has_calib;
+    uint32_t calib_crc32;
+    uint32_t w0;
+    uint32_t h0;
+    uint32_t w1;
+    uint32_t h1;
+    int flip_180[2];
+    int bayer_phase[2];
+    uint64_t stream_gen;
+} dv_trial_caps_t;
 
 /* Starts lightweight background POSIX socket HTTP server.
  * Endpoints:
- *   GET  /                  -> standalone thin HTML/JS UI (no 4K skin microscope)
- *   GET  /api/status        -> latest JSON snapshot (25-pt, safety, eye spheres, timing)
- *   POST /api/target        -> {"target_id": 1..9}
- *   GET  /api/preview/cam0  -> on-demand BMP/PPM/JPEG preview frame
- *   GET  /api/preview/cam1  -> on-demand BMP/PPM/JPEG preview frame
+ *   GET  /                           -> standalone thin HTML/JS UI (no 4K skin microscope)
+ *   GET  /api/status                 -> latest JSON snapshot (25-pt, safety, eye spheres, timing)
+ *   POST /api/target                 -> {"target_id": 1..9}
+ *   GET  /api/preview/cam0           -> on-demand BMP/PPM/JPEG preview frame
+ *   GET  /api/preview/cam1           -> on-demand BMP/PPM/JPEG preview frame
+ *   GET  /api/trial/status           -> head-profile trial recorder & snapshot state
+ *   POST /api/trial/record/start     -> opt-in exclusive bounded V2 FP16 JSONL recording
+ *   POST /api/trial/record/mark      -> mark real pair_seq moving-phase boundary (holdout)
+ *   POST /api/trial/record/stop      -> seal or cancel active trial recording
+ *   GET  /api/trial/record/file      -> download sealed trial JSONL (no-store)
+ *   POST /api/trial/snapshot         -> arm single synchronized native RAW10 pair capture
+ *   GET  /api/trial/snapshot/manifest-> download sealed snapshot manifest JSON (no-store)
+ *   GET  /api/trial/snapshot/raw     -> download sealed native RAW10 camera buffer (no-store)
  */
 dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg);
 int dv_http_bound_port(const dv_http_server_t *srv);
@@ -45,6 +82,27 @@ void dv_http_publish_preview_rgb(dv_http_server_t *srv,
                                  int width,
                                  int height,
                                  uint64_t seq);
+
+/* Opt-in head-profile trial hooks called by the single camera owner loop.
+ * dv_http_trial_on_pair() must be called while cam0/cam1 RAW10 buffers are still valid
+ * (before the next dv_stereo_poll_pair()). Snapshot RAW10 buffers are copied immediately
+ * into a bounded background writer slot so the vision thread never blocks on disk I/O.
+ */
+void dv_http_trial_set_caps(dv_http_server_t *srv, const dv_trial_caps_t *caps);
+void dv_http_trial_on_pair(dv_http_server_t *srv,
+                           uint64_t pair_seq,
+                           const dv_raw10_view_t *cam0,
+                           const dv_raw10_view_t *cam1,
+                           double sync_delta_ms,
+                           const dv_view_landmarks_t *lm0,
+                           const dv_view_landmarks_t *lm1,
+                           bool v2_fp16_active,
+                           uint64_t now_us);
+void dv_http_trial_on_idle(dv_http_server_t *srv, uint64_t now_us);
+
+/* Thread-safe registration of manual AA55 motor/light override callback.
+ * Pass cb=NULL before destroying the backing aa55_link. */
+void dv_http_set_aa55_manual(dv_http_server_t *srv, dv_aa55_manual_fn cb, void *user_ctx);
 
 void dv_http_stop(dv_http_server_t *srv);
 

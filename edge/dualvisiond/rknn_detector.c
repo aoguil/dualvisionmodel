@@ -882,6 +882,12 @@ static int detect_rgb(void *ctx, const dv_rgb_view_t *rgb, const dv_roi_box_t *h
     return detect(ctx, &im, hint, force, out, timing);
 }
 
+static bool uses_v2_fp16(const void *opaque) {
+    const detector_t *ctx = (const detector_t *)opaque;
+    return ctx && ctx->mesh.size == MESH_V2_SIZE && ctx->mesh.points == MESH_V2_POINTS &&
+           ctx->use_fp16;
+}
+
 const dv_detector_ops_t *dv_rknn_detector_ops(void) {
     static const dv_detector_ops_t ops = {
         .name = "rknn",
@@ -890,6 +896,7 @@ const dv_detector_ops_t *dv_rknn_detector_ops(void) {
         .self_check = self_check,
         .detect_raw10 = detect_raw10,
         .detect_rgb = detect_rgb,
+        .uses_v2_fp16 = uses_v2_fp16,
     };
     return &ops;
 }

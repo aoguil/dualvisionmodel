@@ -176,6 +176,36 @@ def unpack_rkcif_raw10(
     return out
 
 
+def unpack_rkcif_raw12(
+    raw_bytes: bytes | bytearray | memoryview,
+    width: int,
+    height: int,
+    stride: int | None = None,
+) -> np.ndarray:
+    """Unpack Rockchip ``rkcif`` ``compact:disable`` low-aligned LE16 12-bit Bayer to 10-bit ``uint16 (H, W)``.
+
+    Each 12-bit pixel occupies 2 bytes little-endian (``[0, 4095]``) and is right-shifted
+    by 2 bits into ``[0, 1023]`` so ``demosaic_and_normalize_raw10`` processes RAW10 and
+    RAW12 sensors through a unified pipeline.
+    """
+    if width <= 0 or height <= 0 or width % 2 != 0:
+        raise ValueError(f"width ({width}) must be positive even and height ({height}) > 0")
+    active_bytes = width * 2
+    buf = memoryview(raw_bytes)
+    if stride is None:
+        if len(buf) % height != 0:
+            raise ValueError(f"Buffer length {len(buf)} is not divisible by height {height}")
+        stride = len(buf) // height
+    if stride < active_bytes:
+        raise ValueError(f"Stride {stride} < active row bytes {active_bytes}")
+    expected_bytes = height * stride
+    if len(buf) != expected_bytes:
+        raise ValueError(f"Expected {expected_bytes} bytes ({height}x{stride}), got {len(buf)}")
+    rows = np.frombuffer(buf, dtype=np.uint8).reshape(height, stride)[:, :active_bytes]
+    raw12 = np.ascontiguousarray(rows).view("<u2").reshape(height, width)
+    return ((raw12 & 0x0FFF) >> 2).astype(np.uint16, copy=False)
+
+
 def pack_rkcif_raw10(raw10: np.ndarray, stride: int | None = None) -> bytes:
     """Pack ``uint16 (H, W)`` 10-bit values ``[0, 1023]`` into ``rkcif`` LE40 bytes."""
     arr = np.asarray(raw10)

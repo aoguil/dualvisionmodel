@@ -424,7 +424,11 @@ def save_calibration_bin(calib: StereoCalibration, path: str | Path) -> Path:
 
 def load_calibration_bin(path: str | Path) -> StereoCalibration:
     """Load and CRC-validate a DVSC v1 binary stereo calibration."""
-    raw = Path(path).read_bytes()
+    return decode_calibration_bin(Path(path).read_bytes())
+
+
+def decode_calibration_bin(raw: bytes) -> StereoCalibration:
+    """Decode a single DVSC snapshot so callers can also identify the original bytes."""
     if len(raw) != _STEREO_CALIB_HEADER.size + _STEREO_CALIB_PAYLOAD_BYTES:
         raise ValueError(f"DVSC file size invalid ({len(raw)} bytes)")
     magic, version, w0, h0, w1, h1, crc_expected = _STEREO_CALIB_HEADER.unpack(raw[: _STEREO_CALIB_HEADER.size])

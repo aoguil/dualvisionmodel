@@ -30,7 +30,7 @@ class Raw(C.Structure):
         ("data", U8), ("data_bytes", C.c_size_t),
         ("width", C.c_int), ("height", C.c_int), ("stride", C.c_int),
         ("phase", C.c_int), ("flip", C.c_int),
-        ("timestamp", C.c_uint64), ("seq", C.c_uint32),
+        ("timestamp", C.c_uint64), ("seq", C.c_uint32), ("raw_bits", C.c_int),
     ]
 
 

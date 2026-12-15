@@ -9,6 +9,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/i2c.h>
+#include <linux/i2c-dev.h>
 #include <linux/v4l2-controls.h>
 #include <linux/videodev2.h>
 #include <poll.h>
@@ -31,7 +33,7 @@ typedef struct dv_v4l2_dev {
     int fd;
     int width;
     int height;
-    int stride;
+    int stride, raw_bits;
     int bayer_phase;
     int flip_180;
     uint32_t buf_count;
@@ -44,6 +46,10 @@ typedef struct dv_v4l2_dev {
     uint64_t latest_ts_us;
     uint32_t latest_seq;
     bool has_fresh;
+    bool borrow_raw;
+    bool streaming;
+    const uint8_t *held;
+    uint32_t held_idx;
     bool ts_fallback_warned;
 } dv_v4l2_dev_t;
 
@@ -71,11 +77,24 @@ static int dv_xioctl(int fd, unsigned long req, void *arg) {
     return r;
 }
 
+static const uint32_t raw12_formats[] = {
+    V4L2_PIX_FMT_SRGGB12, V4L2_PIX_FMT_SBGGR12,
+    V4L2_PIX_FMT_SGBRG12, V4L2_PIX_FMT_SGRBG12
+};
+
+static int raw12_phase(uint32_t fmt) {
+    /* Linux spells SGRBG12 BA12. Also accept the vendor GR12 alias. */
+    if (fmt == v4l2_fourcc('G', 'R', '1', '2')) return DV_BAYER_GR10;
+    for (int i = 0; i < 4; ++i) if (fmt == raw12_formats[i]) return i;
+    return -1;
+}
+
 static int dv_fourcc_to_bayer_phase(uint32_t pixfmt) {
+    if (raw12_phase(pixfmt) >= 0) return raw12_phase(pixfmt);
     if (pixfmt == v4l2_fourcc('R', 'G', '1', '0')) return DV_BAYER_RG10;
     if (pixfmt == v4l2_fourcc('B', 'G', '1', '0')) return DV_BAYER_BG10;
     if (pixfmt == v4l2_fourcc('G', 'B', '1', '0')) return DV_BAYER_GB10;
-    if (pixfmt == v4l2_fourcc('G', 'R', '1', '0')) return DV_BAYER_GR10;
+    if (pixfmt == V4L2_PIX_FMT_SGRBG10 || pixfmt == v4l2_fourcc('G', 'R', '1', '0')) return DV_BAYER_GR10;
     return -1;
 }
 
@@ -118,7 +137,8 @@ static void dv_apply_subdev_controls(const dv_cam_cfg_t *cfg) {
     if (!cfg || cfg->subdev[0] == '\0') {
         return;
     }
-    if (cfg->exposure <= 0 && cfg->gain <= 0 && cfg->vertical_blanking <= 0) {
+    const bool apply_gain = cfg->gain > 0 || (cfg->imx415_bin30 && cfg->gain == 0);
+    if (cfg->exposure <= 0 && !apply_gain && cfg->vertical_blanking <= 0) {
         return;
     }
     int sfd = open(cfg->subdev, O_RDWR);
@@ -135,25 +155,43 @@ static void dv_apply_subdev_controls(const dv_cam_cfg_t *cfg) {
         dv_apply_one_subdev_ctrl(sfd, V4L2_CID_EXPOSURE, (int32_t)cfg->exposure,
                                  "exposure", cfg->subdev);
     }
-    if (cfg->gain > 0) {
+    if (apply_gain) {
         dv_apply_one_subdev_ctrl(sfd, V4L2_CID_ANALOGUE_GAIN, (int32_t)cfg->gain,
                                  "analogue_gain", cfg->subdev);
     }
     close(sfd);
 }
 
+static int dv_v4l2_qbuf(dv_v4l2_dev_t *dev, uint32_t index);
+
 static void dv_v4l2_dev_close(dv_v4l2_dev_t *dev) {
     if (!dev) {
         return;
     }
     if (dev->fd >= 0) {
-        enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-        (void)dv_xioctl(dev->fd, VIDIOC_STREAMOFF, &type);
-        for (uint32_t i = 0; i < DV_V4L2_NUM_BUFS; ++i) {
-            if (dev->mmap_bufs[i] && dev->mmap_bufs[i] != MAP_FAILED) {
-                munmap(dev->mmap_bufs[i], dev->mmap_lens[i]);
-                dev->mmap_bufs[i] = NULL;
-                dev->mmap_lens[i] = 0;
+        bool streamoff_ok = true;
+        if (dev->streaming) {
+            if (dev->borrow_raw && dev->held) {
+                if (dv_v4l2_qbuf(dev, dev->held_idx) < 0) {
+                    fprintf(stderr, "[v4l2_stereo] warn: re-QBUF held idx=%u before STREAMOFF failed: %s\n",
+                            dev->held_idx, strerror(errno));
+                }
+                dev->held = NULL;
+            }
+            enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            if (dv_xioctl(dev->fd, VIDIOC_STREAMOFF, &type) < 0) {
+                fprintf(stderr, "[v4l2_stereo] warn: VIDIOC_STREAMOFF failed: %s\n", strerror(errno));
+                streamoff_ok = false;
+            }
+            dev->streaming = false;
+        }
+        if (streamoff_ok) {
+            for (uint32_t i = 0; i < DV_V4L2_NUM_BUFS; ++i) {
+                if (dev->mmap_bufs[i] && dev->mmap_bufs[i] != MAP_FAILED) {
+                    munmap(dev->mmap_bufs[i], dev->mmap_lens[i]);
+                    dev->mmap_bufs[i] = NULL;
+                    dev->mmap_lens[i] = 0;
+                }
             }
         }
         close(dev->fd);
@@ -181,16 +219,17 @@ static int dv_v4l2_dev_open(dv_v4l2_dev_t *dev, const dv_cam_cfg_t *cfg,
     int w = (cfg && cfg->width > 0) ? cfg->width : fallback_w;
     int h = (cfg && cfg->height > 0) ? cfg->height : fallback_h;
     int phase = (cfg && cfg->bayer_phase >= 0) ? cfg->bayer_phase : fallback_phase;
-    int min_bpl = (w * 5) / 4;
-    int stride = (min_bpl + 255) & ~255;
-
-    bool need_probe = (!cfg || cfg->width <= 0 || cfg->height <= 0 || cfg->bayer_phase < 0);
+    int bits = cfg && cfg->raw_bits ? cfg->raw_bits : 10;
+    uint32_t probed = 0;
+    bool need_probe = (!cfg || !cfg->raw_bits || cfg->width <= 0 || cfg->height <= 0 || cfg->bayer_phase < 0);
     if (need_probe) {
         struct v4l2_format gfmt;
         memset(&gfmt, 0, sizeof(gfmt));
         gfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
         if (dv_xioctl(dev->fd, VIDIOC_G_FMT, &gfmt) == 0) {
-            int probed_phase = dv_fourcc_to_bayer_phase(gfmt.fmt.pix_mp.pixelformat);
+            probed = gfmt.fmt.pix_mp.pixelformat;
+            int probed_phase = dv_fourcc_to_bayer_phase(probed);
+            if ((!cfg || !cfg->raw_bits) && raw12_phase(probed) >= 0) bits = 12;
             if (gfmt.fmt.pix_mp.width >= 320u && gfmt.fmt.pix_mp.width <= 8192u &&
                 (gfmt.fmt.pix_mp.width % 4u) == 0u &&
                 gfmt.fmt.pix_mp.height >= 240u && gfmt.fmt.pix_mp.height <= 6144u) {
@@ -203,9 +242,6 @@ static int dv_v4l2_dev_open(dv_v4l2_dev_t *dev, const dv_cam_cfg_t *cfg,
                 if ((!cfg || cfg->bayer_phase < 0) && probed_phase >= 0) {
                     phase = probed_phase;
                 }
-                min_bpl = (w * 5) / 4;
-                int bpl = (int)gfmt.fmt.pix_mp.plane_fmt[0].bytesperline;
-                stride = (bpl >= min_bpl) ? bpl : ((min_bpl + 255) & ~255);
             }
         }
     }
@@ -215,7 +251,13 @@ static int dv_v4l2_dev_open(dv_v4l2_dev_t *dev, const dv_cam_cfg_t *cfg,
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     fmt.fmt.pix_mp.width = (uint32_t)w;
     fmt.fmt.pix_mp.height = (uint32_t)h;
-    fmt.fmt.pix_mp.pixelformat = dv_bayer_phase_to_fourcc(phase);
+    if ((unsigned)phase > DV_BAYER_GR10 || (bits != 10 && bits != 12)) {
+        dv_v4l2_dev_close(dev);
+        return -1;
+    }
+    fmt.fmt.pix_mp.pixelformat = bits == 12 ?
+        (raw12_phase(probed) == phase ? probed : raw12_formats[phase]) :
+        dv_bayer_phase_to_fourcc(phase);
     fmt.fmt.pix_mp.num_planes = 1;
     if (dv_xioctl(dev->fd, VIDIOC_S_FMT, &fmt) < 0) {
         fprintf(stderr, "[v4l2_stereo] VIDIOC_S_FMT(%s) failed: %s\n", dev_path, strerror(errno));
@@ -223,19 +265,29 @@ static int dv_v4l2_dev_open(dv_v4l2_dev_t *dev, const dv_cam_cfg_t *cfg,
         return -1;
     }
 
-    if (fmt.fmt.pix_mp.width >= 320u && fmt.fmt.pix_mp.height >= 240u &&
-        (fmt.fmt.pix_mp.width % 4u) == 0u) {
-        w = (int)fmt.fmt.pix_mp.width;
-        h = (int)fmt.fmt.pix_mp.height;
-        min_bpl = (w * 5) / 4;
-        int bpl = (int)fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
-        stride = (bpl >= min_bpl) ? bpl : ((min_bpl + 255) & ~255);
-        int confirmed_phase = dv_fourcc_to_bayer_phase(fmt.fmt.pix_mp.pixelformat);
-        if (confirmed_phase >= 0) {
-            phase = confirmed_phase;
-        }
+    w = (int)fmt.fmt.pix_mp.width;
+    h = (int)fmt.fmt.pix_mp.height;
+    uint32_t actual = fmt.fmt.pix_mp.pixelformat;
+    phase = dv_fourcc_to_bayer_phase(actual);
+    if (w < 320 || w > 8192 || w % 4 || h < 240 || h > 6144 ||
+        phase < 0 || (raw12_phase(actual) >= 0) != (bits == 12) ||
+        (cfg && cfg->imx415_bin30 && (w != 1920 || h != 1080 || bits != 12))) {
+        fprintf(stderr, "[v4l2_stereo] unexpected format %08x %dx%d on %s\n", actual, w, h, dev_path);
+        dv_v4l2_dev_close(dev);
+        return -1;
     }
-
+    int min_bpl = bits == 12 ? w * 2 : w * 5 / 4;
+    int stride = (int)fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+    if (bits == 12 && stride < min_bpl) {
+        dv_v4l2_dev_close(dev);
+        return -1;
+    }
+    if (stride < min_bpl) stride = (min_bpl + 255) & ~255;
+    if ((size_t)stride > SIZE_MAX / (size_t)h) {
+        dv_v4l2_dev_close(dev);
+        return -1;
+    }
+    dev->raw_bits = bits;
     dev->width = w;
     dev->height = h;
     dev->stride = stride;
@@ -270,6 +322,7 @@ static int dv_v4l2_dev_open(dv_v4l2_dev_t *dev, const dv_cam_cfg_t *cfg,
         return -1;
     }
     dev->buf_count = req.count;
+    dev->borrow_raw = cfg && cfg->borrow_raw && req.count>=4;
 
     for (uint32_t i = 0; i < req.count; ++i) {
         struct v4l2_plane plane;
@@ -306,12 +359,17 @@ static int dv_v4l2_dev_open(dv_v4l2_dev_t *dev, const dv_cam_cfg_t *cfg,
     }
 
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (cfg && cfg->start_delay_us>0 && cfg->start_delay_us<33334) {
+        struct timespec delay={0, cfg->start_delay_us*1000L};
+        while(nanosleep(&delay,&delay)<0 && errno==EINTR) {}
+    }
     if (dv_xioctl(dev->fd, VIDIOC_STREAMON, &type) < 0) {
         fprintf(stderr, "[v4l2_stereo] VIDIOC_STREAMON(%s) failed: %s\n",
                 dev_path, strerror(errno));
         dv_v4l2_dev_close(dev);
         return -1;
     }
+    dev->streaming = true;
 
     return 0;
 }
@@ -377,7 +435,7 @@ static int dv_v4l2_qbuf(dv_v4l2_dev_t *dev, uint32_t index) {
 }
 
 /* Drains queued buffers on dev so we never accumulate latency. The newest
- * valid RAW10 frame stays dequeued (held by us) until the queue runs dry;
+ * valid Bayer frame stays dequeued (held by us) until the queue runs dry;
  * superseded frames are re-queued without copying (a 4K frame is ~10.5 MB),
  * so exactly one memcpy reaches raw_bufs[write_idx] per drain.
  * Returns number of valid frames drained (>=0), or -1 on fatal error.
@@ -446,13 +504,22 @@ static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
     }
 
     if (have_pending) {
-        memcpy(dev->raw_bufs[dev->write_idx],
-               (const uint8_t *)dev->mmap_bufs[pending_idx] + pending_off,
-               dev->raw_size);
+        const uint8_t *src=(const uint8_t *)dev->mmap_bufs[pending_idx]+pending_off;
+        if(dev->borrow_raw) {
+            /* A fresh but not yet matched image may be superseded. */
+            if(dev->held && dv_v4l2_qbuf(dev,dev->held_idx)<0) {
+                (void)dv_v4l2_qbuf(dev,pending_idx);
+                return -1;
+            }
+            dev->held=src;
+            dev->held_idx=pending_idx;
+        } else {
+            memcpy(dev->raw_bufs[dev->write_idx],src,dev->raw_size);
+        }
         dev->latest_ts_us = pending_ts;
         dev->latest_seq = pending_seq;
         dev->has_fresh = true;
-        if (dv_v4l2_qbuf(dev, pending_idx) < 0) {
+        if (!dev->borrow_raw && dv_v4l2_qbuf(dev, pending_idx) < 0) {
             return -1;
         }
     }
@@ -460,15 +527,53 @@ static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
 }
 
 static void dv_populate_view(const dv_v4l2_dev_t *dev, dv_raw10_view_t *view) {
-    view->data = dev->raw_bufs[dev->read_idx];
+    view->data = dev->borrow_raw ? dev->held : dev->raw_bufs[dev->read_idx];
     view->data_bytes = dev->raw_size;
     view->width = dev->width;
     view->height = dev->height;
     view->stride = dev->stride;
+    view->raw_bits = dev->raw_bits;
     view->bayer_phase = dev->bayer_phase;
     view->flip_180 = dev->flip_180;
     view->timestamp_us = dev->latest_ts_us;
     view->seq = dev->latest_seq;
+}
+
+static int imx415_reg(int fd, uint16_t reg, uint8_t *value, bool read_reg) {
+    uint8_t data[3] = {reg >> 8, reg & 255, *value};
+    struct i2c_msg msgs[] = {
+        {.addr=0x37, .len=read_reg ? 2 : 3, .buf=data},
+        {.addr=0x37, .flags=I2C_M_RD, .len=1, .buf=value}
+    };
+    struct i2c_rdwr_ioctl_data tx = {.msgs=msgs, .nmsgs=read_reg ? 2u : 1u};
+    return dv_xioctl(fd, I2C_RDWR, &tx) == (int)tx.nmsgs ? 0 : -1;
+}
+
+static int dv_apply_imx415_bin30_i2c(int i2c_bus) {
+    char path[48];
+    snprintf(path, sizeof(path), "/dev/i2c-%d", i2c_bus);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = -1;
+    const uint16_t regs[] = {0x3024, 0x3025, 0x3028, 0x3029};
+    uint8_t expected[] = {0xca, 0x08, 0x4c, 0x04};
+    uint8_t hold = 1, release = 0, actual = 0;
+    if (ioctl(fd, I2C_SLAVE_FORCE, 0x37) < 0) goto done;
+    rc = imx415_reg(fd, 0x3001, &hold, false);
+    for (int i = 0; !rc && i < 4; ++i)
+        rc = imx415_reg(fd, regs[i], &expected[i], false);
+    /* Always attempt to release REGHOLD after a partial write. */
+    if (imx415_reg(fd, 0x3001, &release, false)) rc = -1;
+    for (int i = 0; !rc && i < 4; ++i)
+        if (imx415_reg(fd, regs[i], &actual, true) || actual != expected[i]) rc = -1;
+done:
+    close(fd);
+    return rc;
+}
+
+static void imx415_wait_ms(long ms) {
+    struct timespec delay = {ms / 1000L, (ms % 1000L) * 1000000L};
+    while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
 }
 
 dv_stereo_cam_t *dv_stereo_open(const dv_cam_cfg_t *cam0_cfg,
@@ -482,12 +587,33 @@ dv_stereo_cam_t *dv_stereo_open(const dv_cam_cfg_t *cam0_cfg,
     cam->cam1.fd = -1;
     cam->max_sync_ms = (max_sync_ms > 0.0) ? max_sync_ms : DV_V4L2_DEFAULT_MAX_SYNC_MS;
 
+    bool bin30 = cam1_cfg && cam1_cfg->imx415_bin30;
+    if (bin30) {
+        dv_cam_cfg_t imx = *cam1_cfg;
+        imx.raw_bits = 12;
+        if (dv_v4l2_dev_open(&cam->cam1, &imx, DV_V4L2_DEFAULT_CAM1_DEV,
+                             1920, 1080, DV_BAYER_GB10)) {
+            dv_stereo_close(cam);
+            return NULL;
+        }
+        /* Match proven test_dualcam_drop.sh settle windows so IMX415 finishes
+         * initial streaming and latches REGHOLD VMAX=2250/HMAX=1100 (65.6 MPix/s)
+         * across multiple VSYNCs before GC8613 (259.2 MPix/s) starts on shared rkcif. */
+        imx415_wait_ms(500);
+        if (dv_apply_imx415_bin30_i2c(imx.imx415_i2c_bus)) {
+            fprintf(stderr, "IMX415 timing verification failed on i2c-%d, cam0 inhibited\n",
+                    imx.imx415_i2c_bus);
+            dv_stereo_close(cam);
+            return NULL;
+        }
+        imx415_wait_ms(400);
+    }
     if (dv_v4l2_dev_open(&cam->cam0, cam0_cfg, DV_V4L2_DEFAULT_CAM0_DEV,
                          2880, 1616, DV_BAYER_BG10) != 0) {
         dv_stereo_close(cam);
         return NULL;
     }
-    if (dv_v4l2_dev_open(&cam->cam1, cam1_cfg, DV_V4L2_DEFAULT_CAM1_DEV,
+    if (!bin30 && dv_v4l2_dev_open(&cam->cam1, cam1_cfg, DV_V4L2_DEFAULT_CAM1_DEV,
                          1920, 1080, DV_BAYER_RG10) != 0) {
         dv_stereo_close(cam);
         return NULL;
@@ -500,6 +626,16 @@ int dv_stereo_poll_pair(dv_stereo_cam_t *cam, int timeout_ms, dv_stereo_pair_t *
         return -1;
     }
 
+    /* A delivered view expires at this call. An unmatched view survives
+       poll timeouts until it is paired or replaced by a newer buffer. */
+    dv_v4l2_dev_t *both[]={&cam->cam0,&cam->cam1};
+    for(int i=0;i<2;i++) {
+        dv_v4l2_dev_t *d=both[i];
+        if(d->held && !d->has_fresh) {
+            if(dv_v4l2_qbuf(d,d->held_idx)<0) return -1;
+            d->held=NULL;
+        }
+    }
     uint64_t deadline_us = 0;
     if (timeout_ms >= 0) {
         deadline_us = dv_monotonic_us() + (uint64_t)timeout_ms * UINT64_C(1000);
@@ -609,7 +745,14 @@ void dv_stereo_close(dv_stereo_cam_t *cam) {
     if (!cam) {
         return;
     }
+    bool both_open = (cam->cam0.fd >= 0 && cam->cam1.fd >= 0);
     dv_v4l2_dev_close(&cam->cam0);
+    if (both_open) {
+        /* Stagger dual-rkcif STREAMOFF (GC8613 -> 250ms -> IMX415) so VICAP
+         * finishes draining CSI0 before tearing down CSI1. */
+        struct timespec delay = {0, 250000000};
+        while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
+    }
     dv_v4l2_dev_close(&cam->cam1);
     free(cam);
 }

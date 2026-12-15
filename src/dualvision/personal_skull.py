@@ -705,6 +705,7 @@ def enroll_personal_skull_multiview_ba(
     init_template: np.ndarray | None = None,
     max_fit_rmse_px: float = 5.0,
     require_profile_bins: bool = True,
+    activate: bool = True,
 ) -> dict:
     """Enroll a metric 19-point skull from independent native-camera observations."""
     root = Path(output_root) / PROFILE_DIR_NAME
@@ -833,7 +834,8 @@ def enroll_personal_skull_multiview_ba(
                    max_yaw_deg=round(max(map(abs, yaws)), 2), side_anchors_calibrated=side_anchors,
                    grade=grade, multiview_report=report)
     _write_json(directory / _TEMPLATE_FILE, payload, max_bytes=32768)
-    _write_json(root / _ACTIVE_FILE, {"subject_id": subject_id})
+    if activate:
+        _write_json(root / _ACTIVE_FILE, {"subject_id": subject_id})
     return payload
 
 

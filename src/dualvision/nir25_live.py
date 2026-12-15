@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 import select
@@ -21,6 +21,7 @@ from .calibration import (
 )
 from .head_cues import ProfilePoseDetector
 from .landmarks import DualViewLandmarkDetector, ViewLandmarks2D
+from .local_tracks import PatchFrame
 from .personal_skull import (
     DEFAULT_SKULL_TEMPLATE, StereoSkullObservation, load_personal_skull,
     select_active_personal_skull,
@@ -217,7 +218,10 @@ def unavailable_state(reason=CutoffReason.INVALID_TIMESTAMP, **fields):
     empty = dict(points=[], eye_spheres=[], target=None, render_mode="BLANK")
     state = dict(
         seq=0, fps=0, track_fps=0, latency_ms=0, calibration_mode="unavailable",
-        tracking_state="WAITING", occlusion_reason=None, cam0_occluded=False, cam1_occluded=False,
+        tracking_state="WAITING", occlusion_reason=None, geometry_reject=None,
+        epipolar=dict(median_px=None, count=0, pass_4px=0, pass_6px=0, eye_px=[None] * 4),
+        diag=None,
+        cam0_occluded=False, cam1_occluded=False,
         cam0_face_ok=False, cam1_face_ok=False,
         reacquire_progress=dict(clean_frames=0, required_frames=REQUIRED_FRAMES), filter_reset_epoch=0,
         baseline_mm=None, calib_sig=None, personal_profile=None,
@@ -273,6 +277,7 @@ class Nir25LiveTracker:
         self._own_face = face is None
         self._own_pose = pose is None
         self._faces = [face, face]
+        self._profile_detectors = [None, None]
         self._poses = [pose, pose]
         self._pool: ThreadPoolExecutor | None = None
         self.pose_decimation = max(1, int(pose_decimation))
@@ -295,7 +300,8 @@ class Nir25LiveTracker:
                     self._poses[1] = self._poses[0]
                 self.pose = self._poses[0]
             if parallel_views and self._own_face and self._own_pose:
-                self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nir25-view")
+                # Two views plus one independent pose inference per camera.
+                self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="nir25-view")
             with tempfile.TemporaryDirectory(prefix="dualvision-nir25-") as directory:
                 # Snapshot the same verified calibration for Python and the evaluator.
                 dvsc = save_calibration_bin(self.calibration, Path(directory) / "stereo.dvsc")
@@ -441,11 +447,12 @@ class Nir25LiveTracker:
             self.pipe = None
         if self._own_face:
             seen = set()
-            for det in self._faces:
+            for det in (*self._faces, *self._profile_detectors):
                 if det is not None and id(det) not in seen:
                     seen.add(id(det))
                     det.close()
             self._faces = [None, None]
+            self._profile_detectors = [None, None]
             self.face = None
         if self._own_pose:
             seen = set()
@@ -457,6 +464,8 @@ class Nir25LiveTracker:
             self.pose = None
 
     def reset(self, smoothing="balanced"):
+        self._patches = (None, None)
+        self._local_run = 0
         self.rois = [None, None]
         self._roi_centers = [None, None]
         self._roi_times = [None, None]
@@ -515,17 +524,26 @@ class Nir25LiveTracker:
             xyz_3d=obs.xyz_3d.copy(),
             triangulated_mask=obs.triangulated_mask.copy(),
             yaw_deg=obs.yaw_deg,
+            pitch_deg=obs.pitch_deg,
+            vis0_mask=None if obs.vis0_mask is None else obs.vis0_mask.copy(),
+            vis1_mask=None if obs.vis1_mask is None else obs.vis1_mask.copy(),
         )
 
-    def _observations(self, view, image, *, ts=None, target_id=TargetId.NASOLABIAL_LEFT, seq=0):
+    def _pose_due(self, view, target_id, seq):
+        return (int(target_id) >= int(TargetId.NECK_FRONT) or self.pose_decimation <= 1
+                or seq % self.pose_decimation == 0 or self._last_poses[view] is None)
+
+    def _observations(self, view, image, *, ts=None, target_id=TargetId.NASOLABIAL_LEFT, seq=0,
+                      pose_future=None):
         h, w = image.shape[:2]
         face_det = self._faces[view]
         pose_det = self._poses[view]
         old_roi = self.rois[view]
         face = face_det.detect_view(image, old_roi)
-        if not face.detected and old_roi is not None:
+        if not face.detected and old_roi is not None and not face.multiple_faces:
             face = face_det.detect_view(image)
-        if not face.detected and self._own_face and h >= 300 and w >= 480:
+        if (not face.detected and self._own_face and h >= 300 and w >= 480
+                and not face.multiple_faces):
             # Wide-angle cam0 (720x404) under daylight backlighting can yield a small ~75px face
             # that MediaPipe misses on full frame; retry once on a 2x-upscaled upper-center crop.
             cx0, cy0 = int(w * 0.12), 0
@@ -534,6 +552,8 @@ class Nir25LiveTracker:
             if crop.size > 0:
                 up_crop = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LINEAR)
                 up_face = face_det.detect_view(up_crop)
+                if up_face.multiple_faces:
+                    face = up_face
                 if up_face.detected and up_face.bbox_xyxy is not None:
                     mapped_pts = up_face.points_px * 0.5 + np.array([cx0, cy0], dtype=np.float64)
                     bx0, by0, bx1, by1 = up_face.bbox_xyxy
@@ -548,18 +568,14 @@ class Nir25LiveTracker:
                         detector_backend=up_face.detector_backend,
                         bbox_xyxy=mapped_box,
                     )
-        need_pose = (
-            not face.detected
-            or int(target_id) >= int(TargetId.NECK_FRONT)
-            or self.pose_decimation <= 1
-            or (seq % self.pose_decimation == 0)
-            or self._last_poses[view] is None
-        )
-        if need_pose:
-            pose = pose_det.detect_view(image)
+        if not face.detected or self._pose_due(view, target_id, seq):
+            pose = pose_future.result() if pose_future is not None else pose_det.detect_view(image)
             self._last_poses[view] = pose
         else:
             pose = self._last_poses[view]
+        if (self._own_face and not face.detected and min(w, h) >= 200
+                and not face.multiple_faces):
+            face = self._recover_profile(view, image, pose)
         points, confidence = np.zeros((25, 2)), np.zeros(25)
         roi = None
         if face.detected:
@@ -589,7 +605,76 @@ class Nir25LiveTracker:
         confidence = np.where(valid & np.isfinite(confidence), confidence, 0.)
         points = np.where(confidence[:, None] > 0, points, 0.)
         glare = np.clip(_glare(image, points, confidence), 0, 1)
+        if self._own_face and face.detected and self.personal_profile is not None:
+            self._refine_lower_face(face_det, image, points, confidence, glare, box_span, center)
         return _View(points / size, confidence, glare, face, pose, roi, size)
+
+    @staticmethod
+    def _refine_lower_face(detector, image, points, confidence, glare, span, center):
+        """Independent per-camera scale consensus, before any stereo matching."""
+        eyes = points[:4].reshape(2, 2, 2).mean(axis=1)
+        widths = np.linalg.norm(eyes - points[6], axis=1)
+        if widths.min() >= .8 * widths.max():
+            return
+        h, w = image.shape[:2]
+        side = min(w, h, round(3.0 * span))
+        if side < 64:
+            return
+        x, y = np.clip(np.rint(center - side / 2).astype(int), 0, (w-side, h-side))
+        other = detector.detect_view(image, (x, y, x + side, y + side))
+        if not other.detected:
+            return
+        # Reject a crop that found a different face. Never replace missing or
+        # glare-suppressed observations, or select candidates by epipolar error.
+        ids = list(FACE_INDICES)
+        candidate = other.points_px[ids]
+        if (not np.isfinite(candidate).all() or not np.all(other.confidence[ids[:7]] >= .48)
+                or not np.all(confidence[:7] >= .48)
+                or np.max(np.linalg.norm(candidate[:7] - points[:7], axis=1)) > .08 * span):
+            return
+        # Keep alar, lip and cheek anchors on the same pair of crop scales.
+        # Mixing single-scale cheeks with averaged lips biases their relative pose.
+        lower = slice(7, 15)
+        quality = np.minimum(confidence[lower], other.confidence[ids[lower]])
+        agree = np.linalg.norm(candidate[lower] - points[lower], axis=1) <= .08 * span
+        use = agree & (quality * glare[lower] >= .48)
+        if not use.any():
+            return
+        refined = (candidate[lower] + points[lower]) / 2
+        weights = np.minimum(_glare(image, candidate[lower], quality), _glare(image, refined, quality))
+        points[lower][use] = refined[use]
+        confidence[lower][use] = quality[use]
+        glare[lower][use] = np.minimum(glare[lower], weights)[use]
+
+    def _recover_profile(self, view, image, pose):
+        """Retry square crops. Pose proposes a search area, never a face point."""
+        h, w = image.shape[:2]
+        # White noise retains only ~1/16 of its variance after 4x4 averaging.
+        # Avoid searching for weak proposals on blank or unstructured input.
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        coarse = cv2.resize(gray, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
+        if cv2.meanStdDev(coarse)[1].item() <= max(2., .4 * cv2.meanStdDev(gray)[1].item()):
+            return ViewLandmarks2D.missing("profile_low_structure")
+        detector = self._profile_detectors[view]
+        if detector is None:
+            # Only relax proposal generation. Keep FaceLandmarker's presence
+            # check, stereo observations and all downstream gates unchanged.
+            detector = DualViewLandmarkDetector(proposal_confidence=.15)
+            self._profile_detectors[view] = detector
+        nose = pose.points_px.get("nose_tip") if pose.detected else None
+        cx, cy = w / 2, .35 * h
+        if nose is not None and np.isfinite(nose).all() and 0 <= nose[0] < w and 0 <= nose[1] < h:
+            cx, cy = nose
+        # Cover both possible profile directions when pose is foreshortened.
+        offset = .15 * h
+        for x, y, scale in ((cx + offset, cy, .55), (cx - offset, cy, .85)):
+            side = min(w, round(scale * h))
+            left = max(0, min(w - side, round(x - side / 2)))
+            top = max(0, min(h - side, round(y - side / 2)))
+            result = detector.detect_view(image, (left, top, left + side, top + side))
+            if result.detected or result.multiple_faces:
+                break
+        return result
 
     def _ear_observations(self, view, points, confidence, face, pose, width, size):
         """Estimate sideburn/preauricular points (P15-P18) using high-confidence Pose ears + FaceMesh sideburns."""
@@ -620,7 +705,10 @@ class Nir25LiveTracker:
                 confidence[i] = 0.35
             p_up = points[i] + 0.18 * height * up
             points[i + 1] = 0.75 * p_up + 0.25 * face.points_px[rim]
-            confidence[i + 1] = 0.85 * confidence[i]
+            # The upper helix is extrapolated from face height and a temple
+            # vertex. It has no independent stereo measurement, even when
+            # the adjacent tragus is visible. Keep it for 2D preview only.
+            confidence[i + 1] = min(.35, .85 * confidence[i])
 
     def _measure_view(self, view, obs):
         """Return raw roll-normalized geometry and whether a failure is severe."""
@@ -704,6 +792,48 @@ class Nir25LiveTracker:
         ok = (abs(scale - 1.) <= .18 and np.linalg.norm(current.centroid - previous.centroid) <= limit
               and ratio_ok)
         return current, bool(ok), False
+
+    def _sampson_px(self, points):
+        F = np.asarray(self.calibration.F, dtype=np.float64)
+        cams = (self.calibration.cam0, self.calibration.cam1)
+        p0, p1 = (np.column_stack((undistort_pixels(p * cam.resolution, cam), np.ones(len(p))))
+                  for p, cam in zip(points, cams))
+        l1 = p0 @ F.T
+        l0 = p1 @ F
+        # Match the Sampson distance in edge/nir25/stereo.c, in native pixels.
+        den = np.hypot(np.hypot(l1[:, 0], l1[:, 1]), np.hypot(l0[:, 0], l0[:, 1]))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dist = np.abs(np.einsum("ij,ij->i", p1, l1)) / den
+        return np.where((den > 0) & np.isfinite(dist), dist, np.inf)
+
+    def _epipolar_stats(self, views):
+        """Read-only diagnostic: live stereo epipolar residuals for the 19 skull points."""
+        distances = self._sampson_px([v.points[:19] for v in views])
+        usable = np.isfinite(distances)
+        for view in views:
+            usable &= view.confidence[:19] * view.glare[:19] >= .48
+            usable &= ((view.points[:19] >= 0) & (view.points[:19] < 1)).all(axis=1)
+        dist = distances[usable]
+        by_idx = dict(zip(np.flatnonzero(usable).tolist(), dist.tolist()))
+        eye_px = [round(by_idx[i], 2) if i in by_idx else None for i in range(4)]
+        return dict(median_px=round(float(np.median(dist)), 2) if dist.size else None, count=int(dist.size),
+                    pass_4px=int(np.count_nonzero(dist <= 4.0)),
+                    pass_6px=int(np.count_nonzero(dist <= 6.0)), eye_px=eye_px)
+
+    def _local_tracks(self, images, views, stamps, sources):
+        """Track current stereo observations without feeding history back into C."""
+        patches = [PatchFrame.observe(*args) for args in zip(images, views, stamps)]
+        tracks = [now.follow(old) for now, old in zip(patches, self._patches)]
+        self._patches = patches
+        coords = [track[0] / view.size for track, view in zip(tracks, views)]
+        good = tracks[0][1] & tracks[1][1] & (sources[:15] == PointSource.TRIANGULATED)
+        good &= self._sampson_px(coords) <= 4.
+        for patch, track in zip(patches, tracks):
+            patch.points[good] = track[0][good]
+        # Require distributed support across eye and nose regions on both cameras.
+        supported = good[:9].sum() >= 4 and good[:4].any() and good[4:9].any()
+        self._local_run = self._local_run + 1 if supported else 0
+        return {int(j): (coords[0][j], coords[1][j]) for j in np.flatnonzero(good)}
 
     def _triangulate(self, uv0, uv1, *, max_error=4.):
         cameras = self.calibration.cam0, self.calibration.cam1
@@ -928,7 +1058,20 @@ class Nir25LiveTracker:
         r = eval_res(params)
         if r is None or not np.isfinite(r).all():
             return None
-        cost = float(r @ r)
+        # Same radial Huber loss and articulated landmarks as metric_sse()
+        # in edge/nir25/core.c. Only the pose update is weighted. The C RMSE
+        # and the per-anchor checks still use all original observations.
+        indices = np.concatenate((idx0, idx1))
+        anatomy = np.where((indices >= 9) & (indices <= 12), .25, 1.)
+
+        def objective(residual):
+            radius = np.linalg.norm(residual.reshape(-1, 2), axis=1)
+            clipped = np.minimum(radius, 4.)
+            cost = float(anatomy @ (clipped * (radius - .5 * clipped)))
+            weights = anatomy * (4. / np.maximum(radius, 4.))
+            return cost, np.repeat(weights, 2)
+
+        cost, weights = objective(r)
         lam = 1e-3
         eps = np.array([1e-5, 1e-5, 1e-5, 1e-2, 1e-2, 1e-2], dtype=np.float64)
         n_r = len(r)
@@ -945,8 +1088,9 @@ class Nir25LiveTracker:
                 J[:, j] = (r_step - r) / eps[j]
             if not valid_j:
                 break
-            H = J.T @ J
-            g = J.T @ r
+            weighted_jt = J.T * weights
+            H = weighted_jt @ J
+            g = weighted_jt @ r
             diag = np.maximum(np.diag(H), 1e-6)
             try:
                 step = -np.linalg.solve(H + lam * np.diag(diag), g)
@@ -957,9 +1101,10 @@ class Nir25LiveTracker:
             cand = params + step
             r_cand = eval_res(cand)
             if r_cand is not None and np.isfinite(r_cand).all():
-                cand_cost = float(r_cand @ r_cand)
+                cand_cost, cand_weights = objective(r_cand)
                 if cand_cost < cost:
                     params, r, cost = cand, r_cand, cand_cost
+                    weights = cand_weights
                     lam = max(lam * 0.3, 1e-6)
                     if np.linalg.norm(step[:3]) < 1e-5 and np.linalg.norm(step[3:6]) < 1e-2:
                         break
@@ -971,14 +1116,52 @@ class Nir25LiveTracker:
         fit = tmpl @ R_c.T + t_c
         return fit, R_c.T, 1.0
 
-    def _geometry_gate(self, xyz, sources, normal, target_id, views, ts, safety):
+    def _lip_motion(self, fit, rotation, views, xyz, mask):
+        """Predict each lip point from OTHER paired lip points, in head-local mm.
+
+        Only for Studio tracking. Never change C observations, target geometry,
+        the rigid head pose, or the personal template. P12 moves with the jaw.
+        """
+        lip = fit[9:12]
+        up = rotation[1]
+        shifts = []
+        for i, cam in enumerate((self.calibration.cam0, self.calibration.cam1)):
+            # Project a one-millimetre displacement through each distorted lens.
+            projection = self._project(i, np.vstack((lip, lip + up)))
+            if projection is None:
+                return fit, np.zeros(3, bool), np.zeros(3)
+            base, raised = np.split(np.asarray(projection), 2)
+            axis = (raised - base) * cam.resolution
+            delta = (views[i].points[9:12] - base) * cam.resolution
+            length2 = (axis * axis).sum(axis=1)
+            shifts.append(np.divide((delta * axis).sum(axis=1), length2,
+                                    out=np.full(3, np.nan), where=length2 > 1e-6))
+        a, b = shifts
+        motion = (a + b) / 2
+        # Epipolar agreement alone cannot reject a wrong disparity along a ray.
+        paired = mask[9:12] & (np.abs(a - b) <= 3.) & (np.abs(motion) <= 10.)
+        paired &= np.linalg.norm(xyz[9:12] - lip - motion[:, None] * up, axis=1) <= 15.
+        offsets = np.zeros(3)
+        for j in np.flatnonzero(paired):
+            others = motion[paired & (np.arange(3) != j)]
+            if others.size and np.ptp(others) <= 3.:
+                shared = float(others.mean())
+                if shared * motion[j] > 0 and abs(shared - motion[j]) <= 3.:
+                    offsets[j] = shared
+        predicted = fit.copy()
+        predicted[9:12] += offsets[:, None] * up
+        return predicted, paired, offsets
+
+    def _geometry_gate(self, xyz, sources, normal, target_id, views, ts, safety, diag):
         (_, reasons, _, count, reproj_valid, rmse, eye_valid, lx, ly, lz, rx, ry, rz,
          _, _, _) = safety
         hard_errors = (CutoffReason.INVALID_TIMESTAMP | CutoffReason.INVALID_INPUT
                        | CutoffReason.NONFINITE_INPUT | CutoffReason.INVALID_CALIBRATION)
         if reasons & hard_errors:
+            diag["failure"] = "invalid_input"
             return None, None, False, "HARD"
         if count < 4 or not reproj_valid:
+            diag["failure"] = "insufficient_fit"
             return None, None, False, "SOFT_3D"
         # Generic ICT template on an un-enrolled real person yields ~8-40 px RMSE
         # (while direct stereo reprojection is ~1.4 px). Allow diagnostic/enrollment
@@ -987,15 +1170,19 @@ class Nir25LiveTracker:
         enrolled = self.personal_profile is not None
         rmse_limit = self.live_rmse_limit if enrolled else 60.0
         if rmse > rmse_limit:
+            diag["failure"] = "skull_rmse"
             return None, None, False, "SOFT_3D"
         mask = sources[:19] == PointSource.TRIANGULATED
         fit, rotation, scale = self._fit(xyz, mask)
         if enrolled:
             se3 = self._fit_se3_2d(views, mask, rotation, xyz[:19][mask].mean(axis=0))
-            if se3 is not None:
-                fit, rotation, scale = se3
+            if se3 is None:
+                diag["failure"] = "personal_pose"
+                return None, None, False, "SOFT_3D"
+            fit, rotation, scale = se3
         scale_lo, scale_hi = (.75, 1.25) if enrolled else (.65, 1.40)
         if not scale_lo <= scale <= scale_hi:
+            diag["failure"] = "scale"
             return None, None, False, ("JUMP" if enrolled else "SOFT_3D")
         yaw = np.degrees(np.arctan2(rotation[2, 0], -rotation[2, 2]))
         pitch = float(np.degrees(np.arctan2(-rotation[2, 1], np.hypot(rotation[2, 0], rotation[2, 2]))))
@@ -1003,26 +1190,44 @@ class Nir25LiveTracker:
         self._last_head_pose_angles = (float(yaw), pitch, roll)
         current = _Geometry(xyz, sources, fit[:15].mean(axis=0), scale, normal, target_id, ts)
         anchors = TARGET_ANCHORS[target_id]
+        anchor_fit = fit
+        if enrolled:
+            anchor_fit, paired, offsets = self._lip_motion(fit, rotation, views, xyz, mask)
+            diag["lip_paired"] = paired.tolist()
+            diag["lip_shift_mm"] = offsets.round(3).tolist()
+        else:
+            paired = mask[9:12]
+        if any(9 <= j <= 11 and not paired[j - 9] for j in anchors):
+            diag["failure"] = "lip_correspondence"
+            return None, None, False, ("JUMP" if self.tracking_state == "LOCKED" else "SOFT_3D")
         if rmse <= self.live_rmse_limit:
             for i, view in enumerate(views):
                 camera = (self.calibration.cam0, self.calibration.cam1)[i]
                 facial = [idx for idx in anchors if idx < 19 and view.confidence[idx] >= .48
                           and view.glare[idx] > 0]
                 if facial:
-                    predicted = self._project(i, fit[facial])
+                    predicted = self._project(i, anchor_fit[facial])
                     px_cap = (
                         self.anchor_px_cap
                         if self.anchor_px_cap is not None
                         else (6.0 * max(1.0, float(camera.resolution[0]) / 2880.0))
                     )
+                    if anchor_fit is not fit:
+                        rigid = self._project(i, fit[facial])
+                        if rigid is None or np.any(
+                            np.linalg.norm((rigid - view.points[facial]) * camera.resolution, axis=1) > px_cap
+                        ):
+                            diag["rigid_anchor_failed"] = True
                     if predicted is None or np.any(
                         np.linalg.norm((predicted - view.points[facial]) * camera.resolution, axis=1) > px_cap
                     ):
+                        diag["failure"] = "anchor_reprojection"
                         return None, None, False, ("JUMP" if self.tracking_state == "LOCKED" else "SOFT_3D")
         old = self.previous_geometry
         if old is not None and self.tracking_state != "OCCLUDED_SAFE_STOP":
             dt = ts - old.timestamp
             if dt <= 0:
+                diag["failure"] = "timestamp"
                 return None, None, False, "HARD"
             # Separate transverse (XY, ~0.29 mm/px) from noisy stereo depth (Z, ~3.87 mm/px at B=44 mm)
             d_cent = current.centroid - old.centroid
@@ -1033,6 +1238,7 @@ class Nir25LiveTracker:
             scale_limit = .05 if rmse <= 4.0 else .14
             jump_kind = "JUMP" if (rmse <= 4.0 and self.tracking_state == "LOCKED") else "SOFT_3D"
             if xy_jump > xy_limit or z_jump > z_limit or abs(scale / old.scale - 1.) > scale_limit:
+                diag["failure"] = "head_motion"
                 return None, None, False, jump_kind
             common = [i for i in anchors if sources[i] and old.sources[i]]
             if common:
@@ -1040,9 +1246,11 @@ class Nir25LiveTracker:
                 anc_xy = np.hypot(d_anc[:, 0], d_anc[:, 1])
                 anc_z = np.abs(d_anc[:, 2])
                 if np.any(anc_xy > 12.) or np.any(anc_z > (25. if rmse <= 4.0 else 48.)):
+                    diag["failure"] = "anchor_motion"
                     return None, None, False, jump_kind
             if rmse <= 4.0 and old.target_id == target_id and np.any(old.normal) and np.any(normal):
                 if old.normal @ normal < np.cos(np.deg2rad(15.)):
+                    diag["failure"] = "normal_rotation"
                     return None, None, False, jump_kind
         ipd = np.linalg.norm([lx-rx, ly-ry, lz-rz])
         if enrolled and rmse <= self.live_rmse_limit and count >= 6:
@@ -1058,6 +1266,11 @@ class Nir25LiveTracker:
             max_eye_dz = 28.0 if rmse <= 4.0 else 42.0
             eyes_observed = bool(mask[:4].all())
         eyes_ok = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and abs(lz-rz) <= max_eye_dz)
+        if not eyes_ok:
+            diag["failure"] = (
+                "eye_geometry" if not eye_valid else "eye_observation" if not eyes_observed
+                else "eye_distance" if not 48. <= ipd <= 80. else "eye_depth"
+            )
         # A rigid side turn can fail only the eye-depth gate. Preserve its yaw
         # evidence for the diagnostic, while withholding target and eye geometry.
         profile_evidence = bool(eye_valid and eyes_observed and 48. <= ipd <= 80. and count >= 8)
@@ -1177,7 +1390,7 @@ class Nir25LiveTracker:
         else:
             self.tracking_state = "OCCLUDED_SAFE_STOP"
 
-    def _overlays(self, views, solutions, eyes, radius, valid, center, normal, clean, blocked, ts):
+    def _overlays(self, views, solutions, eyes, radius, valid, center, normal, clean, blocked, ts, tracks):
         locked = self.tracking_state == "LOCKED"
         overlays = []
         for i, view in enumerate(views):
@@ -1194,6 +1407,8 @@ class Nir25LiveTracker:
                     zip(view.points, view.confidence, view.glare, solutions)):
                 source = solved["source"] if solved else "OBSERVED"
                 observed = uv if conf and glare else None
+                if j in tracks:
+                    observed = tracks[j][i]
                 if not clean and j >= 19:
                     observed = None
                 if clean:
@@ -1220,23 +1435,41 @@ class Nir25LiveTracker:
         ts = max(t0, t1) / 1e6
         start = time.monotonic()
         if self._pool is not None:
-            fut0 = self._pool.submit(self._observations, 0, image0, ts=ts, target_id=target_id, seq=seq)
-            fut1 = self._pool.submit(self._observations, 1, image1, ts=ts, target_id=target_id, seq=seq)
-            views = [fut0.result(), fut1.result()]
+            images = (image0, image1)
+            poses = [self._pool.submit(self._poses[i].detect_view, image)
+                     if self._pose_due(i, target_id, seq) else None for i, image in enumerate(images)]
+            futures = [self._pool.submit(self._observations, i, image, ts=ts, target_id=target_id,
+                                         seq=seq, pose_future=poses[i]) for i, image in enumerate(images)]
+            try:
+                views = [future.result() for future in futures]
+            except BaseException:
+                # Drain this pair before a retry can reuse either detector or
+                # race a stale write to the decimated pose cache.
+                wait(futures + [p for p in poses if p is not None])
+                self._last_poses = [None, None]
+                self._patches = (None, None)
+                self._local_run = 0
+                raise
         else:
             views = [
                 self._observations(i, image, ts=ts, target_id=target_id, seq=seq)
                 for i, image in enumerate((image0, image1))
             ]
+        epipolar = self._epipolar_stats(views)
         view_checks = [self._measure_view(i, view) for i, view in enumerate(views)]
         metrics, accepted, severe = zip(*view_checks)
         blocked = [not ok for ok in accepted]
         lost = [not view.face.detected for view in views]
         source_switch = any(missing and view.pose.detected for missing, view in zip(lost, views))
         reason = None
+        reject_kind = None
+        eyes_ok = False
+        eye_sources = [None] * 4
+        gate_diag = dict(failure="face_missing" if any(lost) else "view_geometry" if any(blocked) else None)
         strong = any(severe) or any(lost)
         clean = False
         soft_3d = False
+        track_sources = None
         captured_skull_obs = False
         self._last_head_pose_angles = None
         count = flags = reasons = 0
@@ -1268,10 +1501,24 @@ class Nir25LiveTracker:
             )
             xyz, sources, valid, target, safety = self._evaluate(
                 views, seq, timestamps_us, received_at, native_sizes or dimensions, target_id, spot_reff_mm)
+            eye_sources = [PointSource(int(source)).name for source in sources[:4]]
+            gate_diag["lip_triangulated"] = (sources[9:12] == PointSource.TRIANGULATED).tolist()
             (_, reasons, flags, count, reproj_valid, reproj, eye_valid, lx, ly, lz, rx, ry, rz,
              radius, incidence_valid, incidence_angle) = safety
             geometry, yaw, eyes_ok, reject_kind = self._geometry_gate(
-                xyz, sources, target[1] if valid else np.zeros(3), target_id, views, ts, safety)
+                xyz, sources, target[1] if valid else np.zeros(3), target_id, views, ts, safety, gate_diag)
+            # A deformable preview cannot authorize a target rejected by the
+            # original rigid check. Keep unmatched lips out of enrollment and 3D.
+            if gate_diag.get("rigid_anchor_failed"):
+                valid = False
+            paired = (gate_diag.get("lip_paired", [False] * 3) if self.personal_profile is not None
+                      else gate_diag["lip_triangulated"])
+            sources[9:12] = np.where(paired, sources[9:12], PointSource.MISSING)
+            for j, present in enumerate(paired, 9):
+                if not present:
+                    self.spatial_filters[j].reset()
+            if resolution_mismatch:
+                gate_diag["failure"] = "resolution_mismatch"
             rmse = reproj if reproj_valid else None
             incidence = incidence_angle if incidence_valid else None
             self._record_profile_evidence(geometry, yaw, metrics, ts)
@@ -1282,8 +1529,12 @@ class Nir25LiveTracker:
             )
             hard_errors = (CutoffReason.INVALID_TIMESTAMP | CutoffReason.INVALID_INPUT
                            | CutoffReason.NONFINITE_INPUT | CutoffReason.INVALID_CALIBRATION)
+            if (clean or soft_3d) and not (reasons & hard_errors):
+                track_sources = sources
             vis0 = (views[0].confidence[:19] >= .48) & (views[0].glare[:19] > 0)
             vis1 = (views[1].confidence[:19] >= .48) & (views[1].glare[:19] > 0)
+            for visible in (vis0, vis1):
+                visible[9:13] &= sources[9:13] == PointSource.TRIANGULATED
             valid_2d = vis0 & vis1
             pose_est = self._last_head_pose_angles or self._estimate_monocular_pose(views[0])
             obs_yaw = pose_est[0] if pose_est is not None else yaw
@@ -1361,11 +1612,20 @@ class Nir25LiveTracker:
         if self.tracking_state == "WAITING" and reason != "STEEP_PROFILE_TURN":
             reason = None
         valid = bool(valid and clean and self.tracking_state == "LOCKED")
-        overlays = self._overlays(views, solutions, eyes, radius, valid, center, normal,
-                                  clean or soft_3d, blocked, ts)
         measured = self.calibration_mode == "measured"
         dimensions = self.calibration.cam0.resolution, self.calibration.cam1.resolution
         calibration_valid = measured and tuple(map(tuple, native_sizes or dimensions)) == dimensions
+        tracks = {}
+        if (calibration_valid and track_sources is not None and not any(blocked)
+                and self.tracking_state != "TRANSIENT_HOLD"):
+            tracks = self._local_tracks((image0, image1), views, timestamps_us, track_sources)
+        else:
+            self._patches = (None, None)
+            self._local_run = 0
+        gate_diag.update(local_ids=list(tracks), local_frames=self._local_run,
+                         local_stable=self._local_run >= REQUIRED_FRAMES)
+        overlays = self._overlays(views, solutions, eyes, radius, valid, center, normal,
+                                  clean or soft_3d, blocked, ts, tracks)
         # Studio always withholds emission because interlock and beam pose are unavailable.
         reasons |= int(CutoffReason.INVALID_CALIBRATION)
         reason_names = _reason_names(reasons)
@@ -1442,6 +1702,12 @@ class Nir25LiveTracker:
                     active_subject_id=active_sid,
                 )
 
+        diag = dict(
+            blocked=[bool(blocked[0]), bool(blocked[1])], clean=bool(clean),
+            soft_3d=bool(soft_3d), eyes_ok=bool(eyes_ok), count=int(count),
+            clean_frames=int(self.clean_frames), rej=reject_kind, eye_sources=eye_sources,
+            face_detected=[bool(view.face.detected) for view in views], **gate_diag,
+        )
         now = time.monotonic()
         interval = now - (self.previous_publish if self.previous_publish is not None else start)
         self.previous_publish = now
@@ -1452,6 +1718,7 @@ class Nir25LiveTracker:
             calib_sig=self.calib_sig, personal_profile=self.personal_profile,
             head_pose=head_pose, faceid=faceid_payload,
             tracking_state=self.tracking_state, occlusion_reason=reason,
+            geometry_reject=reject_kind, epipolar=epipolar, diag=diag,
             cam0_occluded=blocked[0], cam1_occluded=blocked[1],
             cam0_face_ok=not blocked[0], cam1_face_ok=not blocked[1],
             reacquire_progress=dict(clean_frames=self.clean_frames, required_frames=REQUIRED_FRAMES),

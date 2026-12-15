@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -18,6 +20,8 @@
 #endif
 
 #include "detector_ops.h"
+#include "aa55_follow.h"
+#include "follow_filter.h"
 #include "dv_types.h"
 #include "http_server.h"
 #include "tracker_core.h"
@@ -48,6 +52,23 @@ static void dv_on_http_target_change(uint8_t target_id, void *user_ctx) {
     mb->target_id = target_id;
     mb->dirty = true;
     pthread_mutex_unlock(&mb->mu);
+}
+
+static void dv_on_http_aa55_manual(const dv_aa55_manual_req_t *req, void *user_ctx) {
+    aa55_link *follow = (aa55_link *)user_ctx;
+    if (!follow || !req) {
+        return;
+    }
+    aa55_manual_cmd_t cmd;
+    cmd.active = req->active;
+    cmd.motor_on = req->motor_on;
+    cmd.red_on = req->red_on;
+    cmd.ir_on = req->ir_on;
+    cmd.yaw_deg = req->yaw_deg;
+    cmd.pitch_deg = req->pitch_deg;
+    cmd.red_ma = req->red_ma;
+    cmd.ir_ma = req->ir_ma;
+    aa55_set_manual(follow, &cmd);
 }
 
 static uint64_t dv_now_us(void) {
@@ -122,11 +143,13 @@ static void dv_repack_gb01_seq_and_wd(uint8_t wire[GB01_FRAME_BYTES],
     gb01_encode(&pkt, wire);
 }
 
-static void dv_publish_fault_status(dv_http_server_t *http, uint64_t seq, uint64_t now_us,
+static void dv_publish_fault_status(dv_http_server_t *http, aa55_link *follow, uint64_t seq, uint64_t now_us,
                                     uint8_t target_id, uint32_t reason_mask,
                                     const char *det_name) {
     dv_status_snapshot_t fault;
     memset(&fault, 0, sizeof(fault));
+    aa55_update_safety(follow,true,reason_mask,0,false);
+    aa55_get_telemetry(follow,&fault.aa55);
     fault.seq = seq;
     fault.timestamp_us = now_us;
     fault.track_state = DV_STATE_SEARCHING;
@@ -138,6 +161,58 @@ static void dv_publish_fault_status(dv_http_server_t *http, uint64_t seq, uint64
     fault.gimbal_flags = GB01_FLAG_HOLD;
     dv_copy_str(fault.detector_name, sizeof(fault.detector_name), det_name ? det_name : "rknn");
     dv_http_publish_status(http, &fault);
+}
+
+/* Recording is an opt-in, file-only visual enrollment path. These are the
+ * detector observations before tracker fitting, projection, or filtering. */
+static FILE *dv_open_head_log(const char *path, const nir25_calibration_t *cal,
+                              int flip0, int flip1) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return NULL;
+    }
+    FILE *log = fdopen(fd, "w");
+    if (!log) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return NULL;
+    }
+    fprintf(log, "{\"version\":1,\"source\":\"rknn_facemesh_v2_fp16\","
+                 "\"calib_crc32\":\"%08" PRIx32 "\",\"sizes\":[[%u,%u],[%u,%u]],"
+                 "\"flip_180\":[%d,%d]}\n",
+            cal->crc32, cal->w0, cal->h0, cal->w1, cal->h1, flip0, flip1);
+    return log;
+}
+
+static void dv_log_head_view(FILE *log, const dv_raw10_view_t *raw,
+                             const dv_view_landmarks_t *lm) {
+    fprintf(log, "{\"seq\":%" PRIu32 ",\"timestamp_us\":%" PRIu64 ",\"points\":[",
+            raw->seq, raw->timestamp_us);
+    /* The detector directly observes P0 through P14. */
+    for (unsigned i = 0; i < NIR25_P15_LEFT_TRAGUS; ++i) {
+        if (i != 0u) {
+            fputc(',', log);
+        }
+        double u = lm->pts25_uv[i][0], v = lm->pts25_uv[i][1];
+        double conf = lm->pts25_conf[i], glare = lm->pts25_glare[i];
+        if (lm->face_ok && isfinite(u) && isfinite(v) && isfinite(conf) && isfinite(glare)) {
+            fprintf(log, "[%.9g,%.9g,%.9g,%.9g]", u, v, conf, glare);
+        } else {
+            fputs("null", log);
+        }
+    }
+    fputs("]}", log);
+}
+
+static bool dv_log_head_pair(FILE *log, const dv_stereo_pair_t *pair,
+                             const dv_view_landmarks_t *lm0, const dv_view_landmarks_t *lm1) {
+    fprintf(log, "{\"pair_seq\":%" PRIu64 ",\"views\":[", pair->pair_seq);
+    dv_log_head_view(log, &pair->cam0, lm0);
+    fputc(',', log);
+    dv_log_head_view(log, &pair->cam1, lm1);
+    fputs("]}\n", log);
+    return !ferror(log);
 }
 
 static void dv_fill_mock_landmarks(dv_view_landmarks_t *lm,
@@ -297,18 +372,33 @@ static void dv_print_usage(const char *prog) {
         "  --cam1-flip 0|1       CAM1 180-deg flip (default 1)\n"
         "  --cam1-exp N          CAM1 exposure (default 480)\n"
         "  --cam1-gain N         CAM1 analogue gain (default 64)\n"
-        "  --cam1-vblank N       CAM1 vertical blanking (default 600)\n"
+        "  --cam1-vblank N       CAM1 vertical blanking (600, AA55 45)\n"
+        "  --cam1-imx415-bin30   GB12 1920x1080, verify IMX415 timing before cam0\n"
+        "  --cam1-i2c-bus N      IMX415 bus (default 4)\n"
+        "  --cam1-delay-us N     STREAMON delay 0..33333 us (0, AA55 16000)\n"
         "  --calib PATH          Stereo calibration DVSC (default /userdata/dualvision/stereo.dvsc)\n"
         "  --skull PATH          Optional personal skull_template.json\n"
         "  --profile NAME        Profile display name (default default)\n"
         "  --det-model PATH      RetinaFace RKNN path\n"
         "  --mesh-model PATH     FaceMesh RKNN path\n"
-        "  --uart PATH           Optional STM32 UART tty path\n"
+        "  --uart PATH           Legacy GB01 output only\n"
+        "  --follow-uart PATH    AA55 115200 8N1, disabled motors by default\n"
+        "  --follow-signs XY     Enable AA55 follow, +/- for image right and up\n"
+        "  --aa55-v12            Extended current frames (default zero current)\n"
+        "  --aa55-red-ma N       RED setpoint, capped at 1000 mA\n"
+        "  --aa55-ir-ma N        IR setpoint, capped at 1500 mA\n"
+        "  --aa55-red-ind        RED indicator flag when RED permitted\n"
+        "  --aa55-auto-dist-lut  Both channels by distance, excludes fixed mA\n"
+        "  Current requires --aa55-v12, --follow-signs, CLI --target and all gates.\n"
         "  --uart-baud N         STM32 UART baud (default 115200)\n"
         "  --port N              HTTP server port (default 8765)\n"
         "  --bind ADDR           HTTP bind address (default 0.0.0.0)\n"
         "  --max-sync-ms F       Max stereo sync skew ms (default 25.0)\n"
         "  --max-frames N        Optional frame cap for benchmarks/tests (default 0 = infinite)\n"
+        "  --record-head PATH    Record raw stereo FaceMesh V2 FP16 observations to a new local JSONL\n"
+        "                        file. Recorder mode has no HTTP or UART and uses the generic template.\n"
+        "  --trial-dir DIR       Opt-in private directory enabling HTTP head-profile trial recording\n"
+        "                        and native paired RAW10 snapshot endpoints on the running daemon.\n"
         "  --target N            Initial target id 0..9 (default 0)\n"
         "  --rt-prio N           Optional Linux SCHED_FIFO priority 1..99\n"
         "  --mock-mode           Run synthetic 30fps loop without V4L2/RKNN hardware\n"
@@ -320,7 +410,7 @@ static bool dv_parse_int(const char *s, int *out) {
     char *end = NULL;
     errno = 0;
     long v = strtol(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0') {
+    if (errno != 0 || v < INT_MIN || v > INT_MAX || end == s || *end != '\0') {
         return false;
     }
     *out = (int)v;
@@ -336,6 +426,56 @@ static bool dv_parse_double(const char *s, double *out) {
     }
     *out = v;
     return true;
+}
+
+typedef struct dv_cam1_worker {
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_req;
+    pthread_cond_t cv_done;
+    bool started;
+    bool stop;
+    bool busy;
+    const dv_detector_ops_t *ops;
+    void *ctx;
+    const dv_raw10_view_t *raw;
+    const dv_roi_box_t *hint;
+    bool force;
+    dv_view_landmarks_t *lm;
+    dv_detect_timing_t *dt;
+    int rc;
+    double ms;
+} dv_cam1_worker_t;
+
+static void *dv_cam1_worker_main(void *arg) {
+    dv_cam1_worker_t *w = (dv_cam1_worker_t *)arg;
+    pthread_mutex_lock(&w->mu);
+    for (;;) {
+        while (!w->busy && !w->stop) {
+            pthread_cond_wait(&w->cv_req, &w->mu);
+        }
+        if (w->stop) {
+            break;
+        }
+        const dv_raw10_view_t *raw = w->raw;
+        const dv_roi_box_t *hint = w->hint;
+        bool force = w->force;
+        dv_view_landmarks_t *lm = w->lm;
+        dv_detect_timing_t *dt = w->dt;
+        pthread_mutex_unlock(&w->mu);
+
+        uint64_t t0 = dv_now_us();
+        int rc = w->ops->detect_raw10(w->ctx, raw, hint, force, lm, dt);
+        uint64_t t1 = dv_now_us();
+
+        pthread_mutex_lock(&w->mu);
+        w->rc = rc;
+        w->ms = (double)(t1 - t0) / 1000.0;
+        w->busy = false;
+        pthread_cond_signal(&w->cv_done);
+    }
+    pthread_mutex_unlock(&w->mu);
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -366,6 +506,7 @@ int main(int argc, char **argv) {
     cam1_cfg.exposure = 480;
     cam1_cfg.gain = 64;
     cam1_cfg.vertical_blanking = 600;
+    cam1_cfg.imx415_i2c_bus = 4;
 
     dv_copy_str(det_cfg.det_model_path, sizeof(det_cfg.det_model_path),
                 "/userdata/dualvision/models/RetinaFace_mobile320.rknn");
@@ -400,8 +541,15 @@ int main(int argc, char **argv) {
     char uart_path[DV_MAX_PATH_LEN];
     uart_path[0] = '\0';
     int uart_baud = 115200;
+    bool custom_vblank=false,custom_delay=false;
+    const char *follow_path=NULL, *follow_signs=NULL;
+    aa55_link *follow=NULL;
+    aa55_options aa={0};
+    bool fixed_ma=false;
     double max_sync_ms = 25.0;
     uint64_t max_frames = 0;
+    const bool profile_frames = getenv("DV_PROFILE_FRAMES") != NULL;
+    const char *head_log_path = NULL;
     bool mock_mode = false;
     int rt_prio = 0;
 
@@ -412,6 +560,14 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(arg, "--mock-mode") == 0 || strcmp(arg, "--mock-cam") == 0) {
             mock_mode = true;
+        } else if (!strcmp(arg, "--cam1-imx415-bin30")) {
+            cam1_cfg.imx415_bin30=true;
+        } else if (!strcmp(arg, "--aa55-v12")) {
+            aa.v12=true;
+        } else if (!strcmp(arg, "--aa55-red-ind")) {
+            aa.red_ind=true;
+        } else if (!strcmp(arg, "--aa55-auto-dist-lut")) {
+            aa.auto_dist_lut=true;
         } else if (i + 1 >= argc) {
             fprintf(stderr, "[dualvisiond] missing value for %s\n", arg);
             return 2;
@@ -442,7 +598,11 @@ int main(int argc, char **argv) {
             } else if (strcmp(arg, "--cam1-gain") == 0 && dv_parse_int(val, &iv)) {
                 cam1_cfg.gain = iv;
             } else if (strcmp(arg, "--cam1-vblank") == 0 && dv_parse_int(val, &iv)) {
+                custom_vblank=true;
                 cam1_cfg.vertical_blanking = iv;
+            } else if (strcmp(arg, "--cam1-delay-us") == 0 && dv_parse_int(val, &iv) && iv>=0 && iv<=33333) {
+                custom_delay=true;
+                cam1_cfg.start_delay_us=iv;
             } else if (strcmp(arg, "--calib") == 0) {
                 dv_copy_str(trk_cfg.calib_dvsc_path, sizeof(trk_cfg.calib_dvsc_path), val);
             } else if (strcmp(arg, "--skull") == 0) {
@@ -453,6 +613,18 @@ int main(int argc, char **argv) {
                 dv_copy_str(det_cfg.det_model_path, sizeof(det_cfg.det_model_path), val);
             } else if (strcmp(arg, "--mesh-model") == 0) {
                 dv_copy_str(det_cfg.mesh_model_path, sizeof(det_cfg.mesh_model_path), val);
+            } else if (!strcmp(arg,"--cam1-i2c-bus") && dv_parse_int(val,&iv) && iv>=0) {
+                cam1_cfg.imx415_i2c_bus=iv;
+            } else if (!strcmp(arg,"--aa55-red-ma") && dv_parse_int(val,&iv) && iv>=0) {
+                aa.red_ma=iv;
+                fixed_ma=true;
+            } else if (!strcmp(arg,"--aa55-ir-ma") && dv_parse_int(val,&iv) && iv>=0) {
+                aa.ir_ma=iv;
+                fixed_ma=true;
+            } else if (strcmp(arg, "--follow-uart") == 0) {
+                follow_path=val;
+            } else if (strcmp(arg, "--follow-signs") == 0) {
+                follow_signs=val;
             } else if (strcmp(arg, "--uart") == 0) {
                 dv_copy_str(uart_path, sizeof(uart_path), val);
             } else if (strcmp(arg, "--uart-baud") == 0 && dv_parse_int(val, &iv) && iv > 0) {
@@ -466,6 +638,10 @@ int main(int argc, char **argv) {
                 trk_cfg.max_pair_skew_ms = dv;
             } else if (strcmp(arg, "--max-frames") == 0 && dv_parse_int(val, &iv) && iv >= 0) {
                 max_frames = (uint64_t)iv;
+            } else if (strcmp(arg, "--record-head") == 0 && val[0] != '\0') {
+                head_log_path = val;
+            } else if (strcmp(arg, "--trial-dir") == 0 && val[0] != '\0') {
+                dv_copy_str(http_cfg.trial_dir, sizeof(http_cfg.trial_dir), val);
             } else if (strcmp(arg, "--target") == 0 && dv_parse_int(val, &iv) && iv >= 0 && iv <= 9) {
                 trk_cfg.initial_target_id = (uint8_t)iv;
             } else if (strcmp(arg, "--rt-prio") == 0 && dv_parse_int(val, &iv) && iv >= 0 && iv <= 99) {
@@ -475,6 +651,35 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
+    }
+
+    if ((aa.v12 && !follow_path) ||
+        ((fixed_ma || aa.red_ind || aa.auto_dist_lut) && (!aa.v12 || !follow_signs)) ||
+        (fixed_ma && aa.auto_dist_lut) ||
+        (follow_signs && (!follow_path || strlen(follow_signs)!=2 ||
+                          strspn(follow_signs,"+-")!=2)) ||
+        (follow_path && (mock_mode || uart_path[0] || head_log_path || uart_baud!=115200))) {
+        fprintf(stderr,"Invalid AA55 options or incompatible mode\n");
+        return 2;
+    }
+    if (follow_path) {
+        trk_cfg.max_epipolar_px=4.;
+        trk_cfg.measured_roi_only=true;
+        if(!custom_vblank) cam1_cfg.vertical_blanking=45;
+        if(!custom_delay) cam1_cfg.start_delay_us=16000;
+        cam0_cfg.borrow_raw=cam1_cfg.borrow_raw=true;
+    }
+    if (cam1_cfg.imx415_bin30) {
+        cam1_cfg.width=1920;
+        cam1_cfg.height=1080;
+        cam1_cfg.bayer_phase=DV_BAYER_GB10;
+        cam1_cfg.raw_bits=12;
+        cam1_cfg.vertical_blanking=0;
+        if (!custom_delay) cam1_cfg.start_delay_us=0;
+    }
+    if (head_log_path && (mock_mode || uart_path[0] || trk_cfg.skull_json_path[0])) {
+        fprintf(stderr, "[dualvisiond] --record-head requires real cameras and excludes --uart and --skull\n");
+        return 2;
     }
 
     struct sigaction sa;
@@ -503,15 +708,21 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&mailbox.mu, NULL);
     mailbox.dirty = false;
     mailbox.target_id = trk_cfg.initial_target_id;
+    http_cfg.target_read_only = aa.v12;
     http_cfg.on_target_change = dv_on_http_target_change;
     http_cfg.user_ctx = &mailbox;
 
     dv_stereo_cam_t *stereo = NULL;
     const dv_detector_ops_t *det_ops = NULL;
     void *det_ctx = NULL;
-    dv_tracker_t *tracker = NULL;
+    void *det_ctx1 = NULL;
+    dv_cam1_worker_t cam1_w;
+    memset(&cam1_w, 0, sizeof(cam1_w));
+    dv_tracker_t *tracker = NULL, *motion = NULL;
+    follow_filter filter = {0};
     dv_stm32_uart_t *uart = NULL;
     dv_http_server_t *http = NULL;
+    FILE *head_log = NULL;
     uint8_t *preview0 = (uint8_t *)malloc((size_t)DV_PREVIEW_W * (size_t)DV_PREVIEW_H * 3u);
     uint8_t *preview1 = (uint8_t *)malloc((size_t)DV_PREVIEW_W * (size_t)DV_PREVIEW_H * 3u);
     nir25_calibration_t dvsc_cal;
@@ -539,7 +750,7 @@ int main(int argc, char **argv) {
     }
 
     if (!mock_mode) {
-        stereo = dv_stereo_open(&cam0_cfg, &cam1_cfg, max_sync_ms);
+        stereo = dv_stereo_open(&cam0_cfg, &cam1_cfg, follow_path ? fmin(20.,max_sync_ms) : max_sync_ms);
         if (!stereo) {
             fprintf(stderr, "[dualvisiond] failed to open stereo V4L2 cameras (%s, %s)\n",
                     cam0_cfg.video_dev, cam1_cfg.video_dev);
@@ -561,6 +772,24 @@ int main(int argc, char **argv) {
                 exit_code = 4;
                 goto cleanup;
             }
+        }
+        if (det_ops->init(&det_ctx1, &det_cfg) == 0) {
+            pthread_mutex_init(&cam1_w.mu, NULL);
+            pthread_cond_init(&cam1_w.cv_req, NULL);
+            pthread_cond_init(&cam1_w.cv_done, NULL);
+            cam1_w.ops = det_ops;
+            cam1_w.ctx = det_ctx1;
+            if (pthread_create(&cam1_w.th, NULL, dv_cam1_worker_main, &cam1_w) == 0) {
+                cam1_w.started = true;
+            } else {
+                pthread_mutex_destroy(&cam1_w.mu);
+                pthread_cond_destroy(&cam1_w.cv_req);
+                pthread_cond_destroy(&cam1_w.cv_done);
+                det_ops->destroy(det_ctx1);
+                det_ctx1 = NULL;
+            }
+        } else {
+            det_ctx1 = NULL;
         }
     }
 
@@ -591,16 +820,75 @@ int main(int argc, char **argv) {
         }
     }
 
-    http = dv_http_start(&http_cfg);
-    if (!http) {
-        fprintf(stderr, "[dualvisiond] failed to start HTTP server on %s:%d\n",
-                http_cfg.bind_host, http_cfg.port);
-        exit_code = 6;
-        goto cleanup;
+    if (!head_log_path) {
+        http = dv_http_start(&http_cfg);
+        if (!http) {
+            fprintf(stderr, "[dualvisiond] failed to start HTTP server on %s:%d\n",
+                    http_cfg.bind_host, http_cfg.port);
+            exit_code = 6;
+            goto cleanup;
+        }
     }
 
-    if (!mock_mode && trk_cfg.calib_dvsc_path[0]) {
+    if (trk_cfg.calib_dvsc_path[0]) {
         have_dvsc_cal = nir25_calibration_load(trk_cfg.calib_dvsc_path, &dvsc_cal);
+    }
+    if (follow_path) {
+        const double *t=dvsc_cal.T_mm;
+        double baseline=hypot(hypot(t[0],t[1]),t[2]);
+        if (!have_dvsc_cal || !(baseline>=20 && baseline<=120) ||
+            !(motion=dv_tracker_create(&trk_cfg)) ||
+            (trk_cfg.skull_json_path[0] &&
+             !dv_tracker_load_skull_json(motion,trk_cfg.skull_json_path,trk_cfg.profile_name)) ||
+            !(follow=aa55_start_configured(follow_path,follow_signs,aa))) {
+            fprintf(stderr,"AA55 startup failed (check stereo baseline and tty)\n");
+            exit_code=10;
+            goto cleanup;
+        }
+        fprintf(stderr,"AA55 %s signs=%s\n",follow_path,follow_signs?follow_signs:"monitor");
+        if (http) {
+            dv_http_set_aa55_manual(http, dv_on_http_aa55_manual, follow);
+        }
+    }
+    if (http && http_cfg.trial_dir[0] != '\0') {
+        dv_trial_caps_t tcaps;
+        memset(&tcaps, 0, sizeof(tcaps));
+        tcaps.enabled = true;
+        tcaps.has_calib = have_dvsc_cal;
+        tcaps.v2_fp16_active = mock_mode
+            ? true
+            : (det_ops && det_ops->uses_v2_fp16 && det_ops->uses_v2_fp16(det_ctx));
+        if (have_dvsc_cal) {
+            tcaps.calib_crc32 = dvsc_cal.crc32;
+            tcaps.w0 = dvsc_cal.w0;
+            tcaps.h0 = dvsc_cal.h0;
+            tcaps.w1 = dvsc_cal.w1;
+            tcaps.h1 = dvsc_cal.h1;
+        } else {
+            tcaps.w0 = 1280u;
+            tcaps.h0 = 720u;
+            tcaps.w1 = 1280u;
+            tcaps.h1 = 720u;
+        }
+        tcaps.flip_180[0] = cam0_cfg.flip_180;
+        tcaps.flip_180[1] = cam1_cfg.flip_180;
+        tcaps.bayer_phase[0] = (cam0_cfg.bayer_phase >= 0) ? cam0_cfg.bayer_phase : DV_BAYER_BG10;
+        tcaps.bayer_phase[1] = (cam1_cfg.bayer_phase >= 0) ? cam1_cfg.bayer_phase : DV_BAYER_RG10;
+        tcaps.stream_gen = dv_now_us() | UINT64_C(1);
+        dv_http_trial_set_caps(http, &tcaps);
+    }
+    if (head_log_path) {
+        if (!have_dvsc_cal || !det_ops->uses_v2_fp16 || !det_ops->uses_v2_fp16(det_ctx)) {
+            fprintf(stderr, "[dualvisiond] head recording requires DVSC calibration and active FaceMesh V2 FP16\n");
+            exit_code = 9;
+            goto cleanup;
+        }
+        head_log = dv_open_head_log(head_log_path, &dvsc_cal, cam0_cfg.flip_180, cam1_cfg.flip_180);
+        if (!head_log) {
+            fprintf(stderr, "[dualvisiond] could not create head recording: %s\n", strerror(errno));
+            exit_code = 9;
+            goto cleanup;
+        }
     }
 
     printf("============================================================\n");
@@ -619,8 +907,12 @@ int main(int argc, char **argv) {
     } else {
         printf(" calib   : %s (tracker=%s)\n", trk_cfg.calib_dvsc_path, tracker ? "ready" : "mock-fallback");
     }
-    printf(" uart    : %s\n", uart ? uart_path : "disabled");
-    printf(" thin-ui : http://%s:%d/\n", http_cfg.bind_host, dv_http_bound_port(http));
+    printf(" uart    : %s\n", follow ? follow_path : (uart ? uart_path : "disabled"));
+    if (head_log) {
+        printf(" recorder: FaceMesh V2 FP16 (native stereo points)\n");
+    } else {
+        printf(" thin-ui : http://%s:%d/\n", http_cfg.bind_host, dv_http_bound_port(http));
+    }
     printf("============================================================\n");
     fflush(stdout);
 
@@ -752,20 +1044,24 @@ int main(int argc, char **argv) {
                         grace_snap.gimbal_flags = (uint8_t)((grace_snap.gimbal_flags & ~GB01_FLAG_LASER_ENABLE) | GB01_FLAG_HOLD);
                         last_cutoff = true;
                     }
+                    if (!within_laser_age)
+                        aa55_update_safety(follow,true,NIR25_CUTOFF_INVALID_TIMESTAMP,0,false);
+                    aa55_get_telemetry(follow,&grace_snap.aa55);
                     dv_http_publish_status(http, &grace_snap);
                 } else {
                     last_cutoff = true;
-                    dv_publish_fault_status(http, ++status_seq, t_to, active_target_id,
+                    dv_publish_fault_status(http, follow, ++status_seq, t_to, active_target_id,
                                             NIR25_CUTOFF_INVALID_TIMESTAMP,
                                             det_ops ? det_ops->name : "rknn");
                 }
+                dv_http_trial_on_idle(http, t_to);
                 continue;
             }
             if (pr < 0) {
                 uint64_t t_err = dv_now_us();
                 fprintf(stderr, "[dualvisiond] fatal V4L2 poll error; stopping\n");
                 dv_send_safe_hold(uart, ++gb01_seq, t_err, true);
-                dv_publish_fault_status(http, ++status_seq, t_err, active_target_id,
+                dv_publish_fault_status(http, follow, ++status_seq, t_err, active_target_id,
                                         NIR25_CUTOFF_INVALID_INPUT,
                                         det_ops ? det_ops->name : "rknn");
                 exit_code = 7;
@@ -805,7 +1101,23 @@ int main(int argc, char **argv) {
             memset(&dt1, 0, sizeof(dt1));
 
             uint64_t t_c0_start = dv_now_us();
-            int rc0 = det_ops->detect_raw10(det_ctx, &pair.cam0, &hint0, force0, &lm0, &dt0);
+            bool need_follow_crop = follow && !hint1.valid && (pair.pair_seq % 5 == 0);
+            bool run_parallel = false;
+            (void)need_follow_crop;
+            int rc0 = 0;
+            int rc1 = 0;
+            if (run_parallel) {
+                pthread_mutex_lock(&cam1_w.mu);
+                cam1_w.raw = &pair.cam1;
+                cam1_w.hint = &hint1;
+                cam1_w.force = force1;
+                cam1_w.lm = &lm1;
+                cam1_w.dt = &dt1;
+                cam1_w.busy = true;
+                pthread_cond_signal(&cam1_w.cv_req);
+                pthread_mutex_unlock(&cam1_w.mu);
+            }
+            rc0 = det_ops->detect_raw10(det_ctx, &pair.cam0, &hint0, force0, &lm0, &dt0);
             if (rc0 != 0) {
                 memset(&lm0, 0, sizeof(lm0));
                 lm0.image_w = pair.cam0.width;
@@ -815,20 +1127,63 @@ int main(int argc, char **argv) {
             uint64_t t_c0_end = dv_now_us();
             timing.cam0_infer_ms = (double)(t_c0_end - t_c0_start) / 1000.0;
 
-            uint64_t t_c1_start = t_c0_end;
-            int rc1 = det_ops->detect_raw10(det_ctx, &pair.cam1, &hint1, force1, &lm1, &dt1);
+            uint64_t t_c1_end = t_c0_end;
+            if (run_parallel) {
+                pthread_mutex_lock(&cam1_w.mu);
+                while (cam1_w.busy) {
+                    pthread_cond_wait(&cam1_w.cv_done, &cam1_w.mu);
+                }
+                rc1 = cam1_w.rc;
+                timing.cam1_infer_ms = cam1_w.ms;
+                pthread_mutex_unlock(&cam1_w.mu);
+                t_c1_end = dv_now_us();
+            } else {
+                uint64_t t_c1_start = t_c0_end;
+                if (follow && !hint1.valid && lm0.face_ok && pair.pair_seq%5==0 &&
+                    follow_crop(&dvsc_cal,lm0.next_roi_hint,&hint1))
+                    force1=false;
+                rc1 = det_ops->detect_raw10(det_ctx, &pair.cam1, &hint1, force1, &lm1, &dt1);
+                t_c1_end = dv_now_us();
+                timing.cam1_infer_ms = (double)(t_c1_end - t_c1_start) / 1000.0;
+            }
             if (rc1 != 0) {
                 memset(&lm1, 0, sizeof(lm1));
                 lm1.image_w = pair.cam1.width;
                 lm1.image_h = pair.cam1.height;
                 lm1.timestamp_us = pair.cam1.timestamp_us;
             }
-            uint64_t t_c1_end = dv_now_us();
-            timing.cam1_infer_ms = (double)(t_c1_end - t_c1_start) / 1000.0;
+            timing.inference_ms = (double)(t_c1_end - t_c0_start) / 1000.0;
             last_dt0 = dt0;
             last_dt1 = dt1;
 
+            bool v2_active = (det_ops && det_ops->uses_v2_fp16 && det_ops->uses_v2_fp16(det_ctx));
+            if (head_log) {
+                if (!v2_active) {
+                    fprintf(stderr, "[dualvisiond] FaceMesh V2 FP16 became unavailable; stopping head recording\n");
+                    exit_code = 9;
+                    break;
+                }
+                if (!dv_log_head_pair(head_log, &pair, &lm0, &lm1)) {
+                    fprintf(stderr, "[dualvisiond] failed to write head recording\n");
+                    exit_code = 9;
+                    break;
+                }
+            }
+            if (http) {
+                dv_http_trial_on_pair(http, pair.pair_seq, &pair.cam0, &pair.cam1,
+                                      pair.sync_delta_ms, &lm0, &lm1, v2_active, t_c1_end);
+            }
+
             uint64_t t_n25_start = t_c1_end;
+            uint64_t eval_oldest = pair.cam0.timestamp_us < pair.cam1.timestamp_us
+                                       ? pair.cam0.timestamp_us
+                                       : pair.cam1.timestamp_us;
+            timing.capture_age_ms = (eval_oldest > 0 && t_cap_end >= eval_oldest)
+                                        ? (double)(t_cap_end - eval_oldest) / 1000.0
+                                        : 0.0;
+            timing.frame_age_ms = (eval_oldest > 0 && t_n25_start >= eval_oldest)
+                                      ? (double)(t_n25_start - eval_oldest) / 1000.0
+                                      : 0.0;
             dv_tracker_step(tracker, &lm0, &lm1, t_n25_start, pair.sync_delta_ms,
                             det_ops->name ? det_ops->name : "rknn",
                             &timing, &snap, gb01_frame);
@@ -837,7 +1192,36 @@ int main(int argc, char **argv) {
                 snap.nir25.safety.cutoff_reasons |= NIR25_CUTOFF_INVALID_INPUT;
                 snap.gimbal_flags = (uint8_t)((snap.gimbal_flags & ~GB01_FLAG_LASER_ENABLE) | GB01_FLAG_HOLD);
             }
+            if (follow) {
+                dv_view_landmarks_t views[2]={lm0,lm1};
+                dv_status_snapshot_t camera={0};
+                bool valid=!rc0 && !rc1 && pair.sync_delta_ms<=20 &&
+                    snap.track_state!=DV_STATE_JUMP_REJECT &&
+                    !(snap.nir25.safety.cutoff_reasons &
+                      (NIR25_CUTOFF_INVALID_INPUT|NIR25_CUTOFF_NONFINITE_INPUT));
+                follow_filter_step(&filter, views, dvsc_cal.K0[0], dvsc_cal.K1[0], valid);
+                dv_tracker_step(motion, &views[0], &views[1], t_n25_start,
+                                pair.sync_delta_ms, "camera", &timing, &camera, NULL);
+                if (!valid) camera=snap;
+                /* No session planner in dualvisiond. Never infer DOSE from face presence. */
+                aa55_update_safety(follow, snap.nir25.safety.cutoff_laser || !valid ||
+                                   !snap.nir25.target.valid || !active_target_id || g_stop,
+                                   snap.nir25.safety.cutoff_reasons,
+                                   snap.nir25.target.center_cam0_mm[2], false);
+                aa55_observe(follow, (g_stop || rc0 || rc1) ? NULL : &camera,
+                             &lm0, &lm1, &dvsc_cal);
+                aa55_get_telemetry(follow, &snap.aa55);
+            }
             uint64_t t_n25_end = dv_now_us();
+            if (profile_frames) {
+                printf("DVPERF %llu %llu %llu %llu %llu %d %d %d %d %d\n",
+                       (unsigned long long)pair.cam0.timestamp_us,
+                       (unsigned long long)pair.cam1.timestamp_us,
+                       (unsigned long long)t_cap_end, (unsigned long long)t_c1_end,
+                       (unsigned long long)t_n25_end, rc0 == 0 && lm0.face_ok,
+                       rc1 == 0 && lm1.face_ok, lm0.used_full_detector,
+                       lm1.used_full_detector, snap.track_state);
+            }
             snap.timing.nir25_ms = (double)(t_n25_end - t_n25_start) / 1000.0;
             snap.seq = ++status_seq;
             snap.nir25.frame_id = (uint32_t)snap.seq;
@@ -933,16 +1317,54 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
+    if (http) {
+        dv_http_set_aa55_manual(http, NULL, NULL);
+    }
+    fprintf(stderr, "[dualvisiond] shutdown: stopping aa55...\n");
+    fflush(stderr);
+    aa55_stop(follow);
     dv_send_safe_hold(uart, ++gb01_seq, dv_now_us(), true);
+    /* Close V4L2 streams promptly before HTTP/RKNN teardown so rkcif never
+     * stalls on un-dequeued DMA buffers during shutdown. */
+    fprintf(stderr, "[dualvisiond] shutdown: closing stereo streams...\n");
+    fflush(stderr);
+    dv_stereo_close(stereo);
+    stereo = NULL;
+    if (head_log) {
+        if (exit_code == 0) {
+            fprintf(head_log, "{\"recorded_pairs\":%" PRIu64 "}\n", frame_count);
+        }
+        if (fclose(head_log) != 0 && exit_code == 0) {
+            fprintf(stderr, "[dualvisiond] failed to close head recording\n");
+            exit_code = 9;
+        }
+    }
+    fprintf(stderr, "[dualvisiond] shutdown: stopping http & rknn...\n");
+    fflush(stderr);
     dv_http_stop(http);
     dv_stm32_close(uart);
+    dv_tracker_destroy(motion);
     dv_tracker_destroy(tracker);
+    if (cam1_w.started) {
+        pthread_mutex_lock(&cam1_w.mu);
+        cam1_w.stop = true;
+        pthread_cond_signal(&cam1_w.cv_req);
+        pthread_mutex_unlock(&cam1_w.mu);
+        pthread_join(cam1_w.th, NULL);
+        pthread_mutex_destroy(&cam1_w.mu);
+        pthread_cond_destroy(&cam1_w.cv_req);
+        pthread_cond_destroy(&cam1_w.cv_done);
+    }
+    if (det_ops && det_ops->destroy && det_ctx1) {
+        det_ops->destroy(det_ctx1);
+    }
     if (det_ops && det_ops->destroy && det_ctx) {
         det_ops->destroy(det_ctx);
     }
-    dv_stereo_close(stereo);
     free(preview0);
     free(preview1);
     pthread_mutex_destroy(&mailbox.mu);
+    fprintf(stderr, "[dualvisiond] shutdown: done (rc=%d)\n", exit_code);
+    fflush(stderr);
     return exit_code;
 }

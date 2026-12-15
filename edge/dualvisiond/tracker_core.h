@@ -52,6 +52,7 @@ typedef struct dv_tracker_cfg {
     double det_refresh_hz;       /* periodic RetinaFace refresh while locked, default: 2.0 */
     gb01_hand_eye_t hand_eye;
     bool hand_eye_valid;
+    bool measured_roi_only;
 } dv_tracker_cfg_t;
 
 typedef struct dv_tracker dv_tracker_t;

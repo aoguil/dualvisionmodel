@@ -16,8 +16,9 @@ from dualvision.calibration import save_calibration, save_calibration_bin
 from dualvision.capture import CameraFrame, StereoFramePair
 from dualvision.head_cues import ProfileAnchors2D
 from dualvision.landmarks import ViewLandmarks2D
+from dualvision.local_tracks import PatchFrame
 from dualvision.nir25_live import (
-    FACE_INDICES, PROFILE_POINTS, Nir25LiveTracker, OneEuroFilter, nominal_calibration,
+    FACE_INDICES, PROFILE_POINTS, Nir25LiveTracker, OneEuroFilter, PointSource, nominal_calibration,
 )
 from dualvision.personal_skull import enroll_personal_skull
 from dualvision.web_studio import StudioSession, create_studio_server
@@ -36,7 +37,7 @@ def test_live_bayer_flip_and_host_arm_build(tmp_path):
     source = ROOT / "edge/rv1126b_live_stream.c"
     for target in ("aarch64-linux-gnu", "arm-linux-gnueabihf.2.31"):
         subprocess.run(["zig", "cc", "-target", target, "-std=c99", "-Wall", "-Wextra", "-Werror",
-                        source, "-lm", "-o", tmp_path / target], check=True)
+                        source, ROOT / "edge/dv_jpeg.c", "-lm", "-o", tmp_path / target], check=True)
 
     # Exercise the original conversion code natively without opening V4L2 devices.
     code = source.read_text()
@@ -150,6 +151,271 @@ class _Pose:
         return self.views[int(image.shape[1] == 480)]
 
 
+@pytest.mark.parametrize("yaw", [-45., 0., 45.])
+def test_personal_pose_resists_mouth_motion(tmp_path, cli, yaw):
+    images, face, pose, skull = _scene(nominal_calibration(), yaw)
+    tracker = Nir25LiveTracker(tmp_path / "stereo.json", executable=cli, face=face, pose=pose)
+    try:
+        views = [tracker._observations(i, image) for i, image in enumerate(images)]
+        mask = np.arange(19) < 15
+        moved = skull.copy()
+        moved[9:13, 1] += 8.
+        for i, view in enumerate(views):
+            view.points[:15] = tracker._project(i, moved[:15])
+        _, rotation, _ = tracker._fit(moved, mask)
+        fitted, _, _ = tracker._fit_se3_2d(views, mask, rotation, moved[mask].mean(axis=0))
+        rigid = [*range(9), 13, 14]
+        error = fitted[rigid] - skull[rigid]
+        assert np.max(np.linalg.norm(error[:, :2], axis=1)) < 1.
+        assert np.max(np.abs(error[:, 2])) < 4.
+        for i, cam in enumerate((tracker.calibration.cam0, tracker.calibration.cam1)):
+            predicted = tracker._project(i, fitted[rigid])
+            delta = (predicted - views[i].points[rigid]) * cam.resolution
+            assert np.max(np.linalg.norm(delta, axis=1)) < 2.
+    finally:
+        tracker.close()
+
+
+@pytest.mark.parametrize("yaw", [-45., 45.])
+def test_lip_motion_needs_independent_stereo_support(tmp_path, cli, yaw):
+    images, face, pose, skull = _scene(nominal_calibration(), yaw)
+    tracker = Nir25LiveTracker(tmp_path / "stereo.json", executable=cli, face=face, pose=pose)
+    try:
+        views = [tracker._observations(i, im) for i, im in enumerate(images)]
+        mask = np.arange(19) < 15
+        _, rotation, _ = tracker._fit(skull, mask)
+        moved = skull.copy()
+        moved[9:12] += 6 * rotation[1]
+        for i, view in enumerate(views):
+            view.points[:15] = tracker._project(i, moved[:15])
+        predicted, paired, offsets = tracker._lip_motion(skull, rotation, views, moved, mask)
+        assert paired.all()
+        np.testing.assert_allclose(offsets, 6., atol=.1)
+        np.testing.assert_allclose(predicted[9:12], moved[9:12], atol=.1)
+        np.testing.assert_array_equal(predicted[12:], skull[12:])
+        # An isolated moving corner cannot provide its own deformation evidence.
+        mask[10:12] = False
+        _, paired, offsets = tracker._lip_motion(skull, rotation, views, moved, mask)
+        assert paired.tolist() == [True, False, False]
+        assert not offsets.any()
+        # Even perfect epipolar agreement cannot rescue a wrong disparity.
+        moved[9, 2] += 60.
+        for i, view in enumerate(views):
+            view.points[9] = tracker._project(i, moved[9])[0]
+        _, paired, offsets = tracker._lip_motion(skull, rotation, views, moved, mask)
+        assert not paired.any() and not offsets.any()
+    finally:
+        tracker.close()
+
+
+def test_parallel_pose_runs_once_per_due_view_and_drains_errors(tmp_path, cli, monkeypatch):
+    images, face, pose, _ = _scene(nominal_calibration())
+    barrier = threading.Barrier(4, timeout=5)
+    pose_calls = []
+
+    class Face:
+        def detect_view(self, image, roi=None):
+            if roi is None:
+                barrier.wait()
+            return face.detect_view(image, roi)
+
+        def close(self):
+            pass
+
+    class Pose:
+        def detect_view(self, image):
+            pose_calls.append(image.shape[1])
+            barrier.wait()
+            if image is images[0] and len(pose_calls) > 2:
+                raise RuntimeError("pose failed")
+            return pose.detect_view(image)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("dualvision.nir25_live.DualViewLandmarkDetector", Face)
+    monkeypatch.setattr("dualvision.nir25_live.ProfilePoseDetector", Pose)
+    tracker = Nir25LiveTracker(tmp_path / "stereo.json", executable=cli, pose_decimation=4)
+
+    def track(seq):
+        ts = 1000000 + seq * 34000
+        return tracker.track(*images, seq=seq, timestamps_us=(ts, ts+700),
+                             received_at=time.monotonic(), fps=30)
+
+    try:
+        track(1)
+        track(2)
+        assert sorted(pose_calls) == [480, 720]
+        tracker.reset()
+        with pytest.raises(RuntimeError, match="pose failed"):
+            track(4)
+        assert tracker._last_poses == [None, None]
+        assert sorted(pose_calls) == [480, 480, 720, 720]
+    finally:
+        tracker.close()
+
+
+def test_patch_flow_tracks_translation_and_rejects_gaps():
+    rng = np.random.default_rng(470)
+    texture = rng.integers(0, 255, (160, 200), dtype=np.uint8)
+    pts = np.float32([[40, 50], [90, 90], [140, 60], [70, 110]])
+    old = PatchFrame(texture, pts, np.array([True, True, False, True]), 100000)
+    current = PatchFrame(np.roll(texture, 3, axis=1), pts + [4., 0.],
+                         np.array([True, False, True, True]), 134000)
+    refined, matched = current.follow(old)
+    assert matched.tolist() == [True, False, False, True]
+    np.testing.assert_allclose(refined[matched], pts[matched] + [3.5, 0.], atol=.1)
+    np.testing.assert_array_equal(refined[~matched], current.points[~matched])
+    for stamp in (100000, 90000, 210000):
+        current.timestamp_us = stamp
+        assert not current.follow(old)[1].any()
+    current.timestamp_us = 134000
+    current.gray.fill(0)
+    assert not current.follow(old)[1].any()
+
+
+def test_partial_profile_tracks_visible_points_without_filling_occlusion(tmp_path, cli):
+    calibration = nominal_calibration()
+    save_calibration(calibration, tmp_path / "stereo.json")
+    _, face, pose, skull = _scene(calibration)
+    enroll_personal_skull([skull], [np.ones(19, bool)], subject_id="test", output_root=tmp_path)
+    tracker = Nir25LiveTracker(tmp_path / "stereo.json", executable=cli, face=face, pose=pose,
+                               template_path=tmp_path / "profiles/test/skull_template.json")
+    try:
+        hidden = [2, 3, 8, 10, 14]
+        for seq in range(1, 16):
+            images, current, body, _ = _scene(calibration, 30. + seq * .5)
+            face.views, pose.views = current.views, body.views
+            for view in face.views:
+                view.confidence[[FACE_INDICES[j] for j in hidden]] = 0.
+            stamp = 1000000 + seq * 34000
+            state = tracker.track(*images, seq=seq, timestamps_us=(stamp, stamp+700),
+                                  received_at=time.monotonic(), fps=30)
+            assert not set(hidden).intersection(state["diag"]["local_ids"])
+            assert state["safety"]["cutoff_laser"]
+            if seq >= 5:
+                assert state["tracking_state"] == "LOCKED", str(state["diag"])
+        assert state["diag"]["local_stable"]
+        face.views = [ViewLandmarks2D.missing("fixture", multiple_faces=True)] * 2
+        state = tracker.track(*images, seq=16, timestamps_us=(stamp+34000, stamp+34700),
+                              received_at=time.monotonic(), fps=30)
+        assert not state["diag"]["local_ids"] and not state["diag"]["local_frames"]
+        assert not state["target"]["valid"]
+    finally:
+        tracker.close()
+
+
+def test_lip_retry_keeps_unreliable_points_and_glare_excluded():
+    images, face, _, _ = _scene(nominal_calibration(), 45.)
+    raw = face.views[0].points_px[list(FACE_INDICES)].copy()
+    # Force the profile check and construct a second, colocated detection.
+    raw[6] = raw[:2].mean(axis=0)
+    face.views[0].points_px[FACE_INDICES[6]] = raw[6]
+    face.views[0].points_px[list(FACE_INDICES[7:15])] += 2.
+    face.views[0].confidence[FACE_INDICES[11]] = .1
+    original = raw.copy()
+    confidence, glare = np.ones(15), np.ones(15)
+    glare[10] = 0.
+    Nir25LiveTracker._refine_lower_face(face, images[0], raw, confidence, glare, 120., raw[6])
+    np.testing.assert_allclose(raw[9], original[9] + 1.)
+    np.testing.assert_array_equal(raw[10:12], original[10:12])
+    assert glare[10] == 0.
+    np.testing.assert_array_equal(raw[:7], original[:7])
+    np.testing.assert_allclose(raw[[7, 8, 13, 14]], original[[7, 8, 13, 14]] + 1.)
+
+
+def test_lip_compensation_is_preview_only(tmp_path, cli):
+    images, face, pose, skull = _scene(nominal_calibration())
+    enroll_personal_skull([skull], [np.ones(19, bool)], subject_id="test", output_root=tmp_path)
+    tracker = Nir25LiveTracker(tmp_path / "stereo.json", executable=cli, face=face, pose=pose,
+                               template_path=tmp_path / "profiles/test/skull_template.json")
+    try:
+        for i, view in enumerate(face.views):
+            uv = tracker._project(i, skull[9:12] + [0., 4., 0.])
+            view.points_px[list(FACE_INDICES[9:12])] = np.asarray(uv) * images[i].shape[1::-1]
+        for seq in range(1, 6):
+            ts = 1000000 + seq * 34000
+            state = tracker.track(*images, seq=seq, timestamps_us=(ts, ts + 700),
+                                  received_at=time.monotonic(), fps=30)
+        assert state["tracking_state"] == "LOCKED"
+        assert state["diag"]["rigid_anchor_failed"]
+        assert state["safety"]["reproj_rmse_px"] > 4.
+        assert not state["target"]["valid"] and state["safety"]["cutoff_laser"]
+        for key in ("cam0_overlay", "cam1_overlay"):
+            assert state[key]["target"] is None
+    finally:
+        tracker.close()
+
+
+def test_unmatched_lip_not_published_or_enrolled(tmp_path, cli):
+    images, face, pose, skull = _scene(nominal_calibration())
+    save_calibration(nominal_calibration(), tmp_path / "stereo.json")
+    enroll_personal_skull([skull], [np.ones(19, bool)], subject_id="test", output_root=tmp_path)
+    tracker = Nir25LiveTracker(tmp_path / "stereo.json", executable=cli, face=face, pose=pose,
+                               template_path=tmp_path / "profiles/test/skull_template.json")
+    try:
+        face.views[1].points_px[FACE_INDICES[9], 1] += 6.
+        for seq in range(1, 9):
+            ts = 1000000 + seq * 34000
+            state = tracker.track(*images, seq=seq, timestamps_us=(ts, ts+700),
+                                  received_at=time.monotonic(), fps=30)
+            assert state["tracking_state"] != "LOCKED"
+            assert 9 not in state["diag"]["local_ids"]
+        assert state["diag"]["local_stable"]
+        assert state["diag"]["failure"] == "lip_correspondence"
+        assert not state["diag"]["lip_paired"][0]
+        assert state["points_mm"][9] is None
+        assert not state["target"]["valid"] and state["safety"]["cutoff_laser"]
+        snapshot = tracker.snapshot_skull_observation()
+        assert not snapshot.valid_mask[9] and not snapshot.triangulated_mask[9]
+        assert not snapshot.vis0_mask[9] and not snapshot.vis1_mask[9]
+        snapshot.vis0_mask[9] = True
+        assert not tracker.snapshot_skull_observation().vis0_mask[9]
+        assert np.isnan(snapshot.xyz_3d[9]).all()
+    finally:
+        tracker.close()
+
+
+def test_profile_retry_stops_on_ambiguous_crop():
+    tracker = Nir25LiveTracker.__new__(Nir25LiveTracker)
+    detector = _Face([ViewLandmarks2D.missing("fixture", multiple_faces=True)] * 2)
+    tracker._profile_detectors = [detector, None]
+    pose = ProfileAnchors2D({"nose_tip": (2., 269.)}, {"nose_tip": .9}, True)
+    image = np.zeros((270, 480, 3), dtype=np.uint8)
+    noise = np.random.default_rng(22).integers(0, 256, image.shape, dtype=np.uint8)
+    for empty in (image, noise):
+        assert not tracker._recover_profile(0, empty, pose).detected
+    assert not detector.rois
+    image[:, :240] = 100
+    assert tracker._recover_profile(0, image, pose).multiple_faces
+    assert len(detector.rois) == 1
+    x0, y0, x1, y1 = detector.rois[0]
+    assert 0 <= x0 < x1 <= 480 and 0 <= y0 < y1 <= 270
+    assert x1 - x0 == y1 - y0
+
+
+def test_eye_diagnostic_matches_native_c_gate(tmp_path, cli):
+    cal = nominal_calibration()
+    images, face, pose, _ = _scene(cal)
+    tracker = Nir25LiveTracker(tmp_path / "stereo.json", executable=cli, face=face, pose=pose)
+    try:
+        views = [tracker._observations(i, image) for i, image in enumerate(images)]
+        # Rectified pair with unequal focal lengths. The old sum of norms
+        # incorrectly reported the second point below the 4 px threshold.
+        ratio = cal.cam1.K[1, 1] / cal.cam0.K[1, 1]
+        views[1].points[:2, 1] += np.array([3.8, 4.2]) * np.hypot(1, ratio) / cal.cam1.resolution[1]
+        views[0].glare[2] = .4
+        views[1].points[3, 0] = 1.
+        stats = tracker._epipolar_stats(views)
+        assert stats["eye_px"] == [3.8, 4.2, None, None]
+        _, sources, *_ = tracker._evaluate(
+            views, 1, (1000000, 1000700), time.monotonic(),
+            (cal.cam0.resolution, cal.cam1.resolution), 7, 25.)
+        assert (sources[:4] == PointSource.TRIANGULATED).tolist() == [True, False, False, False]
+    finally:
+        tracker.close()
+
+
 @pytest.mark.parametrize("format_", ["none", "dvsc", "json"])
 def test_live_tracker_end_to_end(tmp_path, cli, format_):
     path = tmp_path / "stereo.json"
@@ -169,6 +435,8 @@ def test_live_tracker_end_to_end(tmp_path, cli, format_):
         assert state["calibration_mode"] == ("nominal_preview" if format_ == "none" else "measured")
         assert state["safety"]["cutoff_laser"] is True
         assert state["tracking_state"] == "LOCKED"
+        assert state["diag"]["eye_sources"] == ["TRIANGULATED"] * 4
+        assert state["diag"]["failure"] is None
         assert state["reacquire_progress"] == {"clean_frames": 5, "required_frames": 5}
         assert state["baseline_mm"] == calibration.baseline_mm
         assert state["personal_profile"] is None
@@ -222,6 +490,8 @@ def test_roi_loss_and_profile_fallback(tmp_path, cli):
         assert face.rois[2] is not None and face.rois[3] is None
         assert state["tracking_state"] == "OCCLUDED_SAFE_STOP"
         assert state["occlusion_reason"] == "DETECTOR_SOURCE_SWITCH"
+        assert state["diag"]["failure"] == "face_missing"
+        assert state["diag"]["eye_sources"] == [None] * 4
         assert state["safety"]["skull_common_count"] == 0
         assert state["cam0_overlay"]["points"] == state["cam1_overlay"]["points"] == []
         assert state["target"]["valid"] is False

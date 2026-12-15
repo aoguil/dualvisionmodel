@@ -574,8 +574,12 @@ static void next_hint(const dv_tracker_t *t, const view_hint_t *h, uint64_t now,
 {
     dv_roi_box_t predicted = {0};
     bool stable = t->track_state == DV_STATE_LOCKED || t->track_state == DV_STATE_SOFT_3D;
-    if (stable && h->box.valid && now >= h->ts && now - h->ts <= DV_MAX_GAP_US) {
+    bool recent=t->cfg.measured_roi_only && now>=h->ts && now-h->ts<=120000;
+    if ((stable || recent) && h->box.valid && now >= h->ts && now - h->ts <= DV_MAX_GAP_US) {
         double dt = fmin(now - h->ts, h->interval_us)*1e-6;
+        /* FaceMesh freezes the input crop within its deadband. Feeding an
+           extrapolated crop back as a measurement perpetuates false velocity. */
+        if(t->cfg.measured_roi_only) dt=0;
         predicted = h->box;
         predicted.cx += (float)(h->vx*dt);
         predicted.cy += (float)(h->vy*dt);
