@@ -100,6 +100,8 @@ typedef struct dv_view_landmarks {
     int image_w;
     int image_h;
     uint64_t timestamp_us;
+    double preview_extra[10][2];
+    unsigned preview_mask;
 } dv_view_landmarks_t;
 
 typedef struct dv_detect_timing {
@@ -127,10 +129,23 @@ typedef struct dv_aa55_telemetry {
     double cmd_yaw_deg, cmd_pitch_deg, act_yaw_deg, act_pitch_deg;
     uint16_t cmd_red_ma, cmd_ir_ma, act_red_ma, act_ir_ma;
     bool current_valid, batt_valid;
+    bool web_dark, dark_ready, dark_fault;
+    uint32_t control_epoch;
     uint16_t vbatt_mv;
     uint8_t soc_pct;
+    uint64_t status_ts_us;
     uint32_t tx_frames, rx_status_frames, rx_batt_frames, rx_crc_errors, tx_timeouts, safety_mask;
 } dv_aa55_telemetry_t;
+
+/* Display-only provenance for the published 25-point overlay. It never
+ * feeds NIR25 geometry, laser gating or actuator packets. */
+enum dv_display_source {
+    DV_DISPLAY_MISSING = 0,
+    DV_DISPLAY_OBSERVED = 1,      /* current-frame observation, display-filtered */
+    DV_DISPLAY_SKULL_BLEND = 2,   /* observation blended with rigid 3D skull projection */
+    DV_DISPLAY_TEMPLATE = 3,      /* template/skull/preview projection, not observed */
+    DV_DISPLAY_HELD = 4           /* previous display value carried through hold */
+};
 
 typedef struct dv_status_snapshot {
     uint64_t seq;
@@ -139,8 +154,10 @@ typedef struct dv_status_snapshot {
     double sync_delta_ms;
     int track_state;                  /* enum dv_track_state */
     uint8_t target_id;                /* enum nir25_target_id */
-    bool cam0_face_ok;
+    bool cam0_face_ok;                /* current-frame mesh detection only */
     bool cam1_face_ok;
+    bool cam0_hold;                   /* display kept previous value, no new detection */
+    bool cam1_hold;
     bool cam0_used_det;
     bool cam1_used_det;
     int cam0_w;
@@ -151,10 +168,19 @@ typedef struct dv_status_snapshot {
     double pitch_deg;
     double roll_deg;
     bool head_pose_valid;
+    unsigned preview_mask[2];
+    uint32_t cam0_obs_mask;           /* current-frame raw observations present */
+    uint32_t cam1_obs_mask;
     double cam0_uv[NIR25_POINT_COUNT][2];
     double cam0_conf[NIR25_POINT_COUNT];
     double cam1_uv[NIR25_POINT_COUNT][2];
     double cam1_conf[NIR25_POINT_COUNT];
+    double cam0_obs_uv[NIR25_POINT_COUNT][2]; /* current-frame raw observation, zero when absent */
+    double cam0_obs_conf[NIR25_POINT_COUNT];
+    double cam1_obs_uv[NIR25_POINT_COUNT][2];
+    double cam1_obs_conf[NIR25_POINT_COUNT];
+    uint8_t cam0_src[NIR25_POINT_COUNT]; /* enum dv_display_source */
+    uint8_t cam1_src[NIR25_POINT_COUNT];
     nir25_frame_result_t nir25;
     int32_t gimbal_pan_mdeg;
     int32_t gimbal_tilt_mdeg;

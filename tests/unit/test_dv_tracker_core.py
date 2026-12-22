@@ -48,7 +48,7 @@ dv_tracker_t *fixture_create(const char *calib, const char *profile, bool verifi
 
 void fixture_step(dv_tracker_t *t, const double *uv, const int dims[4],
                   const uint64_t times[3], unsigned frame, unsigned occlusion,
-                  bool full_det, uint32_t missing, double stats[13],
+                  bool full_det, uint32_t missing, double stats[27],
                   uint8_t packet[GB01_FRAME_BYTES], double *display, char *profile)
 {
     dv_view_landmarks_t cams[2] = {
@@ -82,6 +82,20 @@ void fixture_step(dv_tracker_t *t, const double *uv, const int dims[4],
     stats[10] = s.nir25.safety.skull_common_count;
     stats[11] = s.cam0_face_ok;
     stats[12] = s.cam1_face_ok;
+    stats[13] = s.cam0_hold;
+    stats[14] = s.cam1_hold;
+    stats[15] = s.cam0_src[12];
+    stats[16] = s.cam1_src[12];
+    stats[17] = s.cam0_obs_mask;
+    stats[18] = s.cam1_obs_mask;
+    stats[19] = s.cam0_src[15];
+    stats[20] = s.cam1_src[15];
+    stats[21] = s.cam0_src[6];
+    stats[22] = s.cam1_src[6];
+    stats[23] = s.cam0_obs_conf[12];
+    stats[24] = s.cam1_obs_conf[12];
+    stats[25] = s.cam0_obs_uv[12][0];
+    stats[26] = s.cam1_obs_uv[12][0];
     memcpy(display, s.cam0_uv, sizeof(s.cam0_uv));
     memcpy(display + 2*NIR25_POINT_COUNT, s.cam1_uv, sizeof(s.cam1_uv));
     memcpy(profile, s.active_profile, sizeof(s.active_profile));
@@ -265,7 +279,7 @@ def step_uv(lib, handle, calibration, uv, i, *, occlusion=0, full_det=False,
     ts = 1_000_000 + 32_000*i
     dims = (ct.c_int * 4)(*calibration.dims[0], *calibration.dims[1])
     clocks = (ct.c_uint64 * 3)(*(times if times is not None else (ts, ts + 10, ts + 100)))
-    stats, packet = (ct.c_double * 13)(), PACKET()
+    stats, packet = (ct.c_double * 27)(), PACKET()
     display, profile = np.empty((2, 25, 2)), ct.create_string_buffer(256)
     lib.fixture_step(handle, uv.ctypes.data_as(ct.POINTER(ct.c_double)), dims, clocks,
                      i, occlusion, full_det, sum(1 << point for point in missing),
@@ -383,9 +397,11 @@ def test_display_jitter_and_immediate_face_loss(lib, tracker, calibration, point
         lib, handle, calibration, uv, 80, occlusion=1, times=(ts, ts + 10, ts + 100)
     )
     # Laser safety is immediate (0-frame lag) while the display holds the
-    # last smoothed cam1 overlay for up to three missing frames.
+    # last smoothed cam1 overlay for up to three missing frames. The held
+    # overlay is provenance-marked, not a current-frame detection.
     assert stats[:2] == [4, 1] and packet[20] == 2
-    assert stats[12] == 1
+    assert stats[12] == 0 and stats[14] == 1
+    assert stats[15] in (1, 2) and stats[16] == 4
     np.testing.assert_array_equal(display[1], held[1])
     ts += 48_780
     _, _, display, _ = step_uv(
@@ -475,17 +491,22 @@ def test_display_hold_grace_keeps_laser_immediate(lib, tracker, calibration, poi
         )
         ts += 48_780
     assert stats[0] == 2 and packet[20] == 1
+    assert stats[23] > 0 and stats[24] > 0
+    assert stats[25] == pytest.approx(uv[0][12][0])
+    assert stats[26] == pytest.approx(uv[1][12][0])
     held = display.copy()
 
     # First missing frame: laser and GB01 hold fail closed on frame 1 while
-    # the display keeps the last smoothed overlay and cam1_face_ok stays up.
+    # the display keeps the last smoothed overlay. cam1_face_ok is false
+    # (no current detection); cam1_hold and src=HELD mark the retained copy.
     stats, packet, display, _ = step_uv(
         lib, handle, calibration, uv, 5, occlusion=1, times=(ts, ts + 10, ts + 100)
     )
     ts += 48_780
     assert stats[0] == 4 and stats[1] == 1
     assert packet[20] == 2 and not packet[20] & 1
-    assert stats[12] == 1
+    assert stats[12] == 0 and stats[14] == 1 and stats[16] == 4
+    assert stats[23] > 0 and stats[24] == 0 and stats[26] == 0
     np.testing.assert_array_equal(display[1], held[1])
 
     # Second missing frame stays in the hold window.
@@ -493,7 +514,8 @@ def test_display_hold_grace_keeps_laser_immediate(lib, tracker, calibration, poi
         lib, handle, calibration, uv, 6, occlusion=1, times=(ts, ts + 10, ts + 100)
     )
     ts += 48_780
-    assert stats[1] == 1 and packet[20] == 2 and stats[12] == 1
+    assert stats[1] == 1 and packet[20] == 2
+    assert stats[12] == 0 and stats[14] == 1 and stats[16] == 4
     np.testing.assert_array_equal(display[1], held[1])
 
     # cam1 returns inside the window with a 6 px offset: the preserved
@@ -502,32 +524,75 @@ def test_display_hold_grace_keeps_laser_immediate(lib, tracker, calibration, poi
         lib, handle, calibration, uv + 6, 7, times=(ts, ts + 10, ts + 100)
     )
     ts += 48_780
-    assert stats[12] == 1
+    assert stats[12] == 1 and stats[14] == 0 and stats[16] in (1, 2)
+    assert stats[24] > 0 and stats[26] == pytest.approx(uv[1][12][0] + 6)
     moved = np.linalg.norm(display[1][24] - held[1][24])
     assert 0 < moved < 6, moved
     last = display.copy()
 
     # Four consecutive missing frames exceed the grace window: the display
     # clears cam1 exactly on miss == 4 and the filters reset.
-    for frame, expected in ((8, 1), (9, 1), (10, 1), (11, 0)):
+    for frame, expected_hold in ((8, 1), (9, 1), (10, 1), (11, 0)):
         stats, packet, display, _ = step_uv(
             lib, handle, calibration, uv, frame, occlusion=1,
             times=(ts, ts + 10, ts + 100),
         )
         ts += 48_780
         assert stats[1] == 1 and packet[20] == 2
-        assert stats[12] == expected, (frame, stats[12])
-        if expected:
+        assert stats[12] == 0 and stats[14] == expected_hold, (frame, stats[14])
+        if expected_hold:
             np.testing.assert_array_equal(display[1], last[1])
+            assert stats[16] == 4
         else:
             np.testing.assert_array_equal(display[1], 0)
+            assert stats[16] == 0
 
     # Reacquire after the clear reinitializes the cascade exactly.
     stats, _, display, _ = step_uv(
         lib, handle, calibration, uv, 12, times=(ts, ts + 10, ts + 100)
     )
-    assert stats[12] == 1
+    assert stats[12] == 1 and stats[14] == 0 and stats[16] in (1, 2)
     np.testing.assert_allclose(display[1][24], uv[1][24], atol=1e-10)
+
+
+def test_display_provenance_separates_observed_template_and_held(
+        lib, tracker, calibration, points, profile):
+    personal = profile.parent / "me_01" / profile.name
+    personal.parent.mkdir()
+    personal.write_bytes(profile.read_bytes())
+    handle = tracker(profile=personal)
+    xyz = (points - [0, 0, 500]) @ yaw(25).T + [0, 0, 500]
+    uv = np.stack([calibration.project(xyz, cam) for cam in range(2)])
+    missing = set(range(15, 25))  # Ears are template-filled; neck has no observation.
+    ts = 1_000_000
+    for i in range(5):
+        stats, _, display, _ = step_uv(
+            lib, handle, calibration, uv, i, missing=missing, full_det=(i == 0),
+            times=(ts, ts + 10, ts + 100),
+        )
+        ts += 48_780
+    assert stats[0] == 2 and stats[11] == 1 and stats[12] == 1
+    assert stats[13] == 0 and stats[14] == 0
+    assert stats[17] == stats[18] == (1 << 15) - 1  # Current raw observations.
+    assert stats[15] in (1, 2) and stats[16] in (1, 2)  # P12 observed / skull blend.
+    assert stats[19] == 3 and stats[20] == 3  # P15 template projection.
+    assert stats[23] > 0 and stats[24] > 0
+    assert stats[25] == pytest.approx(uv[0][12][0])
+    assert stats[26] == pytest.approx(uv[1][12][0])
+    assert np.all(display[:, 15:19] > 0)
+
+    # Single-camera dropout: cam0 remains a current observation (2D/observed),
+    # cam1 is held with HELD provenance and no current raw observation.
+    stats, _, display, _ = step_uv(
+        lib, handle, calibration, uv, 5, occlusion=1, missing=missing,
+        times=(ts, ts + 10, ts + 100),
+    )
+    assert stats[11] == 1 and stats[12] == 0
+    assert stats[13] == 0 and stats[14] == 1
+    assert stats[17] == (1 << 15) - 1 and stats[18] == 0
+    assert stats[15] == 1 and stats[16] == 4
+    assert stats[20] == 4  # The held template ear is still marked held.
+    assert stats[23] > 0 and stats[24] == 0 and stats[26] == 0
 
 
 def test_rigid_skull_3d_blend_and_projected_ears(lib, tracker, calibration, points, profile):

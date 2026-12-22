@@ -24,6 +24,8 @@ struct aa55_link {
     pthread_mutex_t mu;
     pthread_t thread;
     bool quit, armed;
+    uint64_t lease_until;
+    unsigned dark_samples;
     sample vision;
     sample reference[15], bridge;
     double bridge_uv[2][2];
@@ -93,13 +95,62 @@ void aa55_update_safety(aa55_link *l, bool cutoff, uint32_t reasons, double dist
     pthread_mutex_unlock(&l->mu);
 }
 
+/* Caller holds mu. Never let an expired browser lease re-arm on reconnection. */
+static bool dark_ready(const aa55_link *l, uint64_t now) {
+    const dv_aa55_telemetry_t *t=&l->tele;
+    return l->options.web_dark && !l->quit && !t->dark_fault && l->dark_samples>=10 &&
+           t->link_ok && now-l->status_ts<=70000 && t->current_valid &&
+           !t->act_red_ma && !t->act_ir_ma && fabs(t->act_yaw_deg)<=80 &&
+           t->act_pitch_deg>=1 && t->act_pitch_deg<=42 &&
+           l->vision.ts && now-l->vision.ts<=180000 && !l->assisted;
+}
+
+static void disarm_locked(aa55_link *l) {
+    l->tele.armed=l->armed=false;
+    l->lease_until=0;
+    l->invalidations++;
+    l->tele.control_epoch++;
+    l->manual=(aa55_manual_cmd_t){0};
+    l->manual_expire_us=0;
+}
+
+static void check_lease(aa55_link *l, uint64_t now) {
+    if(l->options.web_dark && l->armed && (now>=l->lease_until || !dark_ready(l,now)))
+        disarm_locked(l);
+}
+
+bool aa55_web_control(void *ctx, const char *action, uint32_t epoch) {
+    aa55_link *l=ctx;
+    if(!l || !action) return false;
+    pthread_mutex_lock(&l->mu);
+    uint64_t now=mono();
+    check_lease(l,now);
+    bool ok=false;
+    if(!strcmp(action,"stop")) {
+        disarm_locked(l);
+        ok=true;
+    } else if(epoch==l->tele.control_epoch && dark_ready(l,now)) {
+        if(!strcmp(action,"start") && !l->armed) {
+            l->tele.armed=l->armed=true;
+            l->invalidations++;
+            l->tele.control_epoch++;
+            ok=true;
+        } else if(!strcmp(action,"keep") && l->armed) ok=true;
+        if(ok) l->lease_until=now+750000;
+    }
+    pthread_mutex_unlock(&l->mu);
+    return ok;
+}
+
 void aa55_get_telemetry(const aa55_link *l, dv_aa55_telemetry_t *out) {
     if (!out) return;
     if (!l) { *out=(dv_aa55_telemetry_t){0}; return; }
     pthread_mutex_t *mu=(pthread_mutex_t *)&l->mu;
     pthread_mutex_lock(mu);
     *out=l->tele;
+    out->status_ts_us=l->status_ts;
     uint64_t now=mono();
+    out->dark_ready=dark_ready(l,now);
     if (now-l->status_ts>70000) out->link_ok=false;
     if (!out->link_ok) {
         out->safety_mask|=LOCK_LINK;
@@ -118,6 +169,14 @@ static uint16_t get16(const uint8_t *p) {
     return (uint16_t)(p[0] | (p[1]<<8));
 }
 
+/* Automatic follow on the updated STM32. Feedback includes travel beyond command limits. */
+#define FOLLOW_YAW_DEG 80.0
+#define FEEDBACK_YAW_DEG 90.0
+static double follow_yaw(double y) {
+    return y > FOLLOW_YAW_DEG ? FOLLOW_YAW_DEG :
+           y < -FOLLOW_YAW_DEG ? -FOLLOW_YAW_DEG : y;
+}
+
 /* Called under mu. Never reuse a safety approval with another camera pair.
  * Keep the original, independent dark-motion gate for v1.1 and v1.2. */
 static bool send_locked(aa55_link *l, const double a[2], bool motor, uint64_t vision_ts) {
@@ -130,7 +189,7 @@ static bool send_locked(aa55_link *l, const double a[2], bool motor, uint64_t vi
     if (!motor || !vision_ts || vision_ts!=l->safe_ts || now-vision_ts>80000)
         mask|=LOCK_TARGET;
     if (!o.v12 || (!o.red_ma && !o.ir_ma && !o.auto_dist_lut)) mask|=LOCK_DISABLED;
-    int16_t yaw=(int16_t)lround(a[0]*10), pitch=(int16_t)lround(a[1]*10);
+    int16_t yaw=(int16_t)lround(follow_yaw(a[0])*10), pitch=(int16_t)lround(a[1]*10);
     if (mask || fabs(yaw/10.-t->act_yaw_deg)>=.5 || fabs(pitch/10.-t->act_pitch_deg)>=.5)
         l->settled=0;
     else if (l->settled<10) ++l->settled;
@@ -139,7 +198,7 @@ static bool send_locked(aa55_link *l, const double a[2], bool motor, uint64_t vi
     int red=0, ir=0;
     uint8_t ctl=motor ? START : 0;
     if (motor && o.v12) ctl|=IMA;
-    if (!mask) {
+    if (!mask && !o.web_dark) {
         int lut=aa55_distance_to_ma(l->dist);
         red=o.auto_dist_lut ? lut : o.red_ma;
         ir=o.auto_dist_lut ? lut : o.ir_ma;
@@ -191,6 +250,7 @@ static bool send_locked(aa55_link *l, const double a[2], bool motor, uint64_t vi
 void aa55_set_manual(aa55_link *l, const aa55_manual_cmd_t *cmd) {
     if (!l) return;
     pthread_mutex_lock(&l->mu);
+    if (l->options.web_dark) { pthread_mutex_unlock(&l->mu); return; }
     if (!cmd || !cmd->active) {
         memset(&l->manual, 0, sizeof(l->manual));
         l->manual_expire_us = 0;
@@ -206,6 +266,10 @@ void aa55_set_manual(aa55_link *l, const aa55_manual_cmd_t *cmd) {
         if (m.red_ma > RED_MAX_MA) m.red_ma = RED_MAX_MA;
         if (m.ir_ma < 0) m.ir_ma = 0;
         if (m.ir_ma > IR_MAX_MA) m.ir_ma = IR_MAX_MA;
+        if(l->options.yaw_only) {
+            /* Manual override can only stop in the dark debug mode. */
+            m=(aa55_manual_cmd_t){.active=true};
+        }
         l->manual = m;
         /* 2.5s browser heartbeat watchdog: auto-disarms & cuts light if UI disconnects. */
         l->manual_expire_us = mono() + UINT64_C(2500000);
@@ -267,6 +331,10 @@ static bool send_manual_locked(aa55_link *l) {
 static bool stop_frame(aa55_link *l,const double a[2]) {
     pthread_mutex_lock(&l->mu);
     l->tele.link_ok=false;
+    if(l->options.web_dark) {
+        l->dark_samples=0;
+        if(l->armed) disarm_locked(l);
+    }
     bool ok=send_locked(l,a,false,0);
     pthread_mutex_unlock(&l->mu);
     return ok;
@@ -308,8 +376,14 @@ static int receive(aa55_link *l,sample *out) {
                     t->current_valid=buf[3]==8;
                     t->act_red_ma=t->current_valid ? get16(buf+8) : 0;
                     t->act_ir_ma=t->current_valid ? get16(buf+10) : 0;
+                    if(l->options.web_dark) {
+                        if(t->act_red_ma || t->act_ir_ma) t->dark_fault=true;
+                        if(!t->current_valid || t->dark_fault || fabs(y)>80 || p<1 || p>42)
+                            l->dark_samples=0;
+                        else if(l->dark_samples<10) l->dark_samples++;
+                    }
                     bool manual_ok = l->manual.active && mono() < l->manual_expire_us;
-                    double y_lim = 60.0;
+                    double y_lim = FEEDBACK_YAW_DEG;
                     double p_lim = 65.0;
                     (void)manual_ok;
                     if (fabs(y) > y_lim || fabs(p) > p_lim) result = -1;
@@ -366,18 +440,23 @@ static void *pump(void *arg) {
     unsigned count=0,clean=0,epoch=0,tx=0,rx=0,on=0;
     unsigned run=0,longest=0;
     int blocked[2]={0};
-    const double lim_min[2]={-30.0, 1.0};
-    const double lim_max[2]={ 30.0, 42.0};
-    const double limits[2]={35,45};
+    const double lim_min[2]={-FOLLOW_YAW_DEG, 1.0};
+    const double lim_max[2]={ FOLLOW_YAW_DEG, 42.0};
+    const double limits[2]={FOLLOW_YAW_DEG,45};
     double cmd[2]={0},speed[2]={0},locked_tgt[2]={0};
     bool moving[2]={false,false};
     uint64_t settle_until[2]={0,0};
     unsigned wake_cnt[2]={0,0};
     uint64_t tick=0;
+    const int axes=l->options.yaw_only ? 1 : 2;
     bool active=false;
     for(;;) {
         pthread_mutex_lock(&l->mu);
+        check_lease(l,mono());
+        bool armed=l->armed;
         sample v=l->vision;
+        /* Only project the motor input. Preserve both axes in vision telemetry. */
+        if(l->options.yaw_only) v.angle[1]=0;
         bool assisted=l->assisted;
         bool quit=l->quit;
         unsigned reset=l->invalidations;
@@ -386,7 +465,7 @@ static void *pump(void *arg) {
         uint64_t now=mono();
         double dt=(now-tick)*1e-6;
         tick=now;
-        bool ok=l->armed && count>=3 && now-last.ts<=100000 && dt<.07 &&
+        bool ok=armed && count>=3 && now-last.ts<=100000 && dt<.07 &&
                 v.ts && now>=v.ts && now-v.ts<=240000 && epoch==reset;
         epoch=reset;
         sample capture={0};
@@ -396,7 +475,7 @@ static void *pump(void *arg) {
         (void)assisted;
         /* Re-arming from measured position while the requested direction is
            still outward creates repeated start/stop pulses at a hard limit. */
-        if(ok) for(int i=0;i<2;i++) {
+        if(ok) for(int i=0;i<axes;i++) {
             double error=capture.angle[i]+l->sign[i]*v.angle[i]-last.angle[i];
             if(blocked[i] && (fabs(last.angle[i])<limits[i]-1. ||
                               error*blocked[i]<-.35)) blocked[i]=0;
@@ -410,9 +489,9 @@ static void *pump(void *arg) {
             if(ok) {prev=v; if(clean<3) clean++;}
         }
         if(!ok) {clean=0;prev=(sample){0};}
-        bool enable=ok && clean>=1;
+        bool enable=ok && clean>=(l->options.web_dark ? 3u : 1u);
         if(enable && active) {
-            for(int i=0;i<2;i++) {
+            for(int i=0;i<axes;i++) {
                 if(!moving[i]) {
                     /* Settled / Holding: freeze cmd. Only evaluate fresh stationary vision after settle_until. */
                     speed[i]=0;
@@ -455,17 +534,21 @@ static void *pump(void *arg) {
                         double desired=clip(rem/dt, fmin(limit, sqrt(2*acc*fabs(rem))));
                         speed[i]+=clip(desired-speed[i], dt*acc);
                         cmd[i]+=speed[i]*dt;
+                        if(i==0 && isfinite(cmd[i]) && fabs(cmd[i])>FOLLOW_YAW_DEG) {
+                            cmd[i]=follow_yaw(cmd[i]);
+                            speed[i]=0;
+                        }
                         if(fabs(cmd[i])>limits[i]) blocked[i]=cmd[i]>0?1:-1;
                         if(!isfinite(cmd[i]) || blocked[i] ||
                            fabs(cmd[i]-last.angle[i])>12) enable=false;
                     }
                 }
             }
-        } else if(!enable && active && l->armed && count>=3 && (moving[0]||moving[1]) &&
+        } else if(!enable && active && armed && !l->options.web_dark && count>=3 && (moving[0]||moving[1]) &&
                   !blocked[0] && !blocked[1]) {
             /* Keep finishing the latched move smoothly even if moving camera drops 1-2 frames. */
             enable=true;
-            for(int i=0;i<2;i++) {
+            for(int i=0;i<axes;i++) {
                 if(moving[i]) {
                     double rem=locked_tgt[i]-cmd[i];
                     if(fabs(rem)<0.25 && fabs(speed[i])<2.5) {
@@ -478,6 +561,10 @@ static void *pump(void *arg) {
                         double desired=clip(rem/dt, fmin(limit, sqrt(2*acc*fabs(rem))));
                         speed[i]+=clip(desired-speed[i], dt*acc);
                         cmd[i]+=speed[i]*dt;
+                        if(i==0 && isfinite(cmd[i]) && fabs(cmd[i])>FOLLOW_YAW_DEG) {
+                            cmd[i]=follow_yaw(cmd[i]);
+                            speed[i]=0;
+                        }
                         if(fabs(cmd[i])>limits[i] || fabs(cmd[i]-last.angle[i])>12) enable=false;
                     }
                 } else {
@@ -500,6 +587,7 @@ static void *pump(void *arg) {
             memset(history,0,sizeof(history));
         }
         pthread_mutex_lock(&l->mu);
+        check_lease(l,mono());
         l->queued=l->used;
         bool manual_live = !l->quit && l->manual.active && mono() < l->manual_expire_us;
         if (l->manual.active && !manual_live) {
@@ -512,8 +600,12 @@ static void *pump(void *arg) {
             enable = l->manual.motor_on;
             sent = send_manual_locked(l);
         } else {
-            if (l->quit || reset!=l->invalidations || mono()-l->status_ts>70000) enable=false;
+            if(l->options.web_dark && enable && (cmd[1]<1 || cmd[1]>42 || fabs(cmd[0])>80))
+                disarm_locked(l);
+            if (!l->armed || l->quit || reset!=l->invalidations || mono()-l->status_ts>70000) enable=false;
             active=enable;
+            /* AA55 has one shared START bit. Pitch must be disabled on STM32. */
+            if(l->options.yaw_only) cmd[1]=last.angle[1];
             sent=send_locked(l,cmd,enable,v.ts);
         }
         pthread_mutex_unlock(&l->mu);
@@ -521,7 +613,7 @@ static void *pump(void *arg) {
         tx++; on+=enable;
         run=enable?run+1:0;
         if(run>longest) longest=run;
-        if(reply(l,&last,now+60000)) {
+        if(reply(l,&last,now+(l->options.web_dark ? 24000 : 60000))) {
             history[rx++%12]=last;
             if(count<3) count++;
         } else {
@@ -558,6 +650,10 @@ aa55_link *aa55_start(const char *path,const char *signs) {
 }
 
 aa55_link *aa55_start_configured(const char *path,const char *signs,aa55_options options) {
+    if (options.web_dark && (!signs || !options.v12 || options.yaw_only || options.red_ma ||
+        options.ir_ma || options.red_ind || options.auto_dist_lut)) return NULL;
+    if (options.yaw_only && (!options.v12 || !signs || options.red_ma || options.ir_ma ||
+                             options.red_ind || options.auto_dist_lut)) return NULL;
     if (!path || options.red_ma<0 || options.ir_ma<0 ||
         ((options.red_ma || options.ir_ma || options.red_ind || options.auto_dist_lut) &&
          (!options.v12 || !signs)) ||
@@ -592,11 +688,13 @@ aa55_link *aa55_start_configured(const char *path,const char *signs,aa55_options
     l->fd=fd;
     l->options=options;
     l->tele.enabled=true;
-    l->tele.armed=signs!=NULL;
+    l->tele.web_dark=options.web_dark;
+    l->tele.control_epoch=(uint32_t)mono();
+    l->tele.armed=signs!=NULL && !options.web_dark;
     l->tele.v12_ima_mode=options.v12;
     l->inhibit=LOCK_CUTOFF;
     if(signs) {
-        l->armed=true;
+        l->armed=l->tele.armed;
         for(int i=0;i<2;i++) l->sign[i]=signs[i]=='+'?1:-1;
     }
     if(pthread_mutex_init(&l->mu,NULL)) {free(l);goto fail;}
@@ -789,6 +887,7 @@ void aa55_observe(aa55_link *l,const dv_status_snapshot_t *s,
             }
         }
     }
+    if(l->options.web_dark && (!timely || !prior_gate || assisted)) v.ts=0;
     if(!v.ts) l->bridge.ts=0;
     pthread_mutex_lock(&l->mu);
     if(!v.ts) l->invalidations++;
@@ -797,6 +896,7 @@ void aa55_observe(aa55_link *l,const dv_status_snapshot_t *s,
     if (!l->safe_ts) l->settled=0;
     l->vision=v;
     l->assisted=assisted;
+    if(l->options.web_dark && l->armed && !v.ts) disarm_locked(l);
     pthread_mutex_unlock(&l->mu);
     if(s && getenv("DV_PROFILE_FRAMES")) {
         unsigned mask=0;

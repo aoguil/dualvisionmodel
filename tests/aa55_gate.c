@@ -28,6 +28,11 @@ static void paired_filter(void) {
 }
 
 int main(void) {
+    for (int sign=-1; sign<=1; sign+=2) {
+        assert(follow_yaw(sign*79.9)==sign*79.9);
+        assert(follow_yaw(sign*80.1)==sign*80.0);
+        assert(follow_yaw(sign*90.0)==sign*80.0);
+    }
     paired_filter();
     {
         nir25_calibration_t c={.R={1,0,0,0,1,0,0,0,1},.w1=960,.h1=540};

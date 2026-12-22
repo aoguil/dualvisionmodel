@@ -187,6 +187,8 @@ struct dv_http_server {
     uint64_t trial_latest_pair_seq;
     dv_trial_rec_t trial_rec;
     dv_trial_snap_t trial_snap;
+    dv_follow_control_fn follow_control;
+    void *follow_ctx;
     dv_aa55_manual_fn aa55_manual_cb;
     void *aa55_manual_ctx;
 };
@@ -360,6 +362,10 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
         ",\"target_id\":%u"
         ",\"cam0_face_ok\":%s"
         ",\"cam1_face_ok\":%s"
+        ",\"cam0_hold\":%s"
+        ",\"cam1_hold\":%s"
+        ",\"cam0_obs_mask\":%u"
+        ",\"cam1_obs_mask\":%u"
         ",\"cam0_used_det\":%s"
         ",\"cam1_used_det\":%s"
         ",\"cam0_size\":[%d,%d]"
@@ -368,6 +374,10 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
         (unsigned)s->target_id,
         dv_bool_str(s->cam0_face_ok),
         dv_bool_str(s->cam1_face_ok),
+        dv_bool_str(s->cam0_hold),
+        dv_bool_str(s->cam1_hold),
+        (unsigned)s->cam0_obs_mask,
+        (unsigned)s->cam1_obs_mask,
         dv_bool_str(s->cam0_used_det),
         dv_bool_str(s->cam1_used_det),
         s->cam0_w, s->cam0_h,
@@ -382,6 +392,7 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
     dv_sb_append_double(sb, s->roll_deg);
     dv_sb_append_str(sb, "}");
 
+    dv_sb_append_fmt(sb, ",\"preview_mask\":[%u,%u]", s->preview_mask[0], s->preview_mask[1]);
     dv_sb_append_str(sb, ",\"cam0_uv\":[");
     for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
         if (i) dv_sb_append_str(sb, ",");
@@ -409,6 +420,44 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
     for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
         if (i) dv_sb_append_str(sb, ",");
         dv_sb_append_double(sb, s->cam1_conf[i]);
+    }
+    dv_sb_append_str(sb, "],\"cam0_src\":[");
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        dv_sb_append_fmt(sb, "%u", (unsigned)s->cam0_src[i]);
+    }
+    dv_sb_append_str(sb, "],\"cam1_src\":[");
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        dv_sb_append_fmt(sb, "%u", (unsigned)s->cam1_src[i]);
+    }
+    dv_sb_append_str(sb, "],\"cam0_obs_uv\":[");
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        dv_sb_append_str(sb, "[");
+        dv_sb_append_double(sb, s->cam0_obs_uv[i][0]);
+        dv_sb_append_str(sb, ",");
+        dv_sb_append_double(sb, s->cam0_obs_uv[i][1]);
+        dv_sb_append_str(sb, "]");
+    }
+    dv_sb_append_str(sb, "],\"cam0_obs_conf\":[");
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        dv_sb_append_double(sb, s->cam0_obs_conf[i]);
+    }
+    dv_sb_append_str(sb, "],\"cam1_obs_uv\":[");
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        dv_sb_append_str(sb, "[");
+        dv_sb_append_double(sb, s->cam1_obs_uv[i][0]);
+        dv_sb_append_str(sb, ",");
+        dv_sb_append_double(sb, s->cam1_obs_uv[i][1]);
+        dv_sb_append_str(sb, "]");
+    }
+    dv_sb_append_str(sb, "],\"cam1_obs_conf\":[");
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        dv_sb_append_double(sb, s->cam1_obs_conf[i]);
     }
 
     dv_sb_append_str(sb, "],\"points_3d\":[");
@@ -460,16 +509,18 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
     const dv_aa55_telemetry_t *u = &s->aa55;
     dv_sb_append_fmt(sb,
         ",\"aa55\":{\"enabled\":%s,\"link_ok\":%s,\"armed\":%s,\"motor_on\":%s,"
+        "\"web_dark\":%s,\"dark_ready\":%s,\"dark_fault\":%s,\"control_epoch\":%" PRIu32 ","
         "\"v12_ima_mode\":%s,\"last_ctl\":%u,\"cmd_yaw_deg\":%.1f,\"cmd_pitch_deg\":%.1f,"
         "\"act_yaw_deg\":%.1f,\"act_pitch_deg\":%.1f,\"cmd_red_ma\":%u,\"cmd_ir_ma\":%u,"
         "\"act_red_ma\":%u,\"act_ir_ma\":%u,\"current_valid\":%s,\"batt_valid\":%s,\"vbatt_mv\":%u,\"soc_pct\":%u,"
-        "\"tx_frames\":%" PRIu32 ",\"rx_status_frames\":%" PRIu32 ",\"rx_batt_frames\":%" PRIu32
+        "\"status_ts_us\":%" PRIu64 ",\"tx_frames\":%" PRIu32 ",\"rx_status_frames\":%" PRIu32 ",\"rx_batt_frames\":%" PRIu32
         ",\"rx_crc_errors\":%" PRIu32 ",\"tx_timeouts\":%" PRIu32 ",\"safety_mask\":%" PRIu32 "}",
         dv_bool_str(u->enabled), dv_bool_str(u->link_ok), dv_bool_str(u->armed),
-        dv_bool_str(u->motor_on), dv_bool_str(u->v12_ima_mode), u->last_ctl,
+        dv_bool_str(u->motor_on), dv_bool_str(u->web_dark), dv_bool_str(u->dark_ready),
+        dv_bool_str(u->dark_fault), u->control_epoch, dv_bool_str(u->v12_ima_mode), u->last_ctl,
         u->cmd_yaw_deg, u->cmd_pitch_deg, u->act_yaw_deg, u->act_pitch_deg,
         u->cmd_red_ma, u->cmd_ir_ma, u->act_red_ma, u->act_ir_ma, dv_bool_str(u->current_valid), dv_bool_str(u->batt_valid),
-        u->vbatt_mv, u->soc_pct, u->tx_frames, u->rx_status_frames, u->rx_batt_frames,
+        u->vbatt_mv, u->soc_pct, u->status_ts_us, u->tx_frames, u->rx_status_frames, u->rx_batt_frames,
         u->rx_crc_errors, u->tx_timeouts, u->safety_mask);
 
     dv_sb_append_fmt(sb, ",\"profile\":{\"active\":%s,\"name\":",
@@ -1361,7 +1412,7 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
         size_t hdr_len = 0;
         bool parsed_hdr = false;
         bool hdr_conn_close = false;
-        bool hdr_conn_ka = false;
+        bool hdr_conn_ka = false, follow_header = false;
 
         int idle_timeout_ms = (reqs_served == 0) ? DV_HTTP_IO_TIMEOUT_MS : DV_HTTP_KEEPALIVE_IDLE_MS;
         int poll_slice_ms = (reqs_served == 0) ? 100 : 25;
@@ -1379,6 +1430,8 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                         if (!eol || eol > hdr_end) {
                             break;
                         }
+                        if ((size_t)(eol-line)==strlen("X-DV-Follow: 1") && dv_ci_prefix(line,"X-DV-Follow: 1"))
+                            follow_header=true;
                         if (dv_ci_prefix(line, "content-length:")) {
                             const char *v = line + strlen("content-length:");
                             while (v < eol && (*v == ' ' || *v == '\t')) {
@@ -1562,6 +1615,22 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                 send_rc = dv_send_response(srv, cfd,200, "OK", "application/json", NULL,
                                            resp, (size_t)rn, 0, use_ka);
             }
+        } else if (!strcmp(method,"POST") && !strcmp(raw_path,"/api/aa55/follow")) {
+            /* Custom header excluded from CORS preflight. Allow plain stop beacons. */
+            const char *body=req+hdr_len;
+            bool stop=content_len==4 && !memcmp(body,"stop",4);
+            char action[6]={0}, extra;
+            uint32_t epoch=0;
+            bool valid=stop || (follow_header && content_len<=16 && strlen(body)==content_len &&
+                sscanf(body,"%5[a-z]:%10" SCNu32 "%c",action,&epoch,&extra)==2 &&
+                (!strcmp(action,"start") || !strcmp(action,"keep")));
+            pthread_mutex_lock(srv->mu);
+            bool ok=valid && (srv->follow_control ?
+                srv->follow_control(srv->follow_ctx,stop?"stop":action,epoch) : stop);
+            pthread_mutex_unlock(srv->mu);
+            const char *reply=ok?"{\"ok\":true}":"{\"ok\":false}";
+            send_rc=dv_send_response(srv,cfd,ok?200:409,ok?"OK":"Conflict","application/json",
+                                     NULL,reply,strlen(reply),0,use_ka);
         } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/aa55/manual") == 0) {
             const char *body = req + hdr_len;
             dv_aa55_manual_req_t mreq;
@@ -2909,6 +2978,13 @@ void dv_http_trial_on_idle(dv_http_server_t *srv, uint64_t now_us) {
         }
         pthread_mutex_unlock(&srv->trial_mu);
     }
+}
+
+void dv_http_set_follow_control(dv_http_server_t *srv, dv_follow_control_fn cb, void *ctx) {
+    pthread_mutex_lock(srv->mu);
+    srv->follow_control=cb;
+    srv->follow_ctx=ctx;
+    pthread_mutex_unlock(srv->mu);
 }
 
 void dv_http_set_aa55_manual(dv_http_server_t *srv, dv_aa55_manual_fn cb, void *user_ctx) {

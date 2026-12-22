@@ -13,6 +13,9 @@ extern "C" {
 
 typedef struct dv_http_server dv_http_server_t;
 
+typedef bool (*dv_follow_control_fn)(void *, const char *, uint32_t);
+void dv_http_set_follow_control(dv_http_server_t *, dv_follow_control_fn, void *);
+
 typedef void (*dv_target_change_fn)(uint8_t target_id, void *user_ctx);
 
 typedef struct dv_aa55_manual_req {

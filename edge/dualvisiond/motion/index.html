@@ -39,6 +39,14 @@ figcaption b{font-size:13px;letter-spacing:.06em}
 #recorder{margin:14px 0;min-width:0}
 #recorder:empty{display:none}
 .hint{margin-top:12px}
+#cases{margin:14px 0}
+.case-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:12px;margin:14px 0}
+.case-grid details{background:#0c1420;border:1px solid var(--line);border-radius:10px;padding:12px}
+.case-grid summary{cursor:pointer;font-weight:600}
+.case-grid b,#off-count{color:var(--mint)}
+.case-grid p{margin-top:8px;color:#c4d2e3}
+.case-grid small{display:block;margin-top:6px;font-weight:400}
+#off-log{white-space:pre-wrap;max-height:175px;overflow:auto;line-height:2;color:#ccd9e9;font-size:13px;border-top:1px solid var(--line);margin-top:8px}
 @media(max-width:760px){
 .pair,.plots{grid-template-columns:1fr;gap:10px}
 .quality{grid-template-columns:repeat(3,1fr);row-gap:12px}
@@ -69,8 +77,33 @@ figcaption b{font-size:13px;letter-spacing:.06em}
   <div><small>同步差 · ms</small><strong id="skew">—</strong></div>
   <div><small>帧率 · FPS</small><strong id="fps">—</strong></div>
   <div><small>头姿状态</small><strong id="pose">—</strong></div>
-  <div><small>STM32 目标角 (CMD)</small><strong id="stm-cmd">—</strong></div>
-  <div><small>STM32 实际角 (ACT)</small><strong id="stm-act">—</strong></div>
+</section>
+<section class="panel" aria-label="云台偏航">
+  <div class="row"><h2>云台 Yaw · 自动跟随 ±80°</h2><small id="yaw-margin">等待回读</small></div>
+  <canvas id="yaw-scale" style="width:100%;height:66px;display:block" aria-label="云台回读范围负90至正90度"></canvas>
+  <div style="display:flex;flex-wrap:wrap;gap:10px 36px;font-variant-numeric:tabular-nums">
+  <div><small style="color:#ffba72">▼ STM32 目标角 (CMD)</small><strong id="stm-cmd">—</strong></div>
+  <div><small style="color:var(--mint)">● STM32 实际角 (ACT)</small><strong id="stm-act">—</strong></div>
+  </div>
+</section>
+<section class="panel" id="cases" aria-label="失能案例合集">
+  <div class="row"><h2>失能案例合集</h2><small>3 号板 · 2026-12-16 · 展开查看记录</small></div>
+  <div class="case-grid">
+    <details><summary><b>OFF-01</b>　侧脸低头时周期性回退
+      <small>反复出现 · Yaw 回退约 10°，重新使能后追回</small></summary>
+      <p>CAM1 鼻部接近下沿，手部遮挡鼻口。双路均检出人脸 173 / 180 次，未稳定锁定。</p>
+      <p>OFF　48.5° → 38.9°　｜　ON　39.0° → 49.3°</p>
+      <small>从帧 99935 附近开始，采样 9.83 秒。失能触发条件和回退原因尚待确认。</small>
+    </details>
+    <details><summary><b>OFF-02</b>　单路检出时短暂失能
+      <small>待复现 · 15 次失能中，9 次开始时仅 CAM0 检出</small></summary>
+      <p>这 9 次中有 8 次仅采到一个 OFF 样本。另 6 次开始时双路均检出，未观察到约 10° 的周期性回退。</p>
+      <small>帧 104009–104453，采样 17.52 秒。串口无超时或校验错误，单路检出与失能的因果关系待确认。</small>
+    </details>
+  </div>
+  <div class="row"><strong id="off-count">本页捕获 0 次失能</strong><small>最近 30 次 · 新事件在前 · 刷新清空</small></div>
+  <div id="off-log">等待电机指令从 ON 切换至 OFF</div>
+  <p class="hint">记录首次 OFF 的帧号、人脸检出与追踪状态，以及失能期间的实测 Yaw。按网页采样估算时长，短事件可能漏采。OFF 表示主机撤销使能指令，不能直接判定电机扭矩或抖动原因。</p>
 </section>
 <div id="recorder"></div>
 <section class="panel">
@@ -90,7 +123,7 @@ figcaption b{font-size:13px;letter-spacing:.06em}
   const canvas0 = $('cam0'), canvas1 = $('cam1');
   const rec = window.MotionRecorder.mount(document.getElementById("recorder"),[canvas0,canvas1]);
   const axes = [
-    ['x','X 位置','#68dbff'], ['yaw','偏航 Yaw','#ffba72'],
+    ['x','X 位置','#68dbff'], ['yaw','头部 Yaw','#ffba72'],
     ['y','Y 位置','#62e5bf'], ['pitch','俯仰 Pitch','#bb9aff'],
     ['z','Z 位置','#829fff'], ['roll','横滚 Roll','#ff92ae']
   ];
@@ -144,6 +177,32 @@ figcaption b{font-size:13px;letter-spacing:.06em}
     }
   }
 
+  function yawScale(a) {
+    const c=$('yaw-scale'), w=c.clientWidth, d=window.devicePixelRatio || 1;
+    if(c.width!==Math.round(w*d) || c.height!==Math.round(66*d)) {
+      c.width=Math.round(w*d); c.height=Math.round(66*d);
+    }
+    const g=c.getContext('2d'), x=v=>16+(w-32)*(90+Math.max(-90,Math.min(90,v)))/180;
+    g.setTransform(d,0,0,d,0,0); g.clearRect(0,0,w,66);
+    g.fillStyle='#673e3d'; g.fillRect(16,24,w-32,6);
+    g.fillStyle='#285b58'; g.fillRect(x(-80),24,x(80)-x(-80),6);
+    g.font='12px monospace'; g.textAlign='center';
+    for(const v of [-80,-40,0,40,80]) {
+      g.fillStyle='#afc3d8'; g.fillRect(x(v),20,1,15);
+      g.fillText((v>0?'+':'')+v+'°',x(v),53);
+    }
+    const y=a.act_yaw_deg, cmd=a.cmd_yaw_deg, label=$('yaw-margin');
+    if(!a.link_ok || !finite(y)) { label.textContent='无有效回读'; return; }
+    const margin=80-Math.abs(y);
+    label.textContent=(margin<0?'超出跟随范围 ':'距最近限位 ')+Math.abs(margin).toFixed(1)+'°';
+    g.fillStyle=margin<0?'#ff8174':'#62e5bf';
+    g.beginPath(); g.arc(x(y),27,6,0,Math.PI*2); g.fill();
+    if(finite(cmd)) {
+      g.fillStyle='#ffba72'; g.beginPath(); g.moveTo(x(cmd),19);
+      g.lineTo(x(cmd)-6,8); g.lineTo(x(cmd)+6,8); g.fill();
+    }
+  }
+
   function draw(i) {
     const {canvas,image,seq} = views[i], g = canvas.getContext('2d');
     const w = canvas.width, h = canvas.height;
@@ -178,12 +237,40 @@ figcaption b{font-size:13px;letter-spacing:.06em}
     const v = views[i];
     v.image?.close?.(); v.image = null; draw(i);
   }
+  let previousMotor=null, pendingOff=null, offCount=0;
+  const events=[];
+  function listEvents() {
+    $('off-count').textContent='本页捕获 '+offCount+' 次失能';
+    $('off-log').textContent=events.map(e=>e.label+' · Yaw '+fmt(e.first)+'° → '+fmt(e.last)+'° · '+e.end).join('\n');
+  }
+  function breakEvents() {
+    previousMotor=null;
+    if(pendingOff) { pendingOff.end='采样中断'; pendingOff=null; listEvents(); }
+  }
+  function observeMotor(s,a) {
+    const t=s.timestamp_us/1000;
+    if(typeof a.motor_on!=='boolean' || !finite(t)) { breakEvents(); return; }
+    if(previousMotor && (t<=previousMotor.t || t-previousMotor.t>250)) breakEvents();
+    if(previousMotor?.on && !a.motor_on) {
+      const faces=s.cam0_face_ok ? (s.cam1_face_ok?'双路':'仅 CAM0') : (s.cam1_face_ok?'仅 CAM1':'均未检出');
+      pendingOff={t,first:a.act_yaw_deg,label:'#'+(++offCount)+' · 帧 '+s.seq+' · '+faces+' · '+s.track_state};
+      events.unshift(pendingOff);
+      if(events.length>30) events.pop();
+    }
+    if(pendingOff) {
+      if(!a.motor_on) pendingOff.last=a.act_yaw_deg;
+      pendingOff.end=Math.round(t-pendingOff.t)+' ms · '+(a.motor_on?'已恢复':'失能中');
+      if(a.motor_on) pendingOff=null;
+      listEvents();
+    }
+    previousMotor={on:a.motor_on,t};
+  }
   function accept(s) {
     if (!finite(s.seq) || s.seq===lastSeq) return;
     const m = window.MotionMetrics.sample(s);
     if ((lastSeq!==null && s.seq<lastSeq) ||
         (history.length && finite(m.t) && m.t<history[history.length-1].t)) {
-      states.clear(); history.length = 0; release(0); release(1);
+      breakEvents(); states.clear(); history.length = 0; release(0); release(1);
       views.forEach(v => { v.seq = null; });
     }
     lastSeq = s.seq; lastUpdate = Date.now();
@@ -194,7 +281,8 @@ figcaption b{font-size:13px;letter-spacing:.06em}
       while (history.length>600 || history[0].t<m.t-15000) history.shift();
     }
     live('实时',true); $('frame').textContent = '帧 '+s.seq;
-    const a = s.aa55 || {};
+    const a = s.aa55?.link_ok ? s.aa55 : {};
+    observeMotor(s,a); yawScale(a);
     $('stm-cmd').textContent = finite(a.cmd_yaw_deg) && finite(a.cmd_pitch_deg)
       ? 'Y '+(a.cmd_yaw_deg>=0?'+':'')+a.cmd_yaw_deg.toFixed(1)+'° / P '+(a.cmd_pitch_deg>=0?'+':'')+a.cmd_pitch_deg.toFixed(1)+'°'
       : '—';
@@ -245,7 +333,7 @@ figcaption b{font-size:13px;letter-spacing:.06em}
     }
   }
   $('pause').onclick = () => {
-    paused = !paused; epoch++;
+    breakEvents(); paused = !paused; epoch++;
     $('pause').textContent = paused ? '继续采集' : '暂停采集';
     $('pause').setAttribute('aria-pressed',String(paused));
     live(paused ? '已暂停' : '连接中');
@@ -254,7 +342,7 @@ figcaption b{font-size:13px;letter-spacing:.06em}
     if (paused) return;
     const now = Date.now();
     if (lastUpdate && now-lastUpdate>2000) {
-      live('状态已过期'); values({}); states.clear(); lastUpdate = 0;
+      breakEvents(); yawScale({}); live('状态已过期'); values({}); states.clear(); lastUpdate = 0;
       $('stm-cmd').textContent = '—'; $('stm-act').textContent = '—';
       $('summary').textContent = ''; history.length = 0; plot();
       draw(0); draw(1);

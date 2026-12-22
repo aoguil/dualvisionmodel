@@ -20,6 +20,7 @@
 #endif
 
 #include "detector_ops.h"
+#include "ear_neck_preview.h"
 #include "aa55_follow.h"
 #include "follow_filter.h"
 #include "dv_types.h"
@@ -272,6 +273,8 @@ static void dv_fill_mock_snapshot(dv_status_snapshot_t *snap,
     snap->target_id = target_id;
     snap->cam0_face_ok = lm0->face_ok;
     snap->cam1_face_ok = lm1->face_ok;
+    snap->cam0_obs_mask = (UINT32_C(1) << NIR25_POINT_COUNT) - 1;
+    snap->cam1_obs_mask = (UINT32_C(1) << NIR25_POINT_COUNT) - 1;
     snap->cam0_used_det = lm0->used_full_detector;
     snap->cam1_used_det = lm1->used_full_detector;
     snap->cam0_w = lm0->image_w;
@@ -287,9 +290,17 @@ static void dv_fill_mock_snapshot(dv_status_snapshot_t *snap,
         snap->cam0_uv[i][0] = lm0->pts25_uv[i][0];
         snap->cam0_uv[i][1] = lm0->pts25_uv[i][1];
         snap->cam0_conf[i] = lm0->pts25_conf[i];
+        snap->cam0_obs_uv[i][0] = snap->cam0_uv[i][0];
+        snap->cam0_obs_uv[i][1] = snap->cam0_uv[i][1];
+        snap->cam0_obs_conf[i] = snap->cam0_conf[i];
+        snap->cam0_src[i] = DV_DISPLAY_OBSERVED;
         snap->cam1_uv[i][0] = lm1->pts25_uv[i][0];
         snap->cam1_uv[i][1] = lm1->pts25_uv[i][1];
         snap->cam1_conf[i] = lm1->pts25_conf[i];
+        snap->cam1_obs_uv[i][0] = snap->cam1_uv[i][0];
+        snap->cam1_obs_uv[i][1] = snap->cam1_uv[i][1];
+        snap->cam1_obs_conf[i] = snap->cam1_conf[i];
+        snap->cam1_src[i] = DV_DISPLAY_OBSERVED;
 
         snap->nir25.points[i].xyz_cam0_mm[0] = (lm0->pts25_uv[i][0] - (double)lm0->image_w * 0.5) * 0.25;
         snap->nir25.points[i].xyz_cam0_mm[1] = (lm0->pts25_uv[i][1] - (double)lm0->image_h * 0.5) * 0.25;
@@ -383,6 +394,8 @@ static void dv_print_usage(const char *prog) {
         "  --mesh-model PATH     FaceMesh RKNN path\n"
         "  --uart PATH           Legacy GB01 output only\n"
         "  --follow-uart PATH    AA55 115200 8N1, disabled motors by default\n"
+        "  --web-dark-follow     Start disarmed; requires signed AA55 v1.2 with lights disabled\n"
+        "  --yaw-only         Debug Yaw only, echo Pitch feedback, no light (requires --follow-signs and --aa55-v12)\n"
         "  --follow-signs XY     Enable AA55 follow, +/- for image right and up\n"
         "  --aa55-v12            Extended current frames (default zero current)\n"
         "  --aa55-red-ma N       RED setpoint, capped at 1000 mA\n"
@@ -562,6 +575,10 @@ int main(int argc, char **argv) {
             mock_mode = true;
         } else if (!strcmp(arg, "--cam1-imx415-bin30")) {
             cam1_cfg.imx415_bin30=true;
+        } else if (!strcmp(arg, "--web-dark-follow")) {
+            aa.web_dark=true;
+        } else if (!strcmp(arg, "--yaw-only")) {
+            aa.yaw_only=true;
         } else if (!strcmp(arg, "--aa55-v12")) {
             aa.v12=true;
         } else if (!strcmp(arg, "--aa55-red-ind")) {
@@ -653,7 +670,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    if ((aa.v12 && !follow_path) ||
+    if ((aa.web_dark && (!aa.v12 || !follow_signs || aa.yaw_only || fixed_ma ||
+                         aa.red_ind || aa.auto_dist_lut)) ||
+        (aa.yaw_only && (!aa.v12 || !follow_signs || fixed_ma || aa.red_ind || aa.auto_dist_lut)) ||
+        (aa.v12 && !follow_path) ||
         ((fixed_ma || aa.red_ind || aa.auto_dist_lut) && (!aa.v12 || !follow_signs)) ||
         (fixed_ma && aa.auto_dist_lut) ||
         (follow_signs && (!follow_path || strlen(follow_signs)!=2 ||
@@ -845,9 +865,11 @@ int main(int argc, char **argv) {
             exit_code=10;
             goto cleanup;
         }
+        if (aa.yaw_only) fprintf(stderr,"AA55 Yaw-only debug: Pitch feedback echo, light disabled\n");
         fprintf(stderr,"AA55 %s signs=%s\n",follow_path,follow_signs?follow_signs:"monitor");
         if (http) {
-            dv_http_set_aa55_manual(http, dv_on_http_aa55_manual, follow);
+            dv_http_set_follow_control(http, aa55_web_control, follow);
+            if (!aa.web_dark) dv_http_set_aa55_manual(http, dv_on_http_aa55_manual, follow);
         }
     }
     if (http && http_cfg.trial_dir[0] != '\0') {
@@ -1038,6 +1060,24 @@ int main(int argc, char **argv) {
                     grace_snap.seq = ++status_seq;
                     grace_snap.timestamp_us = t_to;
                     grace_snap.nir25.frame_id = (uint32_t)grace_snap.seq;
+                    /* No new pair arrived: the overlay is retained, not a
+                     * current detection. Never present it as a fresh face. */
+                    grace_snap.cam0_face_ok = false;
+                    grace_snap.cam1_face_ok = false;
+                    grace_snap.cam0_hold = true;
+                    grace_snap.cam1_hold = true;
+                    grace_snap.cam0_obs_mask = 0;
+                    grace_snap.cam1_obs_mask = 0;
+                    memset(grace_snap.cam0_obs_uv, 0, sizeof(grace_snap.cam0_obs_uv));
+                    memset(grace_snap.cam0_obs_conf, 0, sizeof(grace_snap.cam0_obs_conf));
+                    memset(grace_snap.cam1_obs_uv, 0, sizeof(grace_snap.cam1_obs_uv));
+                    memset(grace_snap.cam1_obs_conf, 0, sizeof(grace_snap.cam1_obs_conf));
+                    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+                        grace_snap.cam0_src[i] = grace_snap.cam0_conf[i] > 0 ?
+                                                 DV_DISPLAY_HELD : DV_DISPLAY_MISSING;
+                        grace_snap.cam1_src[i] = grace_snap.cam1_conf[i] > 0 ?
+                                                 DV_DISPLAY_HELD : DV_DISPLAY_MISSING;
+                    }
                     if (!within_laser_age) {
                         grace_snap.nir25.safety.cutoff_laser = true;
                         grace_snap.nir25.safety.cutoff_reasons |= NIR25_CUTOFF_INVALID_TIMESTAMP;
@@ -1212,6 +1252,18 @@ int main(int argc, char **argv) {
                              &lm0, &lm1, &dvsc_cal);
                 aa55_get_telemetry(follow, &snap.aa55);
             }
+            if (!rc0) {
+                dv_add_preview(&lm0,snap.cam0_uv,snap.cam0_conf,&snap.preview_mask[0]);
+                for (unsigned i = 15; i < NIR25_POINT_COUNT; ++i)
+                    if (snap.preview_mask[0] & (1u << i))
+                        snap.cam0_src[i] = DV_DISPLAY_TEMPLATE;
+            }
+            if (!rc1) {
+                dv_add_preview(&lm1,snap.cam1_uv,snap.cam1_conf,&snap.preview_mask[1]);
+                for (unsigned i = 15; i < NIR25_POINT_COUNT; ++i)
+                    if (snap.preview_mask[1] & (1u << i))
+                        snap.cam1_src[i] = DV_DISPLAY_TEMPLATE;
+            }
             uint64_t t_n25_end = dv_now_us();
             if (profile_frames) {
                 printf("DVPERF %llu %llu %llu %llu %llu %d %d %d %d %d\n",
@@ -1318,6 +1370,7 @@ int main(int argc, char **argv) {
 
 cleanup:
     if (http) {
+        dv_http_set_follow_control(http, NULL, NULL);
         dv_http_set_aa55_manual(http, NULL, NULL);
     }
     fprintf(stderr, "[dualvisiond] shutdown: stopping aa55...\n");

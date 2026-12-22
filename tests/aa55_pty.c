@@ -26,7 +26,7 @@ int main(int argc,char **argv) {
     unsigned n=0,on=0,moved=0,recovered=0;
     int last=-1;
     uint8_t tx[12],rx[9]={170,85,129,4,10,0,251,255,0};
-    if(limit) {rx[4]=0xa3;rx[5]=0xfe;} /* -34.9 deg, fixture asks for negative yaw */
+    if(limit) {rx[4]=0xe1;rx[5]=0xfc;} /* -79.9 deg, fixture asks for negative yaw */
     size_t used=0;
     for(int t=0;t<3000;t++) {
         struct pollfd fd={m,POLLIN,0};

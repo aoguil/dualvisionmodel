@@ -6,6 +6,7 @@ typedef struct aa55_link aa55_link;
 typedef struct {
     bool v12, red_ind, auto_dist_lut;
     int red_ma, ir_ma;
+    bool yaw_only, web_dark;
 } aa55_options;
 
 typedef struct {
@@ -19,6 +20,8 @@ typedef struct {
     int ir_ma;
 } aa55_manual_cmd_t;
 
+/* STOP is unconditional. START and KEEP require the current lease generation. */
+bool aa55_web_control(void *ctx, const char *action, uint32_t epoch);
 int aa55_distance_to_ma(double dist_mm);
 void aa55_get_telemetry(const aa55_link *l, dv_aa55_telemetry_t *out);
 void aa55_set_manual(aa55_link *l, const aa55_manual_cmd_t *cmd);

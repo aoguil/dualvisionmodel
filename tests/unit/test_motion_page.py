@@ -62,6 +62,7 @@ const sample = seq => ({
   cam1_face_ok:false,cam1_size:[640,360],cam1_uv:[[2,3]],cam1_conf:[1]
 });
 status = sample(10);
+status.aa55={link_ok:true,cmd_yaw_deg:80,act_yaw_deg:-82.5,cmd_pitch_deg:1,act_pitch_deg:1};
 global.createImageBitmap = async () => ({close(){}});
 global.fetch = async (url,opts) => {
   requests.push([url,opts.method || 'GET']);
@@ -78,6 +79,8 @@ async function tick(){
     checks = r"""
 (async()=>{
   await drain();
+  assert.equal(get('yaw-margin').textContent,'超出跟随范围 2.5°');
+  assert.ok(get('stm-act').textContent.includes('-82.5°'));
   assert.deepEqual(requests,[['/api/status','GET'],['/api/preview/cam0','GET'],['/api/preview/cam1','GET']]);
   assert.equal(pushed[0],status);
   assert.equal(get('x').textContent,'0.0');
@@ -106,6 +109,16 @@ async function tick(){
   status=sample(1); frame=1; await tick();
   assert.equal(pushed[3],status);
   assert.equal(get('frame').textContent,'帧 1');
+  for(const [seq,on,yaw] of [[2,true,49],[3,false,48],[4,false,39],[5,true,40]]) {
+    status={...sample(seq),timestamp_us:seq*50000,track_state:'SEARCHING',
+      aa55:{link_ok:true,motor_on:on,act_yaw_deg:yaw}};
+    await tick();
+  }
+  assert.match(get('off-log').textContent,/帧 3 · 仅 CAM0 · SEARCHING · Yaw 48.0° → 39.0° · 100 ms · 已恢复/);
+  get('pause').onclick(); get('pause').onclick();
+  status={...sample(6),timestamp_us:300000,aa55:{link_ok:true,motor_on:false}};
+  await tick();
+  assert.equal(get('off-count').textContent,'本页捕获 1 次失能');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
     subprocess.run(["node", "-"], input=harness + script + checks, text=True, check=True, timeout=10)

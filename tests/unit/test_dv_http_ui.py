@@ -102,6 +102,15 @@ int main(void) {
             snap.target_id = NIR25_TARGET_NASOLABIAL_LEFT;
             snap.cam0_face_ok = true;
             snap.cam1_face_ok = true;
+            snap.cam0_obs_mask = 0x7fffu;
+            snap.cam1_obs_mask = 0x0001u;
+            snap.cam0_src[12] = 2;
+            snap.cam0_src[15] = 3;
+            snap.cam1_src[12] = 4;
+            snap.cam0_obs_uv[12][0] = 11.5;
+            snap.cam0_obs_uv[12][1] = 22.5;
+            snap.cam0_obs_conf[12] = 0.75;
+            snap.cam1_obs_conf[12] = 0.0;
             snap.cam0_used_det = false;
             snap.cam1_used_det = true;
             snap.cam0_w = 2880;
@@ -540,6 +549,16 @@ def test_status_json_schema_and_nan_safety(http_harness):
     assert data["target_id"] == 1
     assert data["cam0_face_ok"] is True
     assert data["cam1_face_ok"] is True
+    assert data["cam0_hold"] is False and data["cam1_hold"] is False
+    assert data["cam0_obs_mask"] == 0x7fff and data["cam1_obs_mask"] == 1
+    assert len(data["cam0_src"]) == 25 and len(data["cam1_src"]) == 25
+    assert data["cam0_src"][12] == 2 and data["cam0_src"][15] == 3
+    assert data["cam1_src"][12] == 4
+    assert len(data["cam0_obs_uv"]) == 25 and len(data["cam1_obs_uv"]) == 25
+    assert data["cam0_obs_uv"][12] == [pytest.approx(11.5), pytest.approx(22.5)]
+    assert len(data["cam0_obs_conf"]) == 25 and len(data["cam1_obs_conf"]) == 25
+    assert data["cam0_obs_conf"][12] == pytest.approx(0.75)
+    assert data["cam1_obs_conf"][12] == 0.0
     assert data["cam0_used_det"] is False
     assert data["cam1_used_det"] is True
     assert data["cam0_size"] == [2880, 1616]

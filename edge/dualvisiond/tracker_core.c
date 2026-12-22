@@ -17,7 +17,7 @@
  * space. The observation stage feeds the overlay stage so micro-jitter is
  * attenuated twice before it reaches the canvas. */
 #define DV_DISPLAY_MIN_CUTOFF 0.55
-#define DV_DISPLAY_BETA 12.0
+#define DV_DISPLAY_BETA 36.0
 #define DV_DISPLAY_DERIVATIVE_CUTOFF 1.5
 /* Stationary hysteresis: a sub-1.8e-3 normalized delta on a slow filter
  * (velocity in normalized units/s) is fed at 20% strength so a still face
@@ -647,7 +647,8 @@ static bool project_skull_point(const dv_tracker_t *t, unsigned cam, unsigned i,
  * deadband between the observation and the filters. */
 static void display_view(dv_tracker_t *t, const dv_view_landmarks_t *view, unsigned cam,
                          const nir25_frame_result_t *r, bool geometry_ok, double yaw_deg,
-                         double uv[NIR25_POINT_COUNT][2], double conf[NIR25_POINT_COUNT])
+                         double uv[NIR25_POINT_COUNT][2], double conf[NIR25_POINT_COUNT],
+                         uint8_t src[NIR25_POINT_COUNT])
 {
     double width = view->image_w;
     double ts = view->timestamp_us*1e-6;
@@ -659,6 +660,7 @@ static void display_view(dv_tracker_t *t, const dv_view_landmarks_t *view, unsig
     for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
         dv_one_euro_t *first = &t->display_obs_uv[cam][i];
         dv_one_euro_t *second = &t->display_out_uv[cam][i];
+        src[i] = DV_DISPLAY_MISSING;
         if (!view->face_ok || width <= 0) {
             dv_one_euro_reset(first);
             dv_one_euro_reset(second);
@@ -668,6 +670,7 @@ static void display_view(dv_tracker_t *t, const dv_view_landmarks_t *view, unsig
         bool observed = conf[i] > 0;
         double obs[2] = {uv[i][0], uv[i][1]};
         bool displayable = observed && isfinite(obs[0]) && isfinite(obs[1]);
+        bool templated = false, blended = false;
         double projection[2];
         bool have3d = i < NIR25_SKULL_COUNT && skull3d &&
                       point->source != NIR25_SOURCE_MISSING &&
@@ -677,6 +680,7 @@ static void display_view(dv_tracker_t *t, const dv_view_landmarks_t *view, unsig
             obs[0] = projection[0];
             obs[1] = projection[1];
             displayable = true;
+            templated = true;
             conf[i] = 0.1;
         } else if (i < 15 && observed && have3d &&
                    hypot(projection[0] - obs[0], projection[1] - obs[1]) <=
@@ -685,6 +689,7 @@ static void display_view(dv_tracker_t *t, const dv_view_landmarks_t *view, unsig
              * trust the rigid solve more because the mesh nose/mouth float. */
             obs[0] = (1 - weight3d)*obs[0] + weight3d*projection[0];
             obs[1] = (1 - weight3d)*obs[1] + weight3d*projection[1];
+            blended = true;
         }
         if (!displayable && i >= 15 && i < NIR25_SKULL_COUNT && !observed &&
             geometry_ok && point->source != NIR25_SOURCE_MISSING &&
@@ -694,6 +699,7 @@ static void display_view(dv_tracker_t *t, const dv_view_landmarks_t *view, unsig
             obs[0] = projection[0];
             obs[1] = projection[1];
             displayable = true;
+            templated = true;
             conf[i] = 0.1;
         }
         if (!displayable) {
@@ -721,6 +727,8 @@ static void display_view(dv_tracker_t *t, const dv_view_landmarks_t *view, unsig
                 uv[i][0] = filtered[0]*width;
                 uv[i][1] = filtered[1]*width;
             }
+            src[i] = templated ? DV_DISPLAY_TEMPLATE :
+                     blended ? DV_DISPLAY_SKULL_BLEND : DV_DISPLAY_OBSERVED;
         }
         t->last_disp_uv[cam][i][0] = displayable ? uv[i][0] : 0;
         t->last_disp_uv[cam][i][1] = displayable ? uv[i][1] : 0;
@@ -1009,8 +1017,26 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
         hold[cam] = !live[cam] && t->miss_streak[cam] <= DV_DISPLAY_HOLD_FRAMES &&
                     t->last_disp_valid[cam];
     }
-    out->cam0_face_ok = live[0] || hold[0];
-    out->cam1_face_ok = live[1] || hold[1];
+    out->cam0_face_ok = live[0];
+    out->cam1_face_ok = live[1];
+    out->cam0_hold = hold[0];
+    out->cam1_hold = hold[1];
+    for (unsigned cam = 0; cam < 2; ++cam) {
+        const dv_view_landmarks_t *view = cam ? cam1 : cam0;
+        uint32_t mask = 0;
+        if (live[cam]) {
+            for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+                double u = view->pts25_uv[i][0], v = view->pts25_uv[i][1];
+                if (view->pts25_conf[i] > 0 && isfinite(u) && isfinite(v) &&
+                    u >= 0 && u < view->image_w && v >= 0 && v < view->image_h)
+                    mask |= UINT32_C(1) << i;
+            }
+        }
+        if (cam == 0)
+            out->cam0_obs_mask = mask;
+        else
+            out->cam1_obs_mask = mask;
+    }
     out->cam0_used_det = cam0->used_full_detector;
     out->cam1_used_det = cam1->used_full_detector;
     out->cam0_w = cam0->image_w;
@@ -1028,6 +1054,10 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
                               .target_id = out->target_id};
     copy_view(cam0, &in.cam0, out->cam0_uv, out->cam0_conf);
     copy_view(cam1, &in.cam1, out->cam1_uv, out->cam1_conf);
+    memcpy(out->cam0_obs_uv, out->cam0_uv, sizeof(out->cam0_obs_uv));
+    memcpy(out->cam0_obs_conf, out->cam0_conf, sizeof(out->cam0_obs_conf));
+    memcpy(out->cam1_obs_uv, out->cam1_uv, sizeof(out->cam1_obs_uv));
+    memcpy(out->cam1_obs_conf, out->cam1_conf, sizeof(out->cam1_obs_conf));
     nir25_gate_input_t *g = &in.gate;
     g->eval_timestamp_us = now;
     g->max_pair_skew_us = (uint64_t)(t->cfg.max_pair_skew_ms*1000);
@@ -1067,7 +1097,8 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
     }
     double yaw = out->head_pose_valid ? out->yaw_deg : 0;
     if (live[0]) {
-        display_view(t, cam0, 0, r, geometry_ok, yaw, out->cam0_uv, out->cam0_conf);
+        display_view(t, cam0, 0, r, geometry_ok, yaw, out->cam0_uv, out->cam0_conf,
+                     out->cam0_src);
         t->last_disp_valid[0] = cam0->image_w > 0;
     } else if (!hold[0]) {
         reset_display_cam(t, 0);
@@ -1075,7 +1106,8 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
         memset(out->cam0_conf, 0, sizeof(out->cam0_conf));
     }
     if (live[1]) {
-        display_view(t, cam1, 1, r, geometry_ok, yaw, out->cam1_uv, out->cam1_conf);
+        display_view(t, cam1, 1, r, geometry_ok, yaw, out->cam1_uv, out->cam1_conf,
+                     out->cam1_src);
         t->last_disp_valid[1] = cam1->image_w > 0;
     } else if (!hold[1]) {
         reset_display_cam(t, 1);
@@ -1085,10 +1117,16 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
     if (hold[0]) {
         memcpy(out->cam0_uv, t->last_disp_uv[0], sizeof(out->cam0_uv));
         memcpy(out->cam0_conf, t->last_disp_conf[0], sizeof(out->cam0_conf));
+        for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
+            out->cam0_src[i] = t->last_disp_conf[0][i] > 0 ?
+                               DV_DISPLAY_HELD : DV_DISPLAY_MISSING;
     }
     if (hold[1]) {
         memcpy(out->cam1_uv, t->last_disp_uv[1], sizeof(out->cam1_uv));
         memcpy(out->cam1_conf, t->last_disp_conf[1], sizeof(out->cam1_conf));
+        for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i)
+            out->cam1_src[i] = t->last_disp_conf[1][i] > 0 ?
+                               DV_DISPLAY_HELD : DV_DISPLAY_MISSING;
     }
     uint64_t oldest = cam0->timestamp_us < cam1->timestamp_us ? cam0->timestamp_us : cam1->timestamp_us;
     double age = now >= oldest ? (now - oldest)*1e-6 : 0;

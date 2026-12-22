@@ -56,6 +56,10 @@ from .edge_bridge import (
 )
 from .exporter import export_head_model
 from .flame_head import EDGE_ANCHOR_NAMES, load_head_basis
+from .formal_calib_html import render_formal_calib_html
+from .formal_calib_studio import FormalCalibError, FormalCalibStudio
+from .virtual_spot_follow import VirtualSpotFollower
+from .virtual_spot_html import compute_live_virtual_spot_state, render_virtual_spot_html
 from .gimbal_control import (
     GimbalCommand,
     GimbalHandEyeCalibration,
@@ -804,8 +808,23 @@ class StudioSession:
             webrtc_cam0_url=webrtc_cam0_url,
             webrtc_cam1_url=webrtc_cam1_url,
         )
+        self.formal_calib = FormalCalibStudio(
+            captures_root=self.captures_dir,
+            outputs_root=self.outputs_dir,
+            prod_calib_json=self.calib_path,
+            prod_calib_dvsc=self.calib_bin_path,
+            daemon_url=daemon_url,
+        )
+        self.virtual_spot_follower = VirtualSpotFollower(
+            daemon_url_getter=lambda: self.formal_calib.daemon_url or "http://192.168.10.103:8765",
+            calib_path=self.calib_path,
+        )
 
     def close(self) -> None:
+        try:
+            self.virtual_spot_follower.stop()
+        except Exception:
+            pass
         self.stop_live_stream()
         if self._nir25_tracker is not None:
             try:
@@ -1870,7 +1889,8 @@ class StudioSession:
         if self._daemon_url:
             pair, serial = self._capture_pair_from_daemon()
         else:
-            pair = self._snapshot_live_pair("live_calib")
+            # Never upscale low-resolution live preview frames into calibration samples.
+            pair = self._snapshot_live_pair("live_calib", allow_upscale=False)
             if pair is None:
                 pair, serial = self._capture_one_pair()
             else:
@@ -1954,7 +1974,12 @@ class StudioSession:
             "marker_mm": round(float(cfg["marker_mm"]), 3),
         }
 
-    def _snapshot_live_pair(self, source_mode: str = "live_scan") -> StereoFramePair | None:
+    def _snapshot_live_pair(
+        self,
+        source_mode: str = "live_scan",
+        *,
+        allow_upscale: bool = True,
+    ) -> StereoFramePair | None:
         live_snap = None
         with self._live_cond:
             if self._live_telemetry.get("running") and self._live_latest_frames is not None:
@@ -1962,8 +1987,12 @@ class StudioSession:
         if live_snap is None:
             return None
         seq, bgr0_s, bgr1_s, sync_ms, native0, native1, timestamps = live_snap
-        img0 = bgr0_s.copy() if (bgr0_s.shape[1], bgr0_s.shape[0]) == native0 else cv2.resize(bgr0_s, native0, interpolation=cv2.INTER_CUBIC)
-        img1 = bgr1_s.copy() if (bgr1_s.shape[1], bgr1_s.shape[0]) == native1 else cv2.resize(bgr1_s, native1, interpolation=cv2.INTER_CUBIC)
+        is_native0 = (bgr0_s.shape[1], bgr0_s.shape[0]) == native0
+        is_native1 = (bgr1_s.shape[1], bgr1_s.shape[0]) == native1
+        if not allow_upscale and (not is_native0 or not is_native1):
+            return None
+        img0 = bgr0_s.copy() if is_native0 else cv2.resize(bgr0_s, native0, interpolation=cv2.INTER_CUBIC)
+        img1 = bgr1_s.copy() if is_native1 else cv2.resize(bgr1_s, native1, interpolation=cv2.INTER_CUBIC)
         return StereoFramePair(
             pair_id=seq,
             cam0=CameraFrame(CAM0_DEFAULTS["sensor_id"], img0, timestamps[0] / 1000, seq, {"from_live": True}),
@@ -3859,6 +3888,8 @@ def create_studio_server(
     """Create local HTTP server serving the offline DualVision Web Studio and live camera API."""
     studio_html_bytes = _STUDIO_HTML_TEMPLATE.encode("utf-8")
     head_trial_html_bytes = HEAD_TRIAL_HTML_TEMPLATE.encode("utf-8")
+    formal_calib_html_bytes = render_formal_calib_html().encode("utf-8")
+    virtual_spot_html_bytes = render_virtual_spot_html().encode("utf-8")
 
     class _StudioHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -3897,6 +3928,85 @@ def create_studio_server(
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(head_trial_html_bytes)
+                return
+            if path_part in ("/formal-calib", "/formal-calib/"):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(formal_calib_html_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(formal_calib_html_bytes)
+                return
+            if path_part in ("/virtual-spot", "/virtual-spot/"):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(virtual_spot_html_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(virtual_spot_html_bytes)
+                return
+            if path_part == "/api/virtual-spot/state":
+                try:
+                    daemon_url = session.formal_calib.daemon_url or "http://192.168.10.103:8765"
+                    payload = compute_live_virtual_spot_state(daemon_url, session.calib_path)
+                    payload["follow"] = session.virtual_spot_follower.get_status()
+                    self._send_json(payload)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=502)
+                return
+            if path_part.startswith("/api/formal-calib/"):
+                try:
+                    sub = path_part[len("/api/formal-calib/"):]
+                    qs_map = dict(
+                        (kv.split("=", 1)[0], unquote(kv.split("=", 1)[1]))
+                        for kv in query_part.split("&")
+                        if "=" in kv
+                    )
+                    if sub == "probe":
+                        self._send_json(
+                            session.formal_calib.probe_source(
+                                mode=qs_map.get("mode", "live"),
+                                daemon_url=qs_map.get("daemon_url"),
+                            )
+                        )
+                        return
+                    if sub in ("preview/cam0", "preview/cam1"):
+                        cam_idx = 0 if sub.endswith("cam0") else 1
+                        img_b, ctype, hdrs = session.formal_calib.proxy_preview(
+                            cam_idx,
+                            mode=qs_map.get("mode", "live"),
+                            daemon_url=qs_map.get("daemon_url"),
+                        )
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(len(img_b)))
+                        self.send_header("Cache-Control", "no-store")
+                        for hk, hv in hdrs.items():
+                            self.send_header(hk, hv)
+                        self.end_headers()
+                        self.wfile.write(img_b)
+                        return
+                    if sub == "sessions":
+                        self._send_json(session.formal_calib.list_sessions())
+                        return
+                    parts = [p for p in sub.split("/") if p]
+                    if len(parts) == 2 and parts[0] == "sessions":
+                        self._send_json(session.formal_calib.get_session(parts[1]))
+                        return
+                    if len(parts) >= 4 and parts[0] == "sessions" and parts[2] == "image":
+                        img_b, ctype = session.formal_calib.resolve_session_image(parts[1], parts[3:])
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(len(img_b)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(img_b)
+                        return
+                    self.send_error(HTTPStatus.NOT_FOUND, "Unknown formal-calib endpoint")
+                except FormalCalibError as exc:
+                    self._send_json({"error": str(exc), "code": exc.code}, status=exc.status_code)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
             if path_part.startswith("/api/head-trial/"):
                 try:
@@ -4360,7 +4470,103 @@ def create_studio_server(
                         return
                     self.send_error(HTTPStatus.NOT_FOUND, "Unknown head-trial endpoint")
                     return
+                if route.startswith("/api/virtual-spot/follow/"):
+                    sub = route[len("/api/virtual-spot/follow/"):]
+                    try:
+                        if sub == "start":
+                            t_idx = body.get("target_idx")
+                            self._send_json(
+                                session.virtual_spot_follower.start(
+                                    int(t_idx) if t_idx is not None else None
+                                )
+                            )
+                            return
+                        if sub == "stop":
+                            self._send_json(session.virtual_spot_follower.stop())
+                            return
+                        if sub == "target":
+                            self._send_json(
+                                session.virtual_spot_follower.set_target(int(body.get("target_idx", 6)))
+                            )
+                            return
+                        self.send_error(HTTPStatus.NOT_FOUND, "Unknown virtual-spot follow endpoint")
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                if route.startswith("/api/formal-calib/"):
+                    sub = route[len("/api/formal-calib/"):]
+                    if sub == "config":
+                        self._send_json(session.formal_calib.set_daemon_url(str(body.get("daemon_url", ""))))
+                        return
+                    if sub == "sessions":
+                        self._send_json(session.formal_calib.create_session(body))
+                        return
+                    parts = [p for p in sub.split("/") if p]
+                    if len(parts) == 3 and parts[0] == "sessions":
+                        sid, action = parts[1], parts[2]
+                        if action == "test-shot":
+                            self._send_json(
+                                session.formal_calib.run_test_shot(
+                                    sid,
+                                    fault=str(body.get("fault", "none")),
+                                )
+                            )
+                            return
+                        if action == "capture":
+                            self._send_json(
+                                session.formal_calib.capture_group_pair(
+                                    sid,
+                                    group=str(body.get("group", "fit")),
+                                    ruler_distance_mm=body.get("ruler_distance_mm"),
+                                    ruler_datum_note=body.get("ruler_datum_note"),
+                                    ruler_datum_aligned_cam0=body.get("ruler_datum_aligned_cam0"),
+                                    ruler_datum_offset_mm=body.get("ruler_datum_offset_mm"),
+                                    fault=str(body.get("fault", "none")),
+                                )
+                            )
+                            return
+                        if action == "delete-pair":
+                            self._send_json(
+                                session.formal_calib.delete_pair(
+                                    sid,
+                                    str(body.get("group", "")),
+                                    str(body.get("pair_id", "")),
+                                )
+                            )
+                            return
+                        if action == "val-ruler":
+                            self._send_json(
+                                session.formal_calib.update_val_pair_ruler(
+                                    sid,
+                                    str(body.get("pair_id", "")),
+                                    body,
+                                )
+                            )
+                            return
+                        if action == "fit":
+                            self._send_json(session.formal_calib.fit_candidate(sid))
+                            return
+                        if action == "validate":
+                            self._send_json(
+                                session.formal_calib.validate_candidate(
+                                    sid,
+                                    candidate_version=body.get("candidate_version"),
+                                )
+                            )
+                            return
+                        if action == "export":
+                            self._send_json(
+                                session.formal_calib.export_bundle(
+                                    sid,
+                                    candidate_version=body.get("candidate_version"),
+                                )
+                            )
+                            return
+                    self.send_error(HTTPStatus.NOT_FOUND, "Unknown formal-calib endpoint")
+                    return
                 self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
+            except FormalCalibError as exc:
+                self._send_json({"error": str(exc), "code": exc.code}, status=exc.status_code)
             except TrialNotFoundError as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
             except TrialConflictError as exc:
@@ -5099,6 +5305,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   </nav>
 
   <div class="hdr-right">
+    <a class="btn-ghost" id="btn-formal-calib" href="/formal-calib" style="text-decoration:none; border-color:var(--mint); color:var(--mint);">正式双目标定</a>
     <a class="btn-ghost" id="btn-head-trial" href="/head-trial" style="text-decoration:none;">头模试录</a>
     <button class="btn-ghost" id="btn-eng-toggle">工程师工具</button>
   </div>
@@ -5282,8 +5489,10 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div id="step-panel-2" class="step-panel">
         <div>
           <h2 class="rail-title">第 2 步：扫标定板（解锁 3D）</h2>
-          <p class="rail-desc">只需要做一次！把棋盘格举在两颗镜头前换几个角度，系统就能算出两颗镜头的精确距离与夹角，从而解锁真实 3D 坐标与眼部安全球。</p>
+          <p class="rail-desc">正式双目标定请使用独立隔离的「正式双目标定向导」（不自动采纳、不覆盖生产标定、带试拍门禁与独立验收组）。</p>
         </div>
+
+        <a class="btn btn-lg btn-green" id="btn-open-formal-calib" href="/formal-calib" style="width:100%; text-decoration:none;">★ 打开「正式双目标定」网页向导（推荐 · 隔离生产）→</a>
 
         <div class="calib-rule">
           <b>操作规则（30 秒搞定）：</b><br />
@@ -5330,7 +5539,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <button class="btn btn-lg btn-cyan" id="btn-calib-cap">② 拍下当前角度（0.05 秒瞬拍）</button>
 
         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
-          <label class="toggle-pill"><input type="checkbox" id="chk-auto-calib" checked /> 稳住自动连拍</label>
+          <label class="toggle-pill"><input type="checkbox" id="chk-auto-calib" /> 稳住自动连拍（已默认关闭）</label>
           <div style="display:flex; gap:6px;">
             <button class="btn-ghost" id="btn-calib-undo">撤销</button>
             <button class="btn-ghost" id="btn-calib-clear">清空</button>

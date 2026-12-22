@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "detector_ops.h"
+#include "ear_neck_preview.h"
 
 #include <dlfcn.h>
 #include <math.h>
@@ -752,6 +753,7 @@ static int detect_mesh(detector_t *ctx, const image_t *im, const dv_roi_box_t *r
                                      : dv_rgb_point_glare_weight(im->rgb, u, v);
     }
     out->face_ok = true;
+    dv_ear_neck_preview(out, uv);
     out->face_score = score >= 0 ? score : flag;
     out->used_roi = *roi;
     out->next_roi_hint = stabilize ? blend_roi(roi, next, false) : next;
