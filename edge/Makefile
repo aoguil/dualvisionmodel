@@ -12,9 +12,9 @@ CFLAGS_COMMON := -std=c99 -O3 -Wall -Wextra -Werror -I.
 
 all: host rv1126b
 
-host: $(HOST_DIR)/rv1126b_flame_bench $(HOST_DIR)/rv1126b_head_cli $(HOST_DIR)/rv1126b_nir25_cli $(HOST_DIR)/rv1126b_gb01_cli $(HOST_DIR)/dualvisiond
+host: $(HOST_DIR)/rv1126b_flame_bench $(HOST_DIR)/rv1126b_head_cli $(HOST_DIR)/rv1126b_nir25_cli $(HOST_DIR)/rv1126b_gb01_cli $(HOST_DIR)/rv1126b_voa_shadow_cli $(HOST_DIR)/dualvisiond
 
-rv1126b: $(RV_DIR)/rv1126b_flame_bench $(RV_DIR)/rv1126b_head_cli $(RV_DIR)/rv1126b_rknn_probe $(RV_DIR)/rv1126b_live_stream $(RV_DIR)/rv1126b_nir25_cli $(RV_DIR)/rv1126b_gb01_cli $(RV_DIR)/dualvisiond
+rv1126b: $(RV_DIR)/rv1126b_flame_bench $(RV_DIR)/rv1126b_head_cli $(RV_DIR)/rv1126b_rknn_probe $(RV_DIR)/rv1126b_live_stream $(RV_DIR)/rv1126b_nir25_cli $(RV_DIR)/rv1126b_gb01_cli $(RV_DIR)/rv1126b_voa_shadow_cli $(RV_DIR)/dualvisiond
 
 DV_LIB_SRCS := nir25/core.c nir25/stereo.c nir25/wire.c nir25/json.c gimbal/gb01.c
 DV_DAEMON_SRCS := dv_jpeg.c dualvisiond/raw10_roi.c dualvisiond/rknn_detector.c dualvisiond/tracker_core.c dualvisiond/stm32_uart.c dualvisiond/aa55_follow.c dualvisiond/v4l2_stereo.c dualvisiond/http_server.c dualvisiond/main.c
@@ -30,6 +30,15 @@ $(HOST_DIR)/dualvisiond: $(DV_DAEMON_SRCS) $(DV_LIB_SRCS) $(DV_DAEMON_HDRS) | $(
 
 $(RV_DIR)/dualvisiond: $(DV_DAEMON_SRCS) $(DV_LIB_SRCS) $(DV_DAEMON_HDRS) | $(RV_DIR)
 	$(ARM_CC) $(CFLAGS_COMMON) -pthread $(DV_DAEMON_SRCS) $(DV_LIB_SRCS) -ldl -lm -o $@
+
+VOA_SHADOW_SRCS := dualvisiond/voa_shadow.c dualvisiond/voa_shadow_cli.c
+VOA_SHADOW_HDRS := dualvisiond/voa_shadow.h nir25_contract.h
+
+$(HOST_DIR)/rv1126b_voa_shadow_cli: $(VOA_SHADOW_SRCS) $(VOA_SHADOW_HDRS) | $(HOST_DIR)
+	$(HOST_CC) $(CFLAGS_COMMON) $(VOA_SHADOW_SRCS) -lm -o $@
+
+$(RV_DIR)/rv1126b_voa_shadow_cli: $(VOA_SHADOW_SRCS) $(VOA_SHADOW_HDRS) | $(RV_DIR)
+	$(ARM_CC) $(CFLAGS_COMMON) $(VOA_SHADOW_SRCS) -lm -o $@
 
 GB01_SRCS := gimbal/gb01.c gimbal/gb01_cli.c
 
