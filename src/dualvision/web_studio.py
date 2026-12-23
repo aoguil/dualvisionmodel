@@ -59,7 +59,12 @@ from .flame_head import EDGE_ANCHOR_NAMES, load_head_basis
 from .formal_calib_html import render_formal_calib_html
 from .formal_calib_studio import FormalCalibError, FormalCalibStudio
 from .virtual_spot_follow import VirtualSpotFollower
-from .virtual_spot_html import compute_live_virtual_spot_state, render_virtual_spot_html
+from .virtual_spot_html import (
+    compute_live_virtual_spot_state,
+    fetch_board_virtual_spot_state,
+    proxy_board_virtual_spot_follow,
+    render_virtual_spot_html,
+)
 from .voa_preview_html import fetch_board_voa_preview_state, render_voa_preview_html
 from .gimbal_control import (
     GimbalCommand,
@@ -3966,6 +3971,10 @@ def create_studio_server(
             if path_part == "/api/virtual-spot/state":
                 try:
                     daemon_url = session.formal_calib.daemon_url or "http://192.168.10.103:8765"
+                    board_payload = fetch_board_virtual_spot_state(daemon_url)
+                    if board_payload is not None:
+                        self._send_json(board_payload)
+                        return
                     payload = compute_live_virtual_spot_state(daemon_url, session.calib_path)
                     payload["follow"] = session.virtual_spot_follower.get_status()
                     self._send_json(payload)
@@ -4496,7 +4505,16 @@ def create_studio_server(
                     return
                 if route.startswith("/api/virtual-spot/follow/"):
                     sub = route[len("/api/virtual-spot/follow/"):]
+                    if sub not in ("start", "stop", "target"):
+                        self.send_error(HTTPStatus.NOT_FOUND, "Unknown virtual-spot follow endpoint")
+                        return
                     try:
+                        daemon_url = session.formal_calib.daemon_url or "http://192.168.10.103:8765"
+                        proxied = proxy_board_virtual_spot_follow(daemon_url, sub, body)
+                        if proxied is not None:
+                            st_code, payload = proxied
+                            self._send_json(payload, status=st_code)
+                            return
                         if sub == "start":
                             t_idx = body.get("target_idx")
                             self._send_json(
@@ -4513,7 +4531,6 @@ def create_studio_server(
                                 session.virtual_spot_follower.set_target(int(body.get("target_idx", 6)))
                             )
                             return
-                        self.send_error(HTTPStatus.NOT_FOUND, "Unknown virtual-spot follow endpoint")
                     except Exception as exc:
                         self._send_json({"ok": False, "error": str(exc)}, status=400)
                     return

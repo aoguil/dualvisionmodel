@@ -26,6 +26,7 @@
 #include "dv_types.h"
 #include "http_server.h"
 #include "voa_preview.h"
+#include "virtual_spot.h"
 #include "tracker_core.h"
 #include "v4l2_stereo.h"
 
@@ -71,6 +72,30 @@ static void dv_on_http_aa55_manual(const dv_aa55_manual_req_t *req, void *user_c
     cmd.red_ma = req->red_ma;
     cmd.ir_ma = req->ir_ma;
     aa55_set_manual(follow, &cmd);
+}
+
+typedef struct dv_vspot_cb_ctx {
+    dv_vspot_follower_t *follower;
+    aa55_link *aa;
+} dv_vspot_cb_ctx_t;
+
+static bool dv_on_http_vspot_follow(const char *action, int target_idx,
+                                    dv_vspot_follow_status_t *out, void *user_ctx) {
+    dv_vspot_cb_ctx_t *ctx = (dv_vspot_cb_ctx_t *)user_ctx;
+    if (!ctx || !ctx->follower || !action) {
+        return false;
+    }
+    if (strcmp(action, "start") == 0) {
+        return dv_vspot_follow_start(ctx->follower, target_idx, out);
+    }
+    if (strcmp(action, "stop") == 0) {
+        dv_vspot_follow_stop(ctx->follower, ctx->aa, out);
+        return true;
+    }
+    if (strcmp(action, "target") == 0) {
+        return dv_vspot_follow_set_target(ctx->follower, target_idx, out);
+    }
+    return false;
 }
 
 static double dv_signed_delta_ms(uint64_t a_us, uint64_t b_us) {
@@ -425,6 +450,8 @@ static void dv_print_usage(const char *prog) {
         "  --voa-headless-diag   Read-only numeric VOA evaluation without image encoding\n"
         "  --voa-headless-log PATH  Write bounded numeric JSONL (optional)\n"
         "  --voa-headless-max-records N  JSONL record limit (default 2000, max 100000)\n"
+        "  --vspot-pitch-diag PATH  Opt-in bounded Pitch calc/UART correlation JSONL (default off)\n"
+        "  --vspot-pitch-diag-max N Pitch diag record limit (default 2000, max 20000)\n"
         "  --mock-mode           Run synthetic 30fps loop without V4L2/RKNN hardware\n"
         "  -h, --help            Show this help\n",
         prog);
@@ -615,7 +642,7 @@ int main(int argc, char **argv) {
     char uart_path[DV_MAX_PATH_LEN];
     uart_path[0] = '\0';
     int uart_baud = 115200;
-    bool custom_vblank=false,custom_delay=false;
+    bool custom_vblank=false,custom_delay=false,custom_cam1_exp=false,custom_cam1_gain=false;
     const char *follow_path=NULL, *follow_signs=NULL;
     aa55_link *follow=NULL;
     aa55_options aa={0};
@@ -631,6 +658,10 @@ int main(int argc, char **argv) {
     uint64_t voa_headless_max_records = 2000u;
     FILE *voa_headless_log_fp = NULL;
     uint64_t voa_headless_written = 0u;
+    const char *vspot_pitch_diag_path = NULL;
+    size_t vspot_pitch_diag_max = 2000u;
+    dv_vspot_pitch_diag_t vspot_pitch_diag;
+    memset(&vspot_pitch_diag, 0, sizeof(vspot_pitch_diag));
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -690,8 +721,10 @@ int main(int argc, char **argv) {
             } else if (strcmp(arg, "--cam1-flip") == 0 && dv_parse_int(val, &iv)) {
                 cam1_cfg.flip_180 = iv ? 1 : 0;
             } else if (strcmp(arg, "--cam1-exp") == 0 && dv_parse_int(val, &iv)) {
+                custom_cam1_exp = true;
                 cam1_cfg.exposure = iv;
             } else if (strcmp(arg, "--cam1-gain") == 0 && dv_parse_int(val, &iv)) {
+                custom_cam1_gain = true;
                 cam1_cfg.gain = iv;
             } else if (strcmp(arg, "--cam1-vblank") == 0 && dv_parse_int(val, &iv)) {
                 custom_vblank=true;
@@ -740,6 +773,10 @@ int main(int argc, char **argv) {
                 voa_headless_log_path = val;
             } else if (strcmp(arg, "--voa-headless-max-records") == 0 && dv_parse_int(val, &iv) && iv > 0 && iv <= 100000) {
                 voa_headless_max_records = (uint64_t)iv;
+            } else if (strcmp(arg, "--vspot-pitch-diag") == 0 && val[0] != '\0') {
+                vspot_pitch_diag_path = val;
+            } else if (strcmp(arg, "--vspot-pitch-diag-max") == 0 && dv_parse_int(val, &iv) && iv > 0 && iv <= 20000) {
+                vspot_pitch_diag_max = (size_t)iv;
             } else if (strcmp(arg, "--trial-dir") == 0 && val[0] != '\0') {
                 dv_copy_str(http_cfg.trial_dir, sizeof(http_cfg.trial_dir), val);
             } else if (strcmp(arg, "--target") == 0 && dv_parse_int(val, &iv) && iv >= 0 && iv <= 9) {
@@ -779,6 +816,9 @@ int main(int argc, char **argv) {
         cam1_cfg.raw_bits=12;
         cam1_cfg.vertical_blanking=0;
         if (!custom_delay) cam1_cfg.start_delay_us=0;
+        /* IMX415 analogue_gain is in 0.3 dB steps (0 = 1x); never inherit GC2093 gain=64 (+19.2 dB). */
+        if (!custom_cam1_exp) cam1_cfg.exposure=1500;
+        if (!custom_cam1_gain) cam1_cfg.gain=0;
     }
     if (voa_prev_cfg.enabled &&
         (follow_path || uart_path[0] || follow_signs || aa.web_dark || aa.yaw_only || aa.v12 ||
@@ -841,6 +881,9 @@ int main(int argc, char **argv) {
     memset(&cam1_w, 0, sizeof(cam1_w));
     dv_tracker_t *tracker = NULL, *motion = NULL;
     follow_filter filter = {0};
+    dv_vspot_follower_t vspot_follower;
+    dv_vspot_follow_init(&vspot_follower, NULL);
+    dv_vspot_cb_ctx_t vspot_cb_ctx = {&vspot_follower, NULL};
     dv_stm32_uart_t *uart = NULL;
     dv_http_server_t *http = NULL;
     FILE *head_log = NULL;
@@ -974,6 +1017,18 @@ int main(int argc, char **argv) {
             dv_http_set_follow_control(http, aa55_web_control, follow);
             if (!aa.web_dark) dv_http_set_aa55_manual(http, dv_on_http_aa55_manual, follow);
         }
+    }
+    vspot_cb_ctx.aa = follow;
+    if (vspot_pitch_diag_path) {
+        if (!dv_vspot_pitch_diag_init(&vspot_pitch_diag, vspot_pitch_diag_path, vspot_pitch_diag_max)) {
+            fprintf(stderr, "[dualvisiond] failed to init --vspot-pitch-diag %s\n", vspot_pitch_diag_path);
+            exit_code = 6;
+            goto cleanup;
+        }
+        dv_vspot_pitch_diag_attach(&vspot_follower, &vspot_pitch_diag, follow);
+    }
+    if (http && !voa_prev_cfg.enabled) {
+        dv_http_set_vspot_follow(http, dv_on_http_vspot_follow, &vspot_cb_ctx);
     }
     if (http && http_cfg.trial_dir[0] != '\0') {
         dv_trial_caps_t tcaps;
@@ -1170,8 +1225,9 @@ int main(int argc, char **argv) {
 
             dv_http_publish_status(http, &snap);
 
-            if (voa_prev_cfg.enabled) {
-                /* Ensure synthetic 3D facial mesh in cam0 frame spans the v56 ray in mock mode */
+            /* In mock mode, populate a synthetic 3D face mesh centered near the v56 ray
+             * so both /api/virtual-spot/state and /api/voa/preview exercise full 3D ray-surface math. */
+            if (snap.nir25.points[NIR25_P6_NOSE_TIP].source == NIR25_SOURCE_MISSING || voa_prev_cfg.enabled) {
                 double fx_c = 22.0 + 16.0 * sin(phase);
                 double fy_c = 2.0 + 6.0 * cos(phase * 0.7);
                 double fz_c = 560.0;
@@ -1193,6 +1249,20 @@ int main(int argc, char **argv) {
                     snap.cam1_w = (int)dvsc_cal.w1;
                     snap.cam1_h = (int)dvsc_cal.h1;
                 }
+            }
+
+            {
+                dv_vspot_eval_result_t vs_ev;
+                dv_vspot_follow_status_t vs_fl;
+                if (!voa_prev_cfg.enabled) {
+                    dv_vspot_follow_step(&vspot_follower, &snap, have_dvsc_cal ? &dvsc_cal : NULL, t_n25_end, NULL);
+                }
+                dv_vspot_eval(&snap, have_dvsc_cal ? &dvsc_cal : NULL, &vs_ev);
+                dv_vspot_follow_get_status(&vspot_follower, &vs_fl);
+                dv_http_publish_vspot(http, &vs_ev, &vs_fl, have_dvsc_cal ? &dvsc_cal : NULL);
+            }
+
+            if (voa_prev_cfg.enabled) {
                 bool mock_drop_window = http_cfg.voa_headless_diag && (getenv("DV_VOA_MOCK_DROP_PHASE") != NULL) &&
                                         (snap.seq >= 25u && snap.seq <= 34u);
                 if (mock_drop_window) {
@@ -1573,6 +1643,16 @@ int main(int argc, char **argv) {
             }
 
             dv_http_publish_status(http, &snap);
+            if (!voa_prev_cfg.enabled) {
+                dv_vspot_follow_step(&vspot_follower, &snap, have_dvsc_cal ? &dvsc_cal : NULL, t_done, follow);
+            }
+            {
+                dv_vspot_eval_result_t vs_ev;
+                dv_vspot_follow_status_t vs_fl;
+                dv_vspot_eval(&snap, have_dvsc_cal ? &dvsc_cal : NULL, &vs_ev);
+                dv_vspot_follow_get_status(&vspot_follower, &vs_fl);
+                dv_http_publish_vspot(http, &vs_ev, &vs_fl, have_dvsc_cal ? &dvsc_cal : NULL);
+            }
 
             if (voa_prev_cfg.enabled) {
                 dv_voa_preview_t voa_prev;
@@ -1635,10 +1715,18 @@ cleanup:
     if (http) {
         dv_http_set_follow_control(http, NULL, NULL);
         dv_http_set_aa55_manual(http, NULL, NULL);
+        dv_http_set_vspot_follow(http, NULL, NULL);
     }
+    dv_vspot_follow_destroy(&vspot_follower, follow);
     fprintf(stderr, "[dualvisiond] shutdown: stopping aa55...\n");
     fflush(stderr);
     aa55_stop(follow);
+    if (vspot_pitch_diag.enabled) {
+        if (!dv_vspot_pitch_diag_flush_and_destroy(&vspot_pitch_diag)) {
+            fprintf(stderr, "[dualvisiond] warn: failed to flush --vspot-pitch-diag %s\n",
+                    vspot_pitch_diag_path ? vspot_pitch_diag_path : "");
+        }
+    }
     dv_send_safe_hold(uart, ++gb01_seq, dv_now_us(), true);
     /* Close V4L2 streams promptly before HTTP/RKNN teardown so rkcif never
      * stalls on un-dequeued DMA buffers during shutdown. */

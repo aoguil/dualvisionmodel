@@ -17,7 +17,7 @@ host: $(HOST_DIR)/rv1126b_flame_bench $(HOST_DIR)/rv1126b_head_cli $(HOST_DIR)/r
 rv1126b: $(RV_DIR)/rv1126b_flame_bench $(RV_DIR)/rv1126b_head_cli $(RV_DIR)/rv1126b_rknn_probe $(RV_DIR)/rv1126b_live_stream $(RV_DIR)/rv1126b_nir25_cli $(RV_DIR)/rv1126b_gb01_cli $(RV_DIR)/rv1126b_voa_shadow_cli $(RV_DIR)/dualvisiond
 
 DV_LIB_SRCS := nir25/core.c nir25/stereo.c nir25/wire.c nir25/json.c gimbal/gb01.c
-DV_DAEMON_SRCS := dv_jpeg.c dualvisiond/raw10_roi.c dualvisiond/rknn_detector.c dualvisiond/tracker_core.c dualvisiond/stm32_uart.c dualvisiond/aa55_follow.c dualvisiond/v4l2_stereo.c dualvisiond/voa_preview.c dualvisiond/http_server.c dualvisiond/main.c
+DV_DAEMON_SRCS := dv_jpeg.c dualvisiond/raw10_roi.c dualvisiond/rknn_detector.c dualvisiond/tracker_core.c dualvisiond/stm32_uart.c dualvisiond/aa55_follow.c dualvisiond/v4l2_stereo.c dualvisiond/voa_shadow.c dualvisiond/voa_preview.c dualvisiond/virtual_spot.c dualvisiond/http_server.c dualvisiond/main.c
 DV_DAEMON_HDRS := nir25_contract.h $(wildcard nir25/*.h) gimbal/gb01.h $(wildcard dualvisiond/*.h)
 
 MOTION_DIR := dualvisiond/motion

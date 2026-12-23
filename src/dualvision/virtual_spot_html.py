@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+import urllib.error
 import urllib.request
 
 import cv2
@@ -152,6 +153,7 @@ def compute_live_virtual_spot_state(
 
     return {
         "ok": True,
+        "compute_owner": "mac_fallback",
         "readonly_notice": "纯计算只读 · 不开光 · 不动电机 · 不发 UART 指令",
         "approximation_badge": "CAD 近似光轴 (v56 机械代理 · 未做光学标定)",
         "seq": st.get("seq"),
@@ -213,6 +215,64 @@ def compute_live_virtual_spot_state(
     }
 
 
+def fetch_board_virtual_spot_state(
+    daemon_url: str,
+    *,
+    timeout: float = 1.5,
+) -> dict[str, Any] | None:
+    """Fetch 100% board-computed /api/virtual-spot/state (zero Mac calculation).
+
+    Returns None only if the daemon returns HTTP 404 (legacy binary without board virtual-spot).
+    """
+    base = daemon_url.rstrip("/")
+    req = urllib.request.Request(f"{base}/api/virtual-spot/state", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if int(resp.status) != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("compute_owner", "board")
+                return data
+            return None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+
+
+def proxy_board_virtual_spot_follow(
+    daemon_url: str,
+    action: str,
+    body: dict[str, Any] | None = None,
+    *,
+    timeout: float = 1.5,
+) -> tuple[int, dict[str, Any]] | None:
+    """Proxy POST /api/virtual-spot/follow/{start,stop,target} directly to board dualvisiond.
+
+    Returns None only if the daemon returns HTTP 404 (legacy binary).
+    """
+    base = daemon_url.rstrip("/")
+    raw = json.dumps(body or {}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}/api/virtual-spot/follow/{action}",
+        data=raw,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status), json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        try:
+            payload = json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            payload = {"ok": False, "error": f"HTTP {exc.code}"}
+        return int(exc.code), payload
+
+
 def render_virtual_spot_html() -> str:
     return """<!doctype html>
 <html lang="zh-CN">
@@ -259,10 +319,12 @@ def render_virtual_spot_html() -> str:
 <header>
   <div class="title">
     <span>实时虚拟光点 3D 落点 & 无光跟随</span>
-    <span class="badge badge-amber">CAD 近似光轴 (v56 · 方向已实测 +1/+1)</span>
+    <span id="compute-badge" class="badge badge-mint">板端独立运算 · 网页仅显示</span>
+    <span class="badge badge-amber">CAD 近似光轴 (v56 · +1/+1)</span>
     <span class="badge badge-mint">强制无光 · RED=0 / IR=0</span>
   </div>
   <div style="display:flex; gap:14px; align-items:center;">
+    <a class="nav" href="/voa-preview">VOA 只读预览</a>
     <a class="nav" href="/formal-calib">正式双目标定</a>
     <a class="nav" href="/">主控制台</a>
   </div>
@@ -360,7 +422,7 @@ function startPreviewLoop(imgEl, url) {
   tick();
 }
 
-function drawOverlay(canvas, size, ptsUv, triangles, spotUv, rayRefUv, p12Idx = 12, p6Idx = 6) {
+function drawOverlay(canvas, size, ptsUv, triangles, spotUv, rayRefUv, targetIdx = 6, p12Idx = 12, p6Idx = 6) {
   const rect = canvas.getBoundingClientRect();
   const w = Math.max(1, Math.round(rect.width));
   const h = Math.max(1, Math.round(rect.height));
@@ -406,7 +468,15 @@ function drawOverlay(canvas, size, ptsUv, triangles, spotUv, rayRefUv, p12Idx = 
       ctx.closePath();
       ctx.stroke();
     }
-    // Draw P6 (nose) & P12 (chin)
+    // Draw all valid observed/template landmarks subtly, then highlight P6, P12, and selected target
+    for (let i = 0; i < ptsUv.length; i++) {
+      const p = ptsUv[i];
+      if (!p || (p[0] <= 0 && p[1] <= 0)) continue;
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.72)';
+      ctx.beginPath();
+      ctx.arc(p[0] * sx, p[1] * sy, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
     for (const [idx, color, tag] of [[p6Idx, '#34d399', 'P6'], [p12Idx, '#fbbf24', 'P12']]) {
       const p = ptsUv[idx];
       if (p && (p[0] > 0 || p[1] > 0)) {
@@ -416,6 +486,16 @@ function drawOverlay(canvas, size, ptsUv, triangles, spotUv, rayRefUv, p12Idx = 
         ctx.fill();
         ctx.font = '11px monospace';
         ctx.fillText(tag, p[0] * sx + 6, p[1] * sy - 4);
+      }
+    }
+    if (Number.isInteger(targetIdx) && ptsUv[targetIdx]) {
+      const tp = ptsUv[targetIdx];
+      if (tp && (tp[0] > 0 || tp[1] > 0)) {
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(tp[0] * sx, tp[1] * sy, 8, 0, Math.PI * 2);
+        ctx.stroke();
       }
     }
   }
@@ -485,11 +565,25 @@ async function pollState() {
       : '最近关键点：—';
 
     document.getElementById('stream-meta').textContent = `${d.track_state || '—'} · ${d.fps ?? '—'} fps`;
+    const cbEl = document.getElementById('compute-badge');
+    if (cbEl) {
+      if (d.compute_owner === 'board') {
+        cbEl.textContent = '板端独立运算 · 网页仅显示';
+        cbEl.className = 'badge badge-mint';
+      } else {
+        cbEl.textContent = 'Mac 兼容回退模式';
+        cbEl.className = 'badge badge-amber';
+      }
+    }
     const aa = d.aa55 || {};
     const fl = d.follow || {};
     const flPill = document.getElementById('follow-pill');
-    if (fl.active) {
-      flPill.textContent = `无光跟随中 · ${fl.state || 'TRACKING'} (${fl.target_label || 'P6'})`;
+    if (fl.state === 'ERROR') {
+      flPill.textContent = `跟随异常 · ${fl.last_error || '请检查板端串口 --follow-uart'}`;
+      flPill.className = 'badge badge-amber';
+    } else if (fl.active) {
+      const srcTag = fl.target_source && fl.target_source !== 'none' ? ` · ${fl.target_source}` : '';
+      flPill.textContent = `板端无光跟随中 · ${fl.state || 'TRACKING'} (${fl.target_label || 'P6'}${srcTag})`;
       flPill.className = 'badge badge-mint';
     } else {
       flPill.textContent = `未开启 (${fl.state || 'IDLE'})`;
@@ -502,8 +596,9 @@ async function pollState() {
     document.getElementById('c0-info').textContent = vs.spot_cam0_uv ? `spot=(${vs.spot_cam0_uv[0]}, ${vs.spot_cam0_uv[1]})` : 'no hit';
     document.getElementById('c1-info').textContent = vs.spot_cam1_uv ? `spot=(${vs.spot_cam1_uv[0]}, ${vs.spot_cam1_uv[1]})` : 'no hit';
 
-    drawOverlay(cv0, d.cam0_size, d.cam0_uv, d.triangles, vs.spot_cam0_uv, vs.ray_ref_cam0_uv);
-    drawOverlay(cv1, d.cam1_size, d.cam1_uv, d.triangles, vs.spot_cam1_uv, vs.ray_ref_cam1_uv);
+    const tgtIdx = Number.isInteger(fl.target_idx) ? fl.target_idx : parseInt(document.getElementById('sel-target').value, 10);
+    drawOverlay(cv0, d.cam0_size, d.cam0_uv, d.triangles, vs.spot_cam0_uv, vs.ray_ref_cam0_uv, tgtIdx);
+    drawOverlay(cv1, d.cam1_size, d.cam1_uv, d.triangles, vs.spot_cam1_uv, vs.ray_ref_cam1_uv, tgtIdx);
   } catch (e) {
     const stEl = document.getElementById('spot-status');
     stEl.textContent = '连接异常';
@@ -514,7 +609,15 @@ async function pollState() {
 
 async function apiPost(url, body) {
   const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
-  return await r.json();
+  const data = await r.json();
+  if (!r.ok && data && data.error) {
+    const flPill = document.getElementById('follow-pill');
+    if (flPill) {
+      flPill.textContent = `操作被拒绝 · ${data.error}`;
+      flPill.className = 'badge badge-amber';
+    }
+  }
+  return data;
 }
 document.getElementById('btn-follow-start').addEventListener('click', () => {
   const idx = parseInt(document.getElementById('sel-target').value, 10);

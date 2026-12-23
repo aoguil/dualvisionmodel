@@ -44,9 +44,15 @@ struct aa55_link {
     size_t used, queued;
     aa55_manual_cmd_t manual;
     uint64_t manual_expire_us;
+    bool manual_diag_sent;
+    aa55_manual_tx_diag_fn manual_tx_diag_cb;
+    void *manual_tx_diag_ctx;
     dv_aa55_rx_sample_t rx_ring[DV_AA55_HIST_CAP];
     size_t rx_ring_head;
     size_t rx_ring_count;
+    sample att_hist[64];
+    size_t att_hist_head;
+    size_t att_hist_count;
 };
 
 static uint64_t mono(void) {
@@ -104,7 +110,7 @@ static bool dark_ready(const aa55_link *l, uint64_t now) {
     return l->options.web_dark && !l->quit && !t->dark_fault && l->dark_samples>=10 &&
            t->link_ok && now-l->status_ts<=70000 && t->current_valid &&
            !t->act_red_ma && !t->act_ir_ma && fabs(t->act_yaw_deg)<=80 &&
-           t->act_pitch_deg>=1 && t->act_pitch_deg<=42 &&
+           t->act_pitch_deg>=1 && t->act_pitch_deg<=60 &&
            l->vision.ts && now-l->vision.ts<=180000 && !l->assisted;
 }
 
@@ -174,6 +180,69 @@ void aa55_get_telemetry(const aa55_link *l, dv_aa55_telemetry_t *out) {
     }
     if (now-l->batt_ts>3000000) out->batt_valid=false;
     pthread_mutex_unlock(mu);
+}
+
+bool aa55_lookup_attitude_at(const aa55_link *l,
+                             uint64_t query_ts_us,
+                             uint64_t max_interp_gap_us,
+                             uint64_t max_stale_us,
+                             double *out_yaw_deg,
+                             double *out_pitch_deg,
+                             uint64_t *out_ref_ts_us) {
+    if (!l || query_ts_us == 0u) return false;
+    pthread_mutex_t *mu = (pthread_mutex_t *)&l->mu;
+    pthread_mutex_lock(mu);
+    const size_t cap = sizeof(l->att_hist) / sizeof(l->att_hist[0]);
+    const size_t n = l->att_hist_count < cap ? l->att_hist_count : cap;
+    if (n == 0u) {
+        pthread_mutex_unlock(mu);
+        return false;
+    }
+    const size_t start = (l->att_hist_head + cap - n) % cap;
+    const sample *oldest = &l->att_hist[start];
+    const sample *newest = &l->att_hist[(start + n - 1u) % cap];
+    bool ok = false;
+    double y = 0.0, p = 0.0;
+    uint64_t ref_ts = 0u;
+
+    if (query_ts_us < oldest->ts) {
+        if ((oldest->ts - query_ts_us) <= max_stale_us) {
+            y = oldest->angle[0];
+            p = oldest->angle[1];
+            ref_ts = oldest->ts;
+            ok = true;
+        }
+    } else if (query_ts_us >= newest->ts) {
+        if ((query_ts_us - newest->ts) <= max_stale_us) {
+            y = newest->angle[0];
+            p = newest->angle[1];
+            ref_ts = newest->ts;
+            ok = true;
+        }
+    } else {
+        for (size_t i = 0u; i + 1u < n; ++i) {
+            const sample *s0 = &l->att_hist[(start + i) % cap];
+            const sample *s1 = &l->att_hist[(start + i + 1u) % cap];
+            if (s0->ts <= query_ts_us && query_ts_us <= s1->ts) {
+                uint64_t dt = s1->ts - s0->ts;
+                if (dt <= max_interp_gap_us) {
+                    double alpha = (dt > 0u) ? ((double)(query_ts_us - s0->ts) / (double)dt) : 0.0;
+                    y = s0->angle[0] + alpha * (s1->angle[0] - s0->angle[0]);
+                    p = s0->angle[1] + alpha * (s1->angle[1] - s0->angle[1]);
+                    ref_ts = query_ts_us;
+                    ok = true;
+                }
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(mu);
+    if (ok) {
+        if (out_yaw_deg) *out_yaw_deg = y;
+        if (out_pitch_deg) *out_pitch_deg = p;
+        if (out_ref_ts_us) *out_ref_ts_us = ref_ts;
+    }
+    return ok;
 }
 
 static void put16(uint8_t *p, uint16_t n) {
@@ -263,20 +332,33 @@ static bool send_locked(aa55_link *l, const double a[2], bool motor, uint64_t vi
     return true;
 }
 
+void aa55_set_manual_tx_diag(aa55_link *l, aa55_manual_tx_diag_fn cb, void *user_ctx) {
+    if (!l) return;
+    pthread_mutex_lock(&l->mu);
+    l->manual_tx_diag_cb = cb;
+    l->manual_tx_diag_ctx = user_ctx;
+    pthread_mutex_unlock(&l->mu);
+}
+
 void aa55_set_manual(aa55_link *l, const aa55_manual_cmd_t *cmd) {
     if (!l) return;
     pthread_mutex_lock(&l->mu);
     if (l->options.web_dark) { pthread_mutex_unlock(&l->mu); return; }
+    if (l->manual_tx_diag_cb && l->manual.active && l->manual.diag_seq > 0u && !l->manual_diag_sent) {
+        const char *why = (!cmd || !cmd->active) ? "disarmed_before_tx" : "overwritten_before_tx";
+        l->manual_tx_diag_cb(l->manual.diag_seq, false, 0, mono(), why, l->manual_tx_diag_ctx);
+    }
     if (!cmd || !cmd->active) {
         memset(&l->manual, 0, sizeof(l->manual));
         l->manual_expire_us = 0;
+        l->manual_diag_sent = false;
     } else {
         aa55_manual_cmd_t m = *cmd;
         if (!isfinite(m.yaw_deg)) m.yaw_deg = 0.0;
         if (!isfinite(m.pitch_deg)) m.pitch_deg = 0.0;
-        if (m.yaw_deg < -60.0) m.yaw_deg = -60.0;
-        if (m.yaw_deg > 60.0) m.yaw_deg = 60.0;
-        if (m.pitch_deg < -60.0) m.pitch_deg = -60.0;
+        if (m.yaw_deg < -80.0) m.yaw_deg = -80.0;
+        if (m.yaw_deg > 80.0) m.yaw_deg = 80.0;
+        if (m.pitch_deg < 1.0) m.pitch_deg = 1.0;
         if (m.pitch_deg > 60.0) m.pitch_deg = 60.0;
         if (m.red_ma < 0) m.red_ma = 0;
         if (m.red_ma > RED_MAX_MA) m.red_ma = RED_MAX_MA;
@@ -287,6 +369,7 @@ void aa55_set_manual(aa55_link *l, const aa55_manual_cmd_t *cmd) {
             m=(aa55_manual_cmd_t){.active=true};
         }
         l->manual = m;
+        l->manual_diag_sent = false;
         /* 2.5s browser heartbeat watchdog: auto-disarms & cuts light if UI disconnects. */
         l->manual_expire_us = mono() + UINT64_C(2500000);
     }
@@ -329,9 +412,21 @@ static bool send_manual_locked(aa55_link *l) {
         } else break;
     }
     if (sent != len) {
+        uint64_t tx_ts = mono();
+        if (l->manual_tx_diag_cb && m->diag_seq > 0u) {
+            l->manual_tx_diag_cb(m->diag_seq, false, pitch, tx_ts, "uart_tx_timeout", l->manual_tx_diag_ctx);
+            l->manual_diag_sent = true;
+        }
         t->tx_timeouts++;
         t->link_ok = false;
         return false;
+    }
+    {
+        uint64_t tx_ts = mono();
+        if (l->manual_tx_diag_cb && m->diag_seq > 0u) {
+            l->manual_tx_diag_cb(m->diag_seq, true, pitch, tx_ts, NULL, l->manual_tx_diag_ctx);
+            l->manual_diag_sent = true;
+        }
     }
     t->tx_frames++;
     t->last_ctl = ctl;
@@ -406,6 +501,12 @@ static int receive(aa55_link *l,sample *out) {
                     else {
                         *out=(sample){mono(),{y,p}};
                         l->status_ts=out->ts;
+                        {
+                            const size_t cap = sizeof(l->att_hist) / sizeof(l->att_hist[0]);
+                            l->att_hist[l->att_hist_head] = *out;
+                            l->att_hist_head = (l->att_hist_head + 1u) % cap;
+                            if (l->att_hist_count < cap) l->att_hist_count++;
+                        }
                         if (l->options.voa_telemetry_history) {
                             l->rx_ring[l->rx_ring_head] = (dv_aa55_rx_sample_t){
                                 .rx_ts_us = out->ts,
@@ -470,8 +571,8 @@ static void *pump(void *arg) {
     unsigned run=0,longest=0;
     int blocked[2]={0};
     const double lim_min[2]={-FOLLOW_YAW_DEG, 1.0};
-    const double lim_max[2]={ FOLLOW_YAW_DEG, 42.0};
-    const double limits[2]={FOLLOW_YAW_DEG,45};
+    const double lim_max[2]={ FOLLOW_YAW_DEG, 60.0};
+    const double limits[2]={FOLLOW_YAW_DEG, 60.0};
     double cmd[2]={0},speed[2]={0},locked_tgt[2]={0};
     bool moving[2]={false,false};
     uint64_t settle_until[2]={0,0};
@@ -620,8 +721,13 @@ static void *pump(void *arg) {
         l->queued=l->used;
         bool manual_live = !l->quit && l->manual.active && mono() < l->manual_expire_us;
         if (l->manual.active && !manual_live) {
+            if (l->manual_tx_diag_cb && l->manual.diag_seq > 0u && !l->manual_diag_sent) {
+                const char *why = l->quit ? "shutdown_before_tx" : "watchdog_expired";
+                l->manual_tx_diag_cb(l->manual.diag_seq, false, 0, mono(), why, l->manual_tx_diag_ctx);
+            }
             memset(&l->manual, 0, sizeof(l->manual));
             l->manual_expire_us = 0;
+            l->manual_diag_sent = false;
         }
         bool sent;
         if (manual_live) {

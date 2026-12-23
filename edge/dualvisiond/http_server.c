@@ -5,6 +5,10 @@
 #include "motion_ui.h"
 #include "dv_jpeg.h"
 
+#ifdef DV_HTTP_TEST_VSPOT_PRE_CALL_HOOK
+extern void dv_http_test_vspot_pre_call_hook(void);
+#endif
+
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -256,6 +260,17 @@ struct dv_http_server {
     void *follow_ctx;
     dv_aa55_manual_fn aa55_manual_cb;
     void *aa55_manual_ctx;
+    dv_vspot_follow_action_fn vspot_follow_cb;
+    void *vspot_follow_ctx;
+    pthread_cond_t vspot_cb_cv;
+    bool vspot_cb_cv_init;
+    uint32_t vspot_cb_inflight;
+    bool vspot_cb_closing;
+    dv_vspot_eval_result_t vspot_eval;
+    dv_vspot_follow_status_t vspot_follow_st;
+    bool vspot_has_eval;
+    bool vspot_has_calib;
+    double vspot_baseline_mm;
     /* Atomic same-pair read-only VOA preview bundle (overlay + paired JPEGs) */
     dv_voa_preview_t voa_preview;
     bool voa_preview_valid;
@@ -742,6 +757,228 @@ static void dv_format_voa_telemetry_json(const dv_status_snapshot_t *s, dv_sb_t 
         );
     }
     dv_sb_append_str(sb, "]}}");
+}
+
+static void dv_append_vspot_follow_json(dv_sb_t *sb, const dv_vspot_follow_status_t *fl) {
+    dv_sb_append_fmt(sb, "{\"active\":%s,\"state\":", dv_bool_str(fl->active));
+    dv_sb_append_json_str(sb, fl->state[0] ? fl->state : "IDLE");
+    dv_sb_append_fmt(sb, ",\"target_idx\":%d,\"target_label\":", fl->target_idx);
+    dv_sb_append_json_str(sb, dv_vspot_landmark_label(fl->target_idx));
+    dv_sb_append_fmt(sb, ",\"zero_light_enforced\":%s,\"err_yaw_deg\":",
+                     dv_bool_str(fl->zero_light_enforced));
+    if (fl->has_err && isfinite(fl->err_yaw_deg)) {
+        dv_sb_append_fmt(sb, "%.2f", fl->err_yaw_deg);
+    } else {
+        dv_sb_append_str(sb, "null");
+    }
+    dv_sb_append_str(sb, ",\"err_pitch_deg\":");
+    if (fl->has_err && isfinite(fl->err_pitch_deg)) {
+        dv_sb_append_fmt(sb, "%.2f", fl->err_pitch_deg);
+    } else {
+        dv_sb_append_str(sb, "null");
+    }
+    dv_sb_append_str(sb, ",\"cmd_yaw_deg\":");
+    if (fl->has_cmd && isfinite(fl->cmd_yaw_deg)) {
+        dv_sb_append_fmt(sb, "%.2f", fl->cmd_yaw_deg);
+    } else {
+        dv_sb_append_str(sb, "null");
+    }
+    dv_sb_append_str(sb, ",\"cmd_pitch_deg\":");
+    if (fl->has_cmd && isfinite(fl->cmd_pitch_deg)) {
+        dv_sb_append_fmt(sb, "%.2f", fl->cmd_pitch_deg);
+    } else {
+        dv_sb_append_str(sb, "null");
+    }
+    dv_sb_append_str(sb, ",\"target_source\":");
+    dv_sb_append_json_str(sb, fl->target_source[0] ? fl->target_source : "none");
+    dv_sb_append_str(sb, ",\"last_error\":");
+    if (fl->last_error[0] != '\0') {
+        dv_sb_append_json_str(sb, fl->last_error);
+    } else {
+        dv_sb_append_str(sb, "null");
+    }
+    dv_sb_append_str(sb, "}");
+}
+
+static void dv_format_vspot_state_json(const dv_status_snapshot_t *s,
+                                       const dv_vspot_eval_result_t *ev,
+                                       const dv_vspot_follow_status_t *fl,
+                                       bool has_calib,
+                                       double baseline_mm,
+                                       dv_sb_t *sb) {
+    dv_sb_append_str(sb,
+        "{\"ok\":true,\"compute_owner\":\"board\","
+        "\"readonly_notice\":\"\xe6\x9d\xbf\xe7\xab\xaf\xe7\x8b\xac\xe7\xab\x8b\xe8\xbf\x90\xe7\xae\x97 \xc2\xb7 \xe5\xbc\xba\xe5\x88\xb6\xe6\x97\xa0\xe5\x85\x89 RED=0/IR=0\","
+        "\"approximation_badge\":\"CAD \xe8\xbf\x91\xe4\xbc\xbc\xe5\x85\x89\xe8\xbd\xb4 (v56 \xe6\x9c\xba\xe6\xa2\xb0\xe4\xbb\xa3\xe7\x90\x86 \xc2\xb7 \xe6\x9d\xbf\xe7\xab\xaf\xe8\xae\xa1\xe7\xae\x97)\","
+        "\"seq\":");
+    dv_sb_append_fmt(sb, "%" PRIu64 ",\"fps\":%.1f,\"sync_delta_ms\":%.2f,\"track_state\":",
+                     s->seq,
+                     isfinite(s->fps) ? s->fps : 0.0,
+                     isfinite(s->sync_delta_ms) ? s->sync_delta_ms : 0.0);
+    dv_sb_append_json_str(sb, dv_track_state_name(s->track_state));
+    dv_sb_append_fmt(sb,
+                     ",\"cam0_face_ok\":%s,\"cam1_face_ok\":%s"
+                     ",\"cam0_size\":[%d,%d],\"cam1_size\":[%d,%d]",
+                     dv_bool_str(s->cam0_face_ok),
+                     dv_bool_str(s->cam1_face_ok),
+                     s->cam0_w > 0 ? s->cam0_w : 3840,
+                     s->cam0_h > 0 ? s->cam0_h : 2160,
+                     s->cam1_w > 0 ? s->cam1_w : 1920,
+                     s->cam1_h > 0 ? s->cam1_h : 1080);
+
+    dv_sb_append_str(sb, ",\"cam0_uv\":[");
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        dv_sb_append_str(sb, "[");
+        dv_sb_append_double(sb, s->cam0_uv[i][0]);
+        dv_sb_append_str(sb, ",");
+        dv_sb_append_double(sb, s->cam0_uv[i][1]);
+        dv_sb_append_str(sb, "]");
+    }
+    dv_sb_append_str(sb, "],\"cam1_uv\":[");
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        dv_sb_append_str(sb, "[");
+        dv_sb_append_double(sb, s->cam1_uv[i][0]);
+        dv_sb_append_str(sb, ",");
+        dv_sb_append_double(sb, s->cam1_uv[i][1]);
+        dv_sb_append_str(sb, "]");
+    }
+    dv_sb_append_str(sb, "],\"points_3d\":[");
+    for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        const nir25_solved_point_t *p = &s->nir25.points[i];
+        dv_sb_append_str(sb, "{\"xyz_mm\":[");
+        dv_sb_append_double(sb, p->xyz_cam0_mm[0]);
+        dv_sb_append_str(sb, ",");
+        dv_sb_append_double(sb, p->xyz_cam0_mm[1]);
+        dv_sb_append_str(sb, ",");
+        dv_sb_append_double(sb, p->xyz_cam0_mm[2]);
+        dv_sb_append_fmt(sb, "],\"source\":%u}", (unsigned)p->source);
+    }
+
+    size_t n_tris = 0u;
+    const uint8_t (*tris)[3] = dv_vspot_triangles(&n_tris);
+    dv_sb_append_str(sb, "],\"triangles\":[");
+    for (size_t i = 0; i < n_tris; ++i) {
+        if (i) dv_sb_append_str(sb, ",");
+        dv_sb_append_fmt(sb, "[%u,%u,%u]", (unsigned)tris[i][0], (unsigned)tris[i][1], (unsigned)tris[i][2]);
+    }
+    dv_sb_append_str(sb, "],\"calib\":");
+    if (has_calib && isfinite(baseline_mm)) {
+        dv_sb_append_fmt(sb, "{\"baseline_mm\":%.3f,\"stereo_rms_px\":0.0}", baseline_mm);
+    } else {
+        dv_sb_append_str(sb, "null");
+    }
+
+    dv_sb_append_fmt(sb,
+        ",\"stereo_face_distance\":{\"method\":\"stereo_triangulation_cam0_z\",\"valid_face_points\":%d",
+        ev->valid_face_points);
+    if (ev->has_face_z) {
+        dv_sb_append_fmt(sb,
+            ",\"face_z_mm\":%.1f,\"face_z_cm\":%.1f,\"face_euclid_mm\":%.1f,\"face_euclid_cm\":%.1f",
+            ev->face_z_mm, ev->face_z_mm / 10.0,
+            ev->face_euclid_mm, ev->face_euclid_mm / 10.0);
+    } else {
+        dv_sb_append_str(sb, ",\"face_z_mm\":null,\"face_z_cm\":null,\"face_euclid_mm\":null,\"face_euclid_cm\":null");
+    }
+    if (ev->has_p6_z) {
+        dv_sb_append_fmt(sb, ",\"p6_z_mm\":%.1f,\"p6_z_cm\":%.1f", ev->p6_z_mm, ev->p6_z_mm / 10.0);
+    } else {
+        dv_sb_append_str(sb, ",\"p6_z_mm\":null,\"p6_z_cm\":null");
+    }
+    if (ev->has_p12_z) {
+        dv_sb_append_fmt(sb, ",\"p12_z_mm\":%.1f,\"p12_z_cm\":%.1f}", ev->p12_z_mm, ev->p12_z_mm / 10.0);
+    } else {
+        dv_sb_append_str(sb, ",\"p12_z_mm\":null,\"p12_z_cm\":null}");
+    }
+
+    dv_sb_append_fmt(sb,
+        ",\"aa55\":{\"link_ok\":%s,\"act_yaw_deg\":%.2f,\"act_pitch_deg\":%.2f,\"status_ts_us\":%" PRIu64 "}",
+        dv_bool_str(s->aa55.link_ok),
+        isfinite(s->aa55.act_yaw_deg) ? s->aa55.act_yaw_deg : 0.0,
+        isfinite(s->aa55.act_pitch_deg) ? s->aa55.act_pitch_deg : 0.0,
+        s->aa55.status_ts_us);
+
+    dv_sb_append_fmt(sb, ",\"virtual_spot\":{\"ok\":%s,\"status\":", dv_bool_str(ev->ok));
+    dv_sb_append_json_str(sb, ev->status[0] ? ev->status : "NO_SURFACE");
+    dv_sb_append_str(sb, ",\"approximation_label\":\"v56_cad_proxy_uncalibrated_optics\",\"mesh_mode\":");
+    dv_sb_append_json_str(sb, ev->mesh_mode[0] ? ev->mesh_mode : "none");
+    dv_sb_append_fmt(sb,
+        ",\"valid_triangle_count\":%d"
+        ",\"ray_origin_cam0_mm\":[%.2f,%.2f,%.2f]"
+        ",\"ray_dir_cam0\":[%.4f,%.4f,%.4f]",
+        ev->valid_triangle_count,
+        ev->ray_origin_cam0_mm[0], ev->ray_origin_cam0_mm[1], ev->ray_origin_cam0_mm[2],
+        ev->ray_dir_cam0[0], ev->ray_dir_cam0[1], ev->ray_dir_cam0[2]);
+
+    if (ev->ok) {
+        dv_sb_append_fmt(sb, ",\"spot_cam0_mm\":[%.2f,%.2f,%.2f]",
+                         ev->spot_cam0_mm[0], ev->spot_cam0_mm[1], ev->spot_cam0_mm[2]);
+        if (ev->has_spot_base) {
+            dv_sb_append_fmt(sb, ",\"spot_base_mm\":[%.2f,%.2f,%.2f]",
+                             ev->spot_base_mm[0], ev->spot_base_mm[1], ev->spot_base_mm[2]);
+        } else {
+            dv_sb_append_str(sb, ",\"spot_base_mm\":null");
+        }
+        dv_sb_append_fmt(sb, ",\"forward_distance_mm\":%.2f", ev->forward_distance_mm);
+        if (ev->has_hit_tri) {
+            dv_sb_append_fmt(sb, ",\"hit_triangle_indices\":[%d,%d,%d],\"hit_triangle_labels\":[",
+                             ev->hit_tri[0], ev->hit_tri[1], ev->hit_tri[2]);
+            dv_sb_append_json_str(sb, dv_vspot_landmark_label(ev->hit_tri[0]));
+            dv_sb_append_str(sb, ",");
+            dv_sb_append_json_str(sb, dv_vspot_landmark_label(ev->hit_tri[1]));
+            dv_sb_append_str(sb, ",");
+            dv_sb_append_json_str(sb, dv_vspot_landmark_label(ev->hit_tri[2]));
+            dv_sb_append_str(sb, "]");
+        } else {
+            dv_sb_append_str(sb, ",\"hit_triangle_indices\":null,\"hit_triangle_labels\":null");
+        }
+        if (ev->nearest_landmark_idx >= 0) {
+            dv_sb_append_fmt(sb, ",\"nearest_landmark_idx\":%d,\"nearest_landmark_label\":",
+                             ev->nearest_landmark_idx);
+            dv_sb_append_json_str(sb, dv_vspot_landmark_label(ev->nearest_landmark_idx));
+            dv_sb_append_fmt(sb, ",\"nearest_landmark_dist_mm\":%.2f", ev->nearest_landmark_dist_mm);
+        } else {
+            dv_sb_append_str(sb, ",\"nearest_landmark_idx\":null,\"nearest_landmark_label\":null,\"nearest_landmark_dist_mm\":null");
+        }
+        if (ev->has_dist_p12) {
+            dv_sb_append_fmt(sb, ",\"dist_to_p12_mm\":%.2f", ev->dist_to_p12_mm);
+        } else {
+            dv_sb_append_str(sb, ",\"dist_to_p12_mm\":null");
+        }
+        if (ev->has_dist_p6) {
+            dv_sb_append_fmt(sb, ",\"dist_to_p6_mm\":%.2f", ev->dist_to_p6_mm);
+        } else {
+            dv_sb_append_str(sb, ",\"dist_to_p6_mm\":null");
+        }
+        if (ev->has_spot_uv) {
+            dv_sb_append_fmt(sb, ",\"spot_cam0_uv\":[%.2f,%.2f],\"spot_cam1_uv\":[%.2f,%.2f]",
+                             ev->spot_cam0_uv[0], ev->spot_cam0_uv[1],
+                             ev->spot_cam1_uv[0], ev->spot_cam1_uv[1]);
+        } else {
+            dv_sb_append_str(sb, ",\"spot_cam0_uv\":null,\"spot_cam1_uv\":null");
+        }
+    } else {
+        dv_sb_append_str(sb,
+            ",\"spot_cam0_mm\":null,\"spot_base_mm\":null,\"forward_distance_mm\":null"
+            ",\"hit_triangle_indices\":null,\"hit_triangle_labels\":null"
+            ",\"nearest_landmark_idx\":null,\"nearest_landmark_label\":null,\"nearest_landmark_dist_mm\":null"
+            ",\"dist_to_p12_mm\":null,\"dist_to_p6_mm\":null"
+            ",\"spot_cam0_uv\":null,\"spot_cam1_uv\":null");
+    }
+
+    dv_sb_append_fmt(sb, ",\"ray_ref_z_mm\":%.1f", ev->ray_ref_z_mm);
+    if (ev->has_ray_ref_uv) {
+        dv_sb_append_fmt(sb, ",\"ray_ref_cam0_uv\":[%.2f,%.2f],\"ray_ref_cam1_uv\":[%.2f,%.2f]",
+                         ev->ray_ref_cam0_uv[0], ev->ray_ref_cam0_uv[1],
+                         ev->ray_ref_cam1_uv[0], ev->ray_ref_cam1_uv[1]);
+    } else {
+        dv_sb_append_str(sb, ",\"ray_ref_cam0_uv\":null,\"ray_ref_cam1_uv\":null");
+    }
+    dv_sb_append_fmt(sb, ",\"valid_3d_point_count\":%d},\"follow\":", ev->valid_3d_point_count);
+    dv_append_vspot_follow_json(sb, fl);
+    dv_sb_append_str(sb, "}");
 }
 
 static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
@@ -2183,6 +2420,119 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
             send_rc=dv_send_response(srv,cfd,ok?200:409,ok?"OK":"Conflict","application/json",
                                      NULL,reply,strlen(reply),0,use_ka);
             }
+        } else if (is_get && strcmp(raw_path, "/api/virtual-spot/state") == 0) {
+            dv_status_snapshot_t snap_copy;
+            dv_vspot_eval_result_t ev_copy;
+            dv_vspot_follow_status_t fl_copy;
+            bool has_calib = false;
+            double baseline_mm = 0.0;
+            pthread_mutex_lock(srv->mu);
+            snap_copy = srv->snapshot;
+            if (srv->vspot_has_eval) {
+                ev_copy = srv->vspot_eval;
+            } else {
+                memset(&ev_copy, 0, sizeof(ev_copy));
+                ev_copy.nearest_landmark_idx = -1;
+                snprintf(ev_copy.status, sizeof(ev_copy.status), "NO_SURFACE");
+                snprintf(ev_copy.mesh_mode, sizeof(ev_copy.mesh_mode), "none");
+                ev_copy.ray_origin_cam0_mm[0] = 27.5;
+                ev_copy.ray_origin_cam0_mm[1] = 3.1;
+                ev_copy.ray_origin_cam0_mm[2] = -2.4;
+                ev_copy.ray_dir_cam0[2] = 1.0;
+                ev_copy.ray_ref_z_mm = 500.0;
+            }
+            fl_copy = srv->vspot_follow_st;
+            if (!fl_copy.state[0]) {
+                snprintf(fl_copy.state, sizeof(fl_copy.state), "IDLE");
+                fl_copy.target_idx = 6;
+                fl_copy.zero_light_enforced = true;
+                snprintf(fl_copy.target_source, sizeof(fl_copy.target_source), "none");
+            }
+            has_calib = srv->vspot_has_calib;
+            baseline_mm = srv->vspot_baseline_mm;
+            pthread_mutex_unlock(srv->mu);
+
+            dv_sb_t sb = {NULL, 0, 0, false};
+            dv_format_vspot_state_json(&snap_copy, &ev_copy, &fl_copy, has_calib, baseline_mm, &sb);
+            if (sb.oom || !sb.data) {
+                const char *err = "{\"ok\":false,\"error\":\"oom\"}";
+                send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json",
+                                           NULL, sb.data, sb.len, 0, use_ka);
+            }
+            free(sb.data);
+        } else if (strcmp(method, "POST") == 0 &&
+                   (strcmp(raw_path, "/api/virtual-spot/follow/start") == 0 ||
+                    strcmp(raw_path, "/api/virtual-spot/follow/stop") == 0 ||
+                    strcmp(raw_path, "/api/virtual-spot/follow/target") == 0)) {
+            if (srv->cfg.voa_preview_enabled || srv->cfg.voa_headless_diag) {
+                const char *err = "{\"ok\":false,\"error\":\"read-only voa mode: virtual-spot follow forbidden\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                const char *sub = raw_path + strlen("/api/virtual-spot/follow/");
+                const char *body = req + hdr_len;
+                int target_idx = -1;
+                double td = 0.0;
+                if (dv_json_get_double(body, "target_idx", &td) && isfinite(td)) {
+                    target_idx = (int)lround(td);
+                } else if (strcmp(sub, "target") == 0) {
+                    target_idx = 6;
+                }
+
+                pthread_mutex_lock(srv->mu);
+                dv_vspot_follow_action_fn vcb = srv->vspot_cb_closing ? NULL : srv->vspot_follow_cb;
+                void *vctx = srv->vspot_follow_ctx;
+                if (vcb) {
+                    srv->vspot_cb_inflight++;
+                }
+                pthread_mutex_unlock(srv->mu);
+
+                if (!vcb) {
+                    const char *err = "{\"ok\":false,\"error\":\"virtual-spot follower unavailable or shutting down\"}";
+                    send_rc = dv_send_response(srv, cfd, 503, "Service Unavailable", "application/json",
+                                               NULL, err, strlen(err), 0, use_ka);
+                } else {
+#ifdef DV_HTTP_TEST_VSPOT_PRE_CALL_HOOK
+                    dv_http_test_vspot_pre_call_hook();
+#endif
+                    dv_vspot_follow_status_t st;
+                    memset(&st, 0, sizeof(st));
+                    bool ok = vcb(sub, target_idx, &st, vctx);
+
+                    pthread_mutex_lock(srv->mu);
+                    if (ok) {
+                        srv->vspot_follow_st = st;
+                    }
+                    if (srv->vspot_cb_inflight > 0u) {
+                        srv->vspot_cb_inflight--;
+                    }
+                    if (srv->vspot_cb_inflight == 0u && srv->vspot_cb_cv_init) {
+                        pthread_cond_broadcast(&srv->vspot_cb_cv);
+                    }
+                    pthread_mutex_unlock(srv->mu);
+
+                    if (ok) {
+                        dv_sb_t sb = {NULL, 0, 0, false};
+                        dv_append_vspot_follow_json(&sb, &st);
+                        if (sb.oom || !sb.data) {
+                            const char *err = "{\"ok\":false,\"error\":\"oom\"}";
+                            send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                                       NULL, err, strlen(err), 0, use_ka);
+                        } else {
+                            send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json",
+                                                       NULL, sb.data, sb.len, 0, use_ka);
+                        }
+                        free(sb.data);
+                    } else {
+                        const char *err = "{\"ok\":false,\"error\":\"unsupported target_idx or invalid action\"}";
+                        send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                                   NULL, err, strlen(err), 0, use_ka);
+                    }
+                }
+            }
         } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/aa55/manual") == 0) {
             if (srv->cfg.voa_preview_enabled) {
                 const char *err = "{\"ok\":false,\"error\":\"read-only voa preview mode: manual control forbidden\"}";
@@ -3056,6 +3406,12 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
     }
     srv->voa_prev_cv_init = true;
 
+    if (pthread_cond_init(&srv->vspot_cb_cv, NULL) != 0) {
+        dv_http_stop(srv);
+        return NULL;
+    }
+    srv->vspot_cb_cv_init = true;
+
     if (pthread_mutex_init(&srv->trial_mu, NULL) != 0) {
         dv_http_stop(srv);
         return NULL;
@@ -3179,6 +3535,54 @@ void dv_http_publish_status(dv_http_server_t *srv, const dv_status_snapshot_t *s
     }
     pthread_mutex_lock(srv->mu);
     srv->snapshot = *snap;
+    pthread_mutex_unlock(srv->mu);
+}
+
+void dv_http_set_vspot_follow(dv_http_server_t *srv, dv_vspot_follow_action_fn cb, void *user_ctx) {
+    if (!srv || !srv->mu) {
+        return;
+    }
+    pthread_mutex_lock(srv->mu);
+    if (!cb) {
+        /* Reject new follow requests immediately, then drain all already-entered
+         * HTTP follow callbacks before returning so caller can safely free resources. */
+        srv->vspot_cb_closing = true;
+        srv->vspot_follow_cb = NULL;
+        srv->vspot_follow_ctx = NULL;
+        while (srv->vspot_cb_inflight > 0u && srv->vspot_cb_cv_init) {
+            pthread_cond_wait(&srv->vspot_cb_cv, srv->mu);
+        }
+    } else {
+        srv->vspot_follow_cb = cb;
+        srv->vspot_follow_ctx = user_ctx;
+        srv->vspot_cb_closing = false;
+    }
+    pthread_mutex_unlock(srv->mu);
+}
+
+void dv_http_publish_vspot(dv_http_server_t *srv,
+                           const dv_vspot_eval_result_t *eval,
+                           const dv_vspot_follow_status_t *follow_st,
+                           const nir25_calibration_t *calib_opt) {
+    if (!srv || !srv->mu) {
+        return;
+    }
+    pthread_mutex_lock(srv->mu);
+    if (eval) {
+        srv->vspot_eval = *eval;
+        srv->vspot_has_eval = true;
+    }
+    if (follow_st) {
+        srv->vspot_follow_st = *follow_st;
+    }
+    if (calib_opt) {
+        const double *t = calib_opt->T_mm;
+        srv->vspot_has_calib = true;
+        srv->vspot_baseline_mm = hypot(hypot(t[0], t[1]), t[2]);
+    } else {
+        srv->vspot_has_calib = false;
+        srv->vspot_baseline_mm = 0.0;
+    }
     pthread_mutex_unlock(srv->mu);
 }
 
@@ -4113,6 +4517,9 @@ void dv_http_stop(dv_http_server_t *srv) {
      * shutdown path never waits out DV_HTTP_JPEG_WAIT_MS. */
     if (srv->mu && srv->preview_cv_init) {
         pthread_mutex_lock(srv->mu);
+        srv->vspot_cb_closing = true;
+        srv->vspot_follow_cb = NULL;
+        srv->vspot_follow_ctx = NULL;
         srv->enc_stop = true;
         pthread_cond_broadcast(&srv->preview_cv);
         if (srv->voa_prev_cv_init) {
@@ -4200,6 +4607,10 @@ void dv_http_stop(dv_http_server_t *srv) {
     if (srv->voa_prev_cv_init) {
         pthread_cond_destroy(&srv->voa_prev_cv);
         srv->voa_prev_cv_init = false;
+    }
+    if (srv->vspot_cb_cv_init) {
+        pthread_cond_destroy(&srv->vspot_cb_cv);
+        srv->vspot_cb_cv_init = false;
     }
     if (srv->trial_mu_init) {
         if (srv->trial_rec.fp) {

@@ -7,6 +7,7 @@
 
 #include "dv_types.h"
 #include "voa_preview.h"
+#include "virtual_spot.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +32,9 @@ typedef struct dv_aa55_manual_req {
 } dv_aa55_manual_req_t;
 
 typedef void (*dv_aa55_manual_fn)(const dv_aa55_manual_req_t *req, void *user_ctx);
+
+typedef bool (*dv_vspot_follow_action_fn)(const char *action, int target_idx,
+                                          dv_vspot_follow_status_t *out, void *user_ctx);
 
 typedef int (*dv_voa_raw_to_rgb_fn)(const dv_raw10_view_t *raw, int dst_w, int dst_h, uint8_t *dst_rgb);
 
@@ -136,6 +140,15 @@ void dv_http_trial_on_idle(dv_http_server_t *srv, uint64_t now_us);
 /* Thread-safe registration of manual AA55 motor/light override callback.
  * Pass cb=NULL before destroying the backing aa55_link. */
 void dv_http_set_aa55_manual(dv_http_server_t *srv, dv_aa55_manual_fn cb, void *user_ctx);
+
+/* Thread-safe registration & publishing for 100% board-computed virtual-spot HTTP endpoints.
+ * Passing cb=NULL immediately rejects new follow requests and blocks until all already-entered
+ * HTTP follow callbacks finish, so the caller can safely destroy the follower and aa55_link. */
+void dv_http_set_vspot_follow(dv_http_server_t *srv, dv_vspot_follow_action_fn cb, void *user_ctx);
+void dv_http_publish_vspot(dv_http_server_t *srv,
+                           const dv_vspot_eval_result_t *eval,
+                           const dv_vspot_follow_status_t *follow_st,
+                           const nir25_calibration_t *calib_opt);
 
 void dv_http_stop(dv_http_server_t *srv);
 
