@@ -60,6 +60,7 @@ from .formal_calib_html import render_formal_calib_html
 from .formal_calib_studio import FormalCalibError, FormalCalibStudio
 from .virtual_spot_follow import VirtualSpotFollower
 from .virtual_spot_html import compute_live_virtual_spot_state, render_virtual_spot_html
+from .voa_preview_html import fetch_board_voa_preview_state, render_voa_preview_html
 from .gimbal_control import (
     GimbalCommand,
     GimbalHandEyeCalibration,
@@ -3890,6 +3891,7 @@ def create_studio_server(
     head_trial_html_bytes = HEAD_TRIAL_HTML_TEMPLATE.encode("utf-8")
     formal_calib_html_bytes = render_formal_calib_html().encode("utf-8")
     virtual_spot_html_bytes = render_virtual_spot_html().encode("utf-8")
+    voa_preview_html_bytes = render_voa_preview_html().encode("utf-8")
 
     class _StudioHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -3936,6 +3938,22 @@ def create_studio_server(
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(formal_calib_html_bytes)
+                return
+            if path_part in ("/voa-preview", "/voa-preview/"):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(voa_preview_html_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(voa_preview_html_bytes)
+                return
+            if path_part == "/api/voa-preview/state":
+                try:
+                    daemon_url = session.formal_calib.daemon_url or "http://192.168.10.103:8765"
+                    payload = fetch_board_voa_preview_state(daemon_url)
+                    self._send_json(payload)
+                except Exception as exc:
+                    self._send_json({"ok": False, "read_only": True, "error": str(exc)}, status=502)
                 return
             if path_part in ("/virtual-spot", "/virtual-spot/"):
                 self.send_response(HTTPStatus.OK)
@@ -4469,6 +4487,12 @@ def create_studio_server(
                         self._send_json(session.head_trial.start_mesh_job(parts[0]))
                         return
                     self.send_error(HTTPStatus.NOT_FOUND, "Unknown head-trial endpoint")
+                    return
+                if route.startswith("/api/voa-preview"):
+                    self._send_json(
+                        {"ok": False, "read_only": True, "error": "read-only voa preview endpoint: POST forbidden"},
+                        status=HTTPStatus.METHOD_NOT_ALLOWED,
+                    )
                     return
                 if route.startswith("/api/virtual-spot/follow/"):
                     sub = route[len("/api/virtual-spot/follow/"):]

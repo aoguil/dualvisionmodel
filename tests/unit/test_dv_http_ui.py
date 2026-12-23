@@ -1067,6 +1067,7 @@ bool nir25_calibration_load(const char *path, nir25_calibration_t *out) {
         *HOST_CC,
         str(DV_DIR / "main.c"),
         str(DV_DIR / "aa55_follow.c"),
+        str(DV_DIR / "voa_preview.c"),
         str(DV_DIR / "http_server.c"),
         str(DV_DIR / "v4l2_stereo.c"),
         str(EDGE_DIR / "dv_jpeg.c"),

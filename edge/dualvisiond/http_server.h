@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "dv_types.h"
+#include "voa_preview.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,6 +40,7 @@ typedef struct dv_http_cfg {
     char trial_dir[DV_MAX_PATH_LEN];  /* opt-in private dir for head-profile trial API; empty = disabled */
     bool target_read_only;
     bool voa_telemetry_enabled;       /* Opt-in read-only GET /api/voa/telemetry; default false */
+    bool voa_preview_enabled;         /* Opt-in read-only GET /api/voa/preview*; default false */
 } dv_http_cfg_t;
 
 typedef struct dv_trial_caps {
@@ -86,6 +88,13 @@ void dv_http_publish_preview_rgb(dv_http_server_t *srv,
                                  int width,
                                  int height,
                                  uint64_t seq);
+
+/* Atomically publishes board-computed VOA preview overlay + paired cam0/cam1 RGB frames
+ * from the exact same stereo pair. No-op when cfg.voa_preview_enabled == false. */
+void dv_http_publish_voa_preview(dv_http_server_t *srv,
+                                 const dv_voa_preview_t *preview,
+                                 const uint8_t *rgb0, int w0, int h0,
+                                 const uint8_t *rgb1, int w1, int h1);
 
 /* Opt-in head-profile trial hooks called by the single camera owner loop.
  * dv_http_trial_on_pair() must be called while cam0/cam1 RAW10 buffers are still valid

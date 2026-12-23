@@ -25,6 +25,7 @@
 #include "follow_filter.h"
 #include "dv_types.h"
 #include "http_server.h"
+#include "voa_preview.h"
 #include "tracker_core.h"
 #include "v4l2_stereo.h"
 
@@ -572,6 +573,7 @@ int main(int argc, char **argv) {
     const char *head_log_path = NULL;
     bool mock_mode = false;
     int rt_prio = 0;
+    dv_voa_preview_cfg_t voa_prev_cfg = dv_voa_preview_cfg_default();
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -595,6 +597,11 @@ int main(int argc, char **argv) {
         } else if (!strcmp(arg, "--voa-telemetry-diag")) {
             http_cfg.voa_telemetry_enabled = true;
             aa.voa_telemetry_history = true;
+        } else if (!strcmp(arg, "--voa-preview")) {
+            voa_prev_cfg.enabled = true;
+            http_cfg.voa_preview_enabled = true;
+        } else if (!strcmp(arg, "--voa-preview-cad-v56")) {
+            voa_prev_cfg.cad = dv_voa_preview_cad_v56_panel();
         } else if (i + 1 >= argc) {
             fprintf(stderr, "[dualvisiond] missing value for %s\n", arg);
             return 2;
@@ -707,6 +714,13 @@ int main(int argc, char **argv) {
         cam1_cfg.vertical_blanking=0;
         if (!custom_delay) cam1_cfg.start_delay_us=0;
     }
+    if (voa_prev_cfg.enabled &&
+        (follow_path || uart_path[0] || follow_signs || aa.web_dark || aa.yaw_only || aa.v12 ||
+         fixed_ma || aa.red_ind || aa.auto_dist_lut)) {
+        fprintf(stderr,
+                "[dualvisiond] --voa-preview is strictly read-only and forbids UART/AA55/motor/light options\n");
+        return 2;
+    }
     if (head_log_path && (mock_mode || uart_path[0] || trk_cfg.skull_json_path[0])) {
         fprintf(stderr, "[dualvisiond] --record-head requires real cameras and excludes --uart and --skull\n");
         return 2;
@@ -738,7 +752,7 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&mailbox.mu, NULL);
     mailbox.dirty = false;
     mailbox.target_id = trk_cfg.initial_target_id;
-    http_cfg.target_read_only = aa.v12;
+    http_cfg.target_read_only = aa.v12 || voa_prev_cfg.enabled;
     http_cfg.on_target_change = dv_on_http_target_change;
     http_cfg.user_ctx = &mailbox;
 
@@ -1068,6 +1082,40 @@ int main(int argc, char **argv) {
 
             dv_http_publish_status(http, &snap);
 
+            if (voa_prev_cfg.enabled) {
+                /* Ensure synthetic 3D facial mesh in cam0 frame spans the v56 ray in mock mode */
+                double fx_c = 22.0 + 16.0 * sin(phase);
+                double fy_c = 2.0 + 6.0 * cos(phase * 0.7);
+                double fz_c = 560.0;
+                static const double rel3d[15][3] = {
+                    {-18, -22,  10}, {-42, -22,  16}, { 18, -22,  10}, { 42, -22,  16},
+                    {  0, -24,   6}, {  0, -10,  -4}, {  0,   4, -14}, {-16,   6,   2},
+                    { 16,   6,   2}, {-24,  28,   8}, { 24,  28,   8}, {  0,  22,   0},
+                    {  0,  52,   6}, {-46,   4,  18}, { 46,   4,  18}
+                };
+                for (unsigned i = 0; i < 15u; ++i) {
+                    snap.nir25.points[i].xyz_cam0_mm[0] = fx_c + rel3d[i][0];
+                    snap.nir25.points[i].xyz_cam0_mm[1] = fy_c + rel3d[i][1];
+                    snap.nir25.points[i].xyz_cam0_mm[2] = fz_c + rel3d[i][2];
+                    snap.nir25.points[i].source = NIR25_SOURCE_TRIANGULATED;
+                }
+                if (have_dvsc_cal) {
+                    snap.cam0_w = (int)dvsc_cal.w0;
+                    snap.cam0_h = (int)dvsc_cal.h0;
+                    snap.cam1_w = (int)dvsc_cal.w1;
+                    snap.cam1_h = (int)dvsc_cal.h1;
+                }
+                snap.cam0_face_ok = true;
+                snap.cam1_face_ok = true;
+                dv_voa_preview_t voa_prev;
+                dv_voa_preview_eval(&voa_prev_cfg, have_dvsc_cal ? &dvsc_cal : NULL, &snap, &voa_prev);
+                dv_render_mock_preview(preview0, DV_PREVIEW_W, DV_PREVIEW_H, 0, snap.seq);
+                dv_render_mock_preview(preview1, DV_PREVIEW_W, DV_PREVIEW_H, 1, snap.seq);
+                dv_http_publish_voa_preview(http, &voa_prev,
+                                            preview0, DV_PREVIEW_W, DV_PREVIEW_H,
+                                            preview1, DV_PREVIEW_W, DV_PREVIEW_H);
+            }
+
             if (dv_http_preview_requested(http, t_n25_end)) {
                 dv_render_mock_preview(preview0, DV_PREVIEW_W, DV_PREVIEW_H, 0, snap.seq);
                 dv_render_mock_preview(preview1, DV_PREVIEW_W, DV_PREVIEW_H, 1, snap.seq);
@@ -1137,6 +1185,11 @@ int main(int argc, char **argv) {
                         aa55_update_safety(follow,true,NIR25_CUTOFF_INVALID_TIMESTAMP,0,false);
                     aa55_get_telemetry(follow,&grace_snap.aa55);
                     dv_http_publish_status(http, &grace_snap);
+                    if (voa_prev_cfg.enabled) {
+                        dv_voa_preview_t voa_prev;
+                        dv_voa_preview_eval(&voa_prev_cfg, have_dvsc_cal ? &dvsc_cal : NULL, &grace_snap, &voa_prev);
+                        dv_http_publish_voa_preview(http, &voa_prev, NULL, 0, 0, NULL, 0, 0);
+                    }
                 } else {
                     last_cutoff = true;
                     dv_publish_fault_status(http, follow, ++status_seq, t_to, active_target_id,
@@ -1405,12 +1458,29 @@ int main(int argc, char **argv) {
 
             dv_http_publish_status(http, &snap);
 
+            bool extracted_preview = false;
+            if (voa_prev_cfg.enabled) {
+                dv_voa_preview_t voa_prev;
+                dv_voa_preview_eval(&voa_prev_cfg, have_dvsc_cal ? &dvsc_cal : NULL, &snap, &voa_prev);
+                bool ok0 = (dv_raw10_extract_preview_rgb(&pair.cam0, DV_PREVIEW_W, DV_PREVIEW_H, preview0) == 0);
+                bool ok1 = (dv_raw10_extract_preview_rgb(&pair.cam1, DV_PREVIEW_W, DV_PREVIEW_H, preview1) == 0);
+                extracted_preview = ok0 && ok1;
+                dv_http_publish_voa_preview(http, &voa_prev,
+                                            extracted_preview ? preview0 : NULL, DV_PREVIEW_W, DV_PREVIEW_H,
+                                            extracted_preview ? preview1 : NULL, DV_PREVIEW_W, DV_PREVIEW_H);
+            }
+
             if (dv_http_preview_requested(http, t_done)) {
-                if (dv_raw10_extract_preview_rgb(&pair.cam0, DV_PREVIEW_W, DV_PREVIEW_H, preview0) == 0) {
+                if (extracted_preview) {
                     dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
-                }
-                if (dv_raw10_extract_preview_rgb(&pair.cam1, DV_PREVIEW_W, DV_PREVIEW_H, preview1) == 0) {
                     dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
+                } else {
+                    if (dv_raw10_extract_preview_rgb(&pair.cam0, DV_PREVIEW_W, DV_PREVIEW_H, preview0) == 0) {
+                        dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
+                    }
+                    if (dv_raw10_extract_preview_rgb(&pair.cam1, DV_PREVIEW_W, DV_PREVIEW_H, preview1) == 0) {
+                        dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
+                    }
                 }
             }
         }

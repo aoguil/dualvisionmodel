@@ -191,6 +191,16 @@ struct dv_http_server {
     void *follow_ctx;
     dv_aa55_manual_fn aa55_manual_cb;
     void *aa55_manual_ctx;
+    /* Atomic same-pair read-only VOA preview bundle (overlay + paired JPEGs) */
+    dv_voa_preview_t voa_preview;
+    bool voa_preview_valid;
+    uint8_t *voa_prev_jpeg[2];
+    size_t voa_prev_jpeg_len[2];
+    size_t voa_prev_jpeg_cap[2];
+    char voa_prev_img_session[32];
+    uint64_t voa_prev_img_pair_id;
+    uint32_t voa_prev_img_cam_seq[2];
+    bool voa_prev_has_images;
 };
 
 typedef struct dv_sb {
@@ -386,6 +396,72 @@ static void dv_append_cam_ts_json(dv_sb_t *sb, const dv_cam_ts_meta_t *c) {
         dv_bool_str(c->ts_replaced),
         dv_ts_replace_reason_str(c->replace_reason)
     );
+}
+
+static void dv_format_voa_preview_json(const dv_voa_preview_t *p,
+                                       bool has_images,
+                                       const char *img_sid,
+                                       uint64_t img_pair_id,
+                                       uint32_t img_c0_seq,
+                                       uint32_t img_c1_seq,
+                                       dv_sb_t *sb) {
+    const char *sid = p->session_id[0] ? p->session_id : "unknown";
+    const char *isid = (img_sid && img_sid[0]) ? img_sid : "unknown";
+    dv_sb_append_str(sb, "{\"schema\":\"dv_voa_preview_v1\",\"schema_version\":1,\"read_only\":true,"
+                         "\"motor_control_available\":false,\"uart_open\":false,\"session_id\":");
+    dv_sb_append_json_str(sb, sid);
+    dv_sb_append_fmt(
+        sb,
+        ",\"status_seq\":%" PRIu64 ",\"stereo_pair_id\":%" PRIu64
+        ",\"cam0_v4l2_seq\":%" PRIu32 ",\"cam1_v4l2_seq\":%" PRIu32
+        ",\"pair_fresh\":%s,\"held\":%s,\"synthetic\":%s,\"calib_loaded\":%s,\"calib_crc32\":",
+        p->status_seq, p->stereo_pair_id, p->cam0_v4l2_seq, p->cam1_v4l2_seq,
+        dv_bool_str(p->pair_fresh), dv_bool_str(p->held),
+        dv_bool_str(p->is_synthetic), dv_bool_str(p->calib_loaded));
+    if (p->calib_loaded) {
+        dv_sb_append_fmt(sb, "\"0x%08" PRIx32 "\"", p->calib_crc32);
+    } else {
+        dv_sb_append_str(sb, "null");
+    }
+    dv_sb_append_fmt(sb, ",\"cam0_size\":[%d,%d],\"cam1_size\":[%d,%d],\"cad_label\":",
+                     p->cam0_w, p->cam0_h, p->cam1_w, p->cam1_h);
+    dv_sb_append_json_str(sb, p->cad_label);
+    dv_sb_append_fmt(sb, ",\"p6_source\":%u,\"p6_valid\":%s,\"p6_cam0_mm\":",
+                     (unsigned)p->p6_source, dv_bool_str(p->p6_valid));
+    if (p->p6_valid) {
+        dv_sb_append_fmt(sb, "[%.3f,%.3f,%.3f],\"p6_uv0\":[%.2f,%.2f],\"p6_uv1\":[%.2f,%.2f]",
+                         p->p6_cam0_mm[0], p->p6_cam0_mm[1], p->p6_cam0_mm[2],
+                         p->p6_uv0[0], p->p6_uv0[1], p->p6_uv1[0], p->p6_uv1[1]);
+    } else {
+        dv_sb_append_str(sb, "null,\"p6_uv0\":null,\"p6_uv1\":null");
+    }
+    dv_sb_append_fmt(sb, ",\"cad_ref_valid\":%s,\"cad_ref_cam0_mm\":", dv_bool_str(p->cad_ref_valid));
+    if (p->cad_ref_valid) {
+        dv_sb_append_fmt(sb, "[%.3f,%.3f,%.3f],\"cad_ref_uv0\":[%.2f,%.2f],\"cad_ref_uv1\":[%.2f,%.2f]",
+                         p->cad_ref_cam0_mm[0], p->cad_ref_cam0_mm[1], p->cad_ref_cam0_mm[2],
+                         p->cad_ref_uv0[0], p->cad_ref_uv0[1], p->cad_ref_uv1[0], p->cad_ref_uv1[1]);
+    } else {
+        dv_sb_append_str(sb, "null,\"cad_ref_uv0\":null,\"cad_ref_uv1\":null");
+    }
+    dv_sb_append_fmt(sb, ",\"pred_spot_valid\":%s,\"pred_spot_cam0_mm\":", dv_bool_str(p->pred_spot_valid));
+    if (p->pred_spot_valid) {
+        dv_sb_append_fmt(sb, "[%.3f,%.3f,%.3f],\"pred_spot_uv0\":[%.2f,%.2f],\"pred_spot_uv1\":[%.2f,%.2f],\"pred_spot_t_mm\":%.3f",
+                         p->pred_spot_cam0_mm[0], p->pred_spot_cam0_mm[1], p->pred_spot_cam0_mm[2],
+                         p->pred_spot_uv0[0], p->pred_spot_uv0[1], p->pred_spot_uv1[0], p->pred_spot_uv1[1],
+                         p->pred_spot_t_mm);
+    } else {
+        dv_sb_append_str(sb, "null,\"pred_spot_uv0\":null,\"pred_spot_uv1\":null,\"pred_spot_t_mm\":null");
+    }
+    dv_sb_append_fmt(
+        sb,
+        ",\"valid_surface_tris\":%" PRIu32 ",\"depth_rejected_tris\":%" PRIu32
+        ",\"invalid_reason\":\"%s\",\"image_binding\":{\"available\":%s,\"session_id\":",
+        p->valid_surface_tris, p->depth_rejected_tris,
+        dv_voa_preview_reason_str(p->invalid_reason),
+        dv_bool_str(has_images));
+    dv_sb_append_json_str(sb, isid);
+    dv_sb_append_fmt(sb, ",\"stereo_pair_id\":%" PRIu64 ",\"cam0_v4l2_seq\":%" PRIu32 ",\"cam1_v4l2_seq\":%" PRIu32 "}}",
+                     img_pair_id, img_c0_seq, img_c1_seq);
 }
 
 static void dv_format_voa_telemetry_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
@@ -1680,6 +1756,10 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                                        "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
                                        "Access-Control-Allow-Headers: Content-Type\r\n",
                                        NULL, 0, 0, use_ka);
+        } else if (srv->cfg.voa_preview_enabled && strcmp(method, "POST") == 0) {
+            const char *err = "{\"ok\":false,\"error\":\"read-only voa preview mode: write/capture/record/control POST forbidden\"}";
+            send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                       NULL, err, strlen(err), 0, use_ka);
         } else if ((is_get || is_head) &&
                    (strcmp(raw_path, "/") == 0 || strcmp(raw_path, "/index.html") == 0)) {
             size_t ui_len = strlen(DV_THIN_UI_HTML);
@@ -1698,6 +1778,82 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
             send_rc = dv_send_response(srv, cfd,200, "OK", "application/json", NULL,
                                        is_head ? NULL : body,
                                        is_head ? 0 : blen, blen, use_ka);
+        } else if (is_get && strcmp(raw_path, "/api/voa/preview") == 0) {
+            if (!srv->cfg.voa_preview_enabled) {
+                const char *err = "{\"ok\":false,\"error\":\"voa preview disabled\"}";
+                send_rc = dv_send_response(srv, cfd, 404, "Not Found", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                dv_voa_preview_t prev;
+                bool has_img = false;
+                char img_sid[32] = {0};
+                uint64_t img_pair = 0;
+                uint32_t img_c0 = 0, img_c1 = 0;
+                pthread_mutex_lock(srv->mu);
+                srv->last_preview_req_us = dv_http_now_us();
+                prev = srv->voa_preview;
+                has_img = srv->voa_prev_has_images;
+                memcpy(img_sid, srv->voa_prev_img_session, sizeof(img_sid));
+                img_pair = srv->voa_prev_img_pair_id;
+                img_c0 = srv->voa_prev_img_cam_seq[0];
+                img_c1 = srv->voa_prev_img_cam_seq[1];
+                pthread_mutex_unlock(srv->mu);
+
+                sb->len = 0;
+                sb->oom = false;
+                dv_format_voa_preview_json(&prev, has_img, img_sid, img_pair, img_c0, img_c1, sb);
+                if (sb->oom || !sb->data) {
+                    const char *err = "{\"ok\":false,\"error\":\"oom\"}";
+                    send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                               NULL, err, strlen(err), 0, false);
+                    use_ka = false;
+                } else {
+                    send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
+                                               sb->data, sb->len, 0, use_ka);
+                }
+            }
+        } else if (is_get && (strcmp(raw_path, "/api/voa/preview/frame/0") == 0 ||
+                              strcmp(raw_path, "/api/voa/preview/frame/1") == 0)) {
+            if (!srv->cfg.voa_preview_enabled) {
+                const char *err = "{\"ok\":false,\"error\":\"voa preview disabled\"}";
+                send_rc = dv_send_response(srv, cfd, 404, "Not Found", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                int cam_idx = (raw_path[strlen(raw_path) - 1] == '1') ? 1 : 0;
+                uint8_t *copy = NULL;
+                size_t len = 0;
+                char img_sid[32] = {0};
+                uint64_t img_pair = 0;
+                uint32_t img_c0 = 0, img_c1 = 0;
+                pthread_mutex_lock(srv->mu);
+                srv->last_preview_req_us = dv_http_now_us();
+                if (srv->voa_prev_has_images && srv->voa_prev_jpeg[cam_idx] && srv->voa_prev_jpeg_len[cam_idx] > 0) {
+                    len = srv->voa_prev_jpeg_len[cam_idx];
+                    copy = (uint8_t *)malloc(len);
+                    if (copy) {
+                        memcpy(copy, srv->voa_prev_jpeg[cam_idx], len);
+                        memcpy(img_sid, srv->voa_prev_img_session, sizeof(img_sid));
+                        img_pair = srv->voa_prev_img_pair_id;
+                        img_c0 = srv->voa_prev_img_cam_seq[0];
+                        img_c1 = srv->voa_prev_img_cam_seq[1];
+                    }
+                }
+                pthread_mutex_unlock(srv->mu);
+                if (!copy || len == 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no paired preview frame yet\"}";
+                    send_rc = dv_send_response(srv, cfd, 503, "Service Unavailable", "application/json",
+                                               NULL, err, strlen(err), 0, use_ka);
+                } else {
+                    char extra[256];
+                    snprintf(extra, sizeof(extra),
+                             "X-DV-Session-Id: %s\r\nX-DV-Pair-Id: %" PRIu64 "\r\n"
+                             "X-DV-Cam0-Seq: %" PRIu32 "\r\nX-DV-Cam1-Seq: %" PRIu32 "\r\n",
+                             img_sid[0] ? img_sid : "unknown", img_pair, img_c0, img_c1);
+                    send_rc = dv_send_response(srv, cfd, 200, "OK", "image/jpeg", extra,
+                                               copy, len, 0, use_ka);
+                    free(copy);
+                }
+            }
         } else if (is_get && strcmp(raw_path, "/api/voa/telemetry") == 0) {
             if (!srv->cfg.voa_telemetry_enabled) {
                 const char *err = "{\"ok\":false,\"error\":\"voa telemetry diagnostic disabled\"}";
@@ -1743,8 +1899,10 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
         } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/target") == 0) {
             const char *body = req + hdr_len;
             int tid = -1;
-            if (srv->cfg.target_read_only) {
-                const char *err = "{\"ok\":false,\"error\":\"CLI target locked\"}";
+            if (srv->cfg.target_read_only || srv->cfg.voa_preview_enabled) {
+                const char *err = srv->cfg.voa_preview_enabled
+                    ? "{\"ok\":false,\"error\":\"read-only voa preview mode: target control forbidden\"}"
+                    : "{\"ok\":false,\"error\":\"CLI target locked\"}";
                 send_rc = dv_send_response(srv,cfd,403,"Forbidden","application/json",
                                            NULL,err,strlen(err),0,use_ka);
             } else if (!dv_parse_target_id_json(body, &tid)) {
@@ -1767,6 +1925,11 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                                            resp, (size_t)rn, 0, use_ka);
             }
         } else if (!strcmp(method,"POST") && !strcmp(raw_path,"/api/aa55/follow")) {
+            if (srv->cfg.voa_preview_enabled) {
+                const char *err = "{\"ok\":false,\"error\":\"read-only voa preview mode: motion control forbidden\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
             /* Custom header excluded from CORS preflight. Allow plain stop beacons. */
             const char *body=req+hdr_len;
             bool stop=content_len==4 && !memcmp(body,"stop",4);
@@ -1782,7 +1945,13 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
             const char *reply=ok?"{\"ok\":true}":"{\"ok\":false}";
             send_rc=dv_send_response(srv,cfd,ok?200:409,ok?"OK":"Conflict","application/json",
                                      NULL,reply,strlen(reply),0,use_ka);
+            }
         } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/aa55/manual") == 0) {
+            if (srv->cfg.voa_preview_enabled) {
+                const char *err = "{\"ok\":false,\"error\":\"read-only voa preview mode: manual control forbidden\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
             const char *body = req + hdr_len;
             dv_aa55_manual_req_t mreq;
             memset(&mreq, 0, sizeof(mreq));
@@ -1819,6 +1988,7 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                                   (mreq.active && mreq.ir_on) ? mreq.ir_ma : 0);
                 send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
                                            resp, (size_t)rn, 0, use_ka);
+            }
             }
         } else if ((is_get || is_head) &&
                    (strcmp(raw_path, "/api/preview/cam0") == 0 ||
@@ -3148,6 +3318,53 @@ void dv_http_set_aa55_manual(dv_http_server_t *srv, dv_aa55_manual_fn cb, void *
     pthread_mutex_unlock(srv->mu);
 }
 
+void dv_http_publish_voa_preview(dv_http_server_t *srv,
+                                 const dv_voa_preview_t *preview,
+                                 const uint8_t *rgb0, int w0, int h0,
+                                 const uint8_t *rgb1, int w1, int h1) {
+    if (!srv || !srv->mu || !preview || !srv->cfg.voa_preview_enabled) {
+        return;
+    }
+    uint8_t *j0 = NULL, *j1 = NULL;
+    size_t l0 = 0, l1 = 0;
+    bool have_imgs = false;
+    if (rgb0 && rgb1 && w0 > 0 && h0 > 0 && w1 > 0 && h1 > 0 && !preview->held && preview->pair_fresh) {
+        size_t cap0 = (size_t)w0 * (size_t)h0 + 16384u;
+        size_t cap1 = (size_t)w1 * (size_t)h1 + 16384u;
+        j0 = (uint8_t *)malloc(cap0);
+        j1 = (uint8_t *)malloc(cap1);
+        if (j0 && j1 &&
+            dv_jpeg_encode_rgb(rgb0, w0, h0, DV_HTTP_JPEG_QUALITY, j0, cap0, &l0, NULL, NULL) &&
+            dv_jpeg_encode_rgb(rgb1, w1, h1, DV_HTTP_JPEG_QUALITY, j1, cap1, &l1, NULL, NULL) &&
+            l0 > 0 && l1 > 0) {
+            have_imgs = true;
+        } else {
+            free(j0); j0 = NULL;
+            free(j1); j1 = NULL;
+        }
+    }
+
+    pthread_mutex_lock(srv->mu);
+    srv->voa_preview = *preview;
+    srv->voa_preview_valid = true;
+    if (have_imgs) {
+        free(srv->voa_prev_jpeg[0]);
+        free(srv->voa_prev_jpeg[1]);
+        srv->voa_prev_jpeg[0] = j0;
+        srv->voa_prev_jpeg[1] = j1;
+        srv->voa_prev_jpeg_len[0] = l0;
+        srv->voa_prev_jpeg_len[1] = l1;
+        srv->voa_prev_jpeg_cap[0] = l0;
+        srv->voa_prev_jpeg_cap[1] = l1;
+        memcpy(srv->voa_prev_img_session, preview->session_id, sizeof(srv->voa_prev_img_session));
+        srv->voa_prev_img_pair_id = preview->stereo_pair_id;
+        srv->voa_prev_img_cam_seq[0] = preview->cam0_v4l2_seq;
+        srv->voa_prev_img_cam_seq[1] = preview->cam1_v4l2_seq;
+        srv->voa_prev_has_images = true;
+    }
+    pthread_mutex_unlock(srv->mu);
+}
+
 void dv_http_stop(dv_http_server_t *srv) {
     if (!srv) {
         return;
@@ -3229,6 +3446,10 @@ void dv_http_stop(dv_http_server_t *srv) {
         free(srv->preview[c].stage_rgb);
         srv->preview[c].stage_rgb = NULL;
         srv->preview[c].stage_cap = 0;
+        free(srv->voa_prev_jpeg[c]);
+        srv->voa_prev_jpeg[c] = NULL;
+        srv->voa_prev_jpeg_len[c] = 0;
+        srv->voa_prev_jpeg_cap[c] = 0;
     }
     if (srv->preview_cv_init) {
         pthread_cond_destroy(&srv->preview_cv);
