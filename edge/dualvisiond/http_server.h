@@ -44,6 +44,7 @@ typedef struct dv_http_cfg {
     bool voa_telemetry_enabled;       /* Opt-in read-only GET /api/voa/telemetry; default false */
     bool voa_preview_enabled;         /* Opt-in read-only GET /api/voa/preview*; default false */
     bool voa_preview_sync;            /* Debug/A-B toggle: true = sync encode on vision thread; default false (async) */
+    bool voa_headless_diag;           /* Opt-in headless numeric-only VOA diag (zero JPEG encode); default false */
     dv_voa_raw_to_rgb_fn voa_raw_to_rgb_fn; /* Optional RAW->RGB extractor for async worker */
 } dv_http_cfg_t;
 
@@ -108,6 +109,12 @@ void dv_http_publish_voa_preview_raw(dv_http_server_t *srv,
                                      const dv_raw10_view_t *cam0,
                                      const dv_raw10_view_t *cam1,
                                      int preview_w, int preview_h);
+
+/* Publishes pure-numeric board-computed VOA result in headless diagnostic mode
+ * (zero RGB conversion, zero JPEG encoding, bounded in-memory numeric ring).
+ * No-op when cfg.voa_headless_diag == false. */
+void dv_http_publish_voa_numeric(dv_http_server_t *srv,
+                                 const dv_voa_preview_t *preview);
 
 /* Opt-in head-profile trial hooks called by the single camera owner loop.
  * dv_http_trial_on_pair() must be called while cam0/cam1 RAW10 buffers are still valid

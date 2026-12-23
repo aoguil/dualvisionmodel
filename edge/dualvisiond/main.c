@@ -422,6 +422,9 @@ static void dv_print_usage(const char *prog) {
         "                        and native paired RAW10 snapshot endpoints on the running daemon.\n"
         "  --target N            Initial target id 0..9 (default 0)\n"
         "  --rt-prio N           Optional Linux SCHED_FIFO priority 1..99\n"
+        "  --voa-headless-diag   Read-only numeric VOA evaluation without image encoding\n"
+        "  --voa-headless-log PATH  Write bounded numeric JSONL (optional)\n"
+        "  --voa-headless-max-records N  JSONL record limit (default 2000, max 100000)\n"
         "  --mock-mode           Run synthetic 30fps loop without V4L2/RKNN hardware\n"
         "  -h, --help            Show this help\n",
         prog);
@@ -499,6 +502,56 @@ static void *dv_cam1_worker_main(void *arg) {
     return NULL;
 }
 
+static void dv_write_voa_headless_jsonl_line(FILE *fp,
+                                             const dv_voa_preview_t *p,
+                                             uint64_t *written,
+                                             uint64_t max_records) {
+    if (!fp || !p || !written || *written >= max_records) {
+        return;
+    }
+    fprintf(fp,
+            "{\"session_id\":\"%s\",\"status_seq\":%" PRIu64 ",\"stereo_pair_id\":%" PRIu64
+            ",\"cam0_v4l2_seq\":%" PRIu32 ",\"cam1_v4l2_seq\":%" PRIu32
+            ",\"pair_fresh\":%s,\"held\":%s,\"synthetic\":%s"
+            ",\"p6_source\":%u,\"p6_valid\":%s,\"p6_cam0_mm\":",
+            p->session_id[0] ? p->session_id : "unknown",
+            p->status_seq, p->stereo_pair_id, p->cam0_v4l2_seq, p->cam1_v4l2_seq,
+            p->pair_fresh ? "true" : "false",
+            p->held ? "true" : "false",
+            p->is_synthetic ? "true" : "false",
+            (unsigned)p->p6_source,
+            p->p6_valid ? "true" : "false");
+    if (p->p6_valid) {
+        fprintf(fp, "[%.3f,%.3f,%.3f]", p->p6_cam0_mm[0], p->p6_cam0_mm[1], p->p6_cam0_mm[2]);
+    } else {
+        fputs("null", fp);
+    }
+    fprintf(fp, ",\"follow_ray_valid\":%s,\"follow_ray_dir_cam0\":",
+            p->follow_ray_valid ? "true" : "false");
+    if (p->follow_ray_valid) {
+        fprintf(fp, "[%.6f,%.6f,%.6f]",
+                p->follow_ray_dir_cam0[0], p->follow_ray_dir_cam0[1], p->follow_ray_dir_cam0[2]);
+    } else {
+        fputs("null", fp);
+    }
+    fprintf(fp, ",\"follow_hit_valid\":%s,\"follow_hit_cam0_mm\":",
+            p->follow_hit_valid ? "true" : "false");
+    if (p->follow_hit_valid) {
+        fprintf(fp, "[%.3f,%.3f,%.3f],\"follow_hit_p6_offset_mm\":%.3f",
+                p->follow_hit_cam0_mm[0], p->follow_hit_cam0_mm[1], p->follow_hit_cam0_mm[2],
+                p->follow_hit_p6_offset_mm);
+    } else {
+        fputs("null,\"follow_hit_p6_offset_mm\":null", fp);
+    }
+    fprintf(fp,
+            ",\"follow_invalid_reason\":\"%s\",\"pred_spot_valid\":%s,\"invalid_reason\":\"%s\"}\n",
+            dv_voa_preview_reason_str(p->follow_invalid_reason),
+            p->pred_spot_valid ? "true" : "false",
+            dv_voa_preview_reason_str(p->invalid_reason));
+    fflush(fp);
+    (*written)++;
+}
+
 int main(int argc, char **argv) {
     dv_cam_cfg_t cam0_cfg;
     dv_cam_cfg_t cam1_cfg;
@@ -574,6 +627,10 @@ int main(int argc, char **argv) {
     bool mock_mode = false;
     int rt_prio = 0;
     dv_voa_preview_cfg_t voa_prev_cfg = dv_voa_preview_cfg_default();
+    const char *voa_headless_log_path = NULL;
+    uint64_t voa_headless_max_records = 2000u;
+    FILE *voa_headless_log_fp = NULL;
+    uint64_t voa_headless_written = 0u;
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -604,6 +661,9 @@ int main(int argc, char **argv) {
             http_cfg.voa_preview_sync = true;
         } else if (!strcmp(arg, "--voa-preview-cad-v56")) {
             voa_prev_cfg.cad = dv_voa_preview_cad_v56_panel();
+        } else if (!strcmp(arg, "--voa-headless-diag")) {
+            voa_prev_cfg.enabled = true;
+            http_cfg.voa_headless_diag = true;
         } else if (i + 1 >= argc) {
             fprintf(stderr, "[dualvisiond] missing value for %s\n", arg);
             return 2;
@@ -676,6 +736,10 @@ int main(int argc, char **argv) {
                 max_frames = (uint64_t)iv;
             } else if (strcmp(arg, "--record-head") == 0 && val[0] != '\0') {
                 head_log_path = val;
+            } else if (strcmp(arg, "--voa-headless-log") == 0 && val[0] != '\0') {
+                voa_headless_log_path = val;
+            } else if (strcmp(arg, "--voa-headless-max-records") == 0 && dv_parse_int(val, &iv) && iv > 0 && iv <= 100000) {
+                voa_headless_max_records = (uint64_t)iv;
             } else if (strcmp(arg, "--trial-dir") == 0 && val[0] != '\0') {
                 dv_copy_str(http_cfg.trial_dir, sizeof(http_cfg.trial_dir), val);
             } else if (strcmp(arg, "--target") == 0 && dv_parse_int(val, &iv) && iv >= 0 && iv <= 9) {
@@ -720,7 +784,17 @@ int main(int argc, char **argv) {
         (follow_path || uart_path[0] || follow_signs || aa.web_dark || aa.yaw_only || aa.v12 ||
          fixed_ma || aa.red_ind || aa.auto_dist_lut)) {
         fprintf(stderr,
-                "[dualvisiond] --voa-preview is strictly read-only and forbids UART/AA55/motor/light options\n");
+                "[dualvisiond] --voa-preview / --voa-headless-diag is strictly read-only and forbids UART/AA55/motor/light options\n");
+        return 2;
+    }
+    if (http_cfg.voa_headless_diag &&
+        (http_cfg.voa_preview_enabled || http_cfg.voa_preview_sync || head_log_path ||
+         http_cfg.trial_dir[0])) {
+        fprintf(stderr, "[dualvisiond] --voa-headless-diag requires numeric-only operation\n");
+        return 2;
+    }
+    if (voa_headless_log_path && !http_cfg.voa_headless_diag) {
+        fprintf(stderr, "[dualvisiond] --voa-headless-log requires --voa-headless-diag\n");
         return 2;
     }
     if (head_log_path && (mock_mode || uart_path[0] || trk_cfg.skull_json_path[0])) {
@@ -977,6 +1051,17 @@ int main(int argc, char **argv) {
     memset(&last_dt0, 0, sizeof(last_dt0));
     memset(&last_dt1, 0, sizeof(last_dt1));
 
+    if (voa_headless_log_path) {
+        voa_headless_log_fp = fopen(voa_headless_log_path, "w");
+        if (!voa_headless_log_fp) {
+            fprintf(stderr, "[dualvisiond] failed to open --voa-headless-log %s: %s\n",
+                    voa_headless_log_path, strerror(errno));
+            exit_code = 6;
+            goto cleanup;
+        }
+    }
+
+    bool headless_capture_lost = false;
     while (!g_stop && (max_frames == 0 || frame_count < max_frames)) {
         uint64_t t_loop_start = dv_now_us();
 
@@ -1108,15 +1193,30 @@ int main(int argc, char **argv) {
                     snap.cam1_w = (int)dvsc_cal.w1;
                     snap.cam1_h = (int)dvsc_cal.h1;
                 }
-                snap.cam0_face_ok = true;
-                snap.cam1_face_ok = true;
+                bool mock_drop_window = http_cfg.voa_headless_diag && (getenv("DV_VOA_MOCK_DROP_PHASE") != NULL) &&
+                                        (snap.seq >= 25u && snap.seq <= 34u);
+                if (mock_drop_window) {
+                    snap.nir25.points[NIR25_P6_NOSE_TIP].source = NIR25_SOURCE_MISSING;
+                    snap.cam0_face_ok = false;
+                    snap.cam1_face_ok = false;
+                } else {
+                    snap.cam0_face_ok = true;
+                    snap.cam1_face_ok = true;
+                }
                 dv_voa_preview_t voa_prev;
                 dv_voa_preview_eval(&voa_prev_cfg, have_dvsc_cal ? &dvsc_cal : NULL, &snap, &voa_prev);
-                dv_render_mock_preview(preview0, DV_PREVIEW_W, DV_PREVIEW_H, 0, snap.seq);
-                dv_render_mock_preview(preview1, DV_PREVIEW_W, DV_PREVIEW_H, 1, snap.seq);
-                dv_http_publish_voa_preview(http, &voa_prev,
-                                            preview0, DV_PREVIEW_W, DV_PREVIEW_H,
-                                            preview1, DV_PREVIEW_W, DV_PREVIEW_H);
+                if (http_cfg.voa_preview_enabled) {
+                    dv_render_mock_preview(preview0, DV_PREVIEW_W, DV_PREVIEW_H, 0, snap.seq);
+                    dv_render_mock_preview(preview1, DV_PREVIEW_W, DV_PREVIEW_H, 1, snap.seq);
+                    dv_http_publish_voa_preview(http, &voa_prev,
+                                                preview0, DV_PREVIEW_W, DV_PREVIEW_H,
+                                                preview1, DV_PREVIEW_W, DV_PREVIEW_H);
+                }
+                if (http_cfg.voa_headless_diag) {
+                    dv_http_publish_voa_numeric(http, &voa_prev);
+                    dv_write_voa_headless_jsonl_line(voa_headless_log_fp, &voa_prev,
+                                                     &voa_headless_written, voa_headless_max_records);
+                }
             }
 
             if (dv_http_preview_requested(http, t_n25_end)) {
@@ -1188,7 +1288,7 @@ int main(int argc, char **argv) {
                         aa55_update_safety(follow,true,NIR25_CUTOFF_INVALID_TIMESTAMP,0,false);
                     aa55_get_telemetry(follow,&grace_snap.aa55);
                     dv_http_publish_status(http, &grace_snap);
-                    if (voa_prev_cfg.enabled) {
+                    if (http_cfg.voa_preview_enabled) {
                         dv_voa_preview_t voa_prev;
                         dv_voa_preview_eval(&voa_prev_cfg, have_dvsc_cal ? &dvsc_cal : NULL, &grace_snap, &voa_prev);
                         dv_http_publish_voa_preview(http, &voa_prev, NULL, 0, 0, NULL, 0, 0);
@@ -1198,6 +1298,18 @@ int main(int argc, char **argv) {
                     dv_publish_fault_status(http, follow, ++status_seq, t_to, active_target_id,
                                             NIR25_CUTOFF_INVALID_TIMESTAMP,
                                             det_ops ? det_ops->name : "rknn");
+                }
+                if (http_cfg.voa_headless_diag && has_last_snap && !headless_capture_lost) {
+                    dv_status_snapshot_t lost_snap = last_snap;
+                    lost_snap.seq = status_seq;
+                    lost_snap.pair_fresh = false;
+                    lost_snap.held = true;
+                    dv_voa_preview_t voa_prev;
+                    dv_voa_preview_eval(&voa_prev_cfg, have_dvsc_cal ? &dvsc_cal : NULL, &lost_snap, &voa_prev);
+                    dv_http_publish_voa_numeric(http, &voa_prev);
+                    dv_write_voa_headless_jsonl_line(voa_headless_log_fp, &voa_prev,
+                                                     &voa_headless_written, voa_headless_max_records);
+                    headless_capture_lost = true;
                 }
                 dv_http_trial_on_idle(http, t_to);
                 continue;
@@ -1212,6 +1324,7 @@ int main(int argc, char **argv) {
                 exit_code = 7;
                 break;
             }
+            headless_capture_lost = false;
             uint64_t t_cap_end = dv_now_us();
             timing.capture_ms = (double)(t_cap_end - t_loop_start) / 1000.0;
 
@@ -1464,9 +1577,16 @@ int main(int argc, char **argv) {
             if (voa_prev_cfg.enabled) {
                 dv_voa_preview_t voa_prev;
                 dv_voa_preview_eval(&voa_prev_cfg, have_dvsc_cal ? &dvsc_cal : NULL, &snap, &voa_prev);
-                dv_http_publish_voa_preview_raw(http, &voa_prev,
-                                                &pair.cam0, &pair.cam1,
-                                                DV_PREVIEW_W, DV_PREVIEW_H);
+                if (http_cfg.voa_preview_enabled) {
+                    dv_http_publish_voa_preview_raw(http, &voa_prev,
+                                                    &pair.cam0, &pair.cam1,
+                                                    DV_PREVIEW_W, DV_PREVIEW_H);
+                }
+                if (http_cfg.voa_headless_diag) {
+                    dv_http_publish_voa_numeric(http, &voa_prev);
+                    dv_write_voa_headless_jsonl_line(voa_headless_log_fp, &voa_prev,
+                                                     &voa_headless_written, voa_headless_max_records);
+                }
             }
 
             if (dv_http_preview_requested(http, t_done)) {
@@ -1526,6 +1646,9 @@ cleanup:
     fflush(stderr);
     dv_stereo_close(stereo);
     stereo = NULL;
+    if (voa_headless_log_fp) {
+        fclose(voa_headless_log_fp);
+    }
     if (head_log) {
         if (exit_code == 0) {
             fprintf(head_log, "{\"recorded_pairs\":%" PRIu64 "}\n", frame_count);

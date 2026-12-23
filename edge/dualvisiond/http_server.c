@@ -177,6 +177,43 @@ typedef struct dv_voa_prev_stats {
     uint64_t max_encode_us;
 } dv_voa_prev_stats_t;
 
+#define DV_VOA_HEADLESS_RING_CAP 256u
+
+typedef struct dv_voa_headless_rec {
+    char session_id[32];
+    uint64_t status_seq;
+    uint64_t stereo_pair_id;
+    uint32_t cam0_v4l2_seq;
+    uint32_t cam1_v4l2_seq;
+    bool pair_fresh;
+    bool held;
+    bool is_synthetic;
+    uint8_t p6_source;
+    bool p6_valid;
+    double p6_cam0_mm[3];
+    bool follow_ray_valid;
+    double follow_ray_dir_cam0[3];
+    bool follow_hit_valid;
+    double follow_hit_cam0_mm[3];
+    double follow_hit_p6_offset_mm;
+    uint8_t follow_invalid_reason;
+    bool pred_spot_valid;
+    uint8_t invalid_reason;
+} dv_voa_headless_rec_t;
+
+typedef struct dv_voa_headless_stats {
+    uint64_t evaluated_pairs;
+    uint64_t fresh_p6_pairs;
+    uint64_t follow_ray_valid_pairs;
+    uint64_t follow_hit_valid_pairs;
+    uint64_t invalid_pairs;
+    uint64_t drop_events;
+    uint64_t recover_events;
+    uint64_t last_pair_id;
+    bool prev_follow_valid;
+    bool has_prev;
+} dv_voa_headless_stats_t;
+
 struct dv_http_server {
     dv_http_cfg_t cfg;
     int listen_fd;
@@ -244,6 +281,11 @@ struct dv_http_server {
     dv_voa_prev_job_t voa_prev_pending;
     dv_voa_prev_job_t voa_prev_inflight;
     dv_voa_prev_stats_t voa_prev_stats;
+    /* Headless pure-numeric diagnostic ring (zero JPEG encode) */
+    dv_voa_headless_stats_t voa_headless_stats;
+    dv_voa_headless_rec_t voa_headless_ring[DV_VOA_HEADLESS_RING_CAP];
+    uint32_t voa_headless_head;
+    uint32_t voa_headless_count;
 };
 
 typedef struct dv_sb {
@@ -557,6 +599,65 @@ static void dv_format_voa_preview_json(const dv_voa_preview_t *p,
         st ? st->max_submit_copy_us : 0u,
         st ? st->last_encode_us : 0u,
         st ? st->max_encode_us : 0u);
+}
+
+static void dv_format_voa_headless_json(const dv_voa_headless_stats_t *st,
+                                        const dv_voa_headless_rec_t *recs,
+                                        uint32_t count,
+                                        dv_sb_t *sb) {
+    dv_sb_append_fmt(
+        sb,
+        "{\"schema\":\"dv_voa_headless_diag_v1\",\"schema_version\":1,\"read_only\":true,"
+        "\"headless_numeric_only\":true,\"jpeg_encoding\":false,\"motor_control_available\":false,\"uart_open\":false,"
+        "\"ring_capacity\":%u,\"ring_count\":%u,"
+        "\"stats\":{\"evaluated_pairs\":%" PRIu64 ",\"fresh_p6_pairs\":%" PRIu64
+        ",\"follow_ray_valid_pairs\":%" PRIu64 ",\"follow_hit_valid_pairs\":%" PRIu64
+        ",\"invalid_pairs\":%" PRIu64 ",\"drop_events\":%" PRIu64
+        ",\"recover_events\":%" PRIu64 ",\"last_pair_id\":%" PRIu64 "},\"records\":[",
+        (unsigned)DV_VOA_HEADLESS_RING_CAP, (unsigned)count,
+        st->evaluated_pairs, st->fresh_p6_pairs,
+        st->follow_ray_valid_pairs, st->follow_hit_valid_pairs,
+        st->invalid_pairs, st->drop_events,
+        st->recover_events, st->last_pair_id);
+    for (uint32_t i = 0; i < count; ++i) {
+        const dv_voa_headless_rec_t *r = &recs[i];
+        dv_sb_append_fmt(sb, "%s{\"session_id\":", i ? "," : "");
+        dv_sb_append_json_str(sb, r->session_id[0] ? r->session_id : "unknown");
+        dv_sb_append_fmt(
+            sb,
+            ",\"status_seq\":%" PRIu64 ",\"stereo_pair_id\":%" PRIu64
+            ",\"cam0_v4l2_seq\":%" PRIu32 ",\"cam1_v4l2_seq\":%" PRIu32
+            ",\"pair_fresh\":%s,\"held\":%s,\"synthetic\":%s"
+            ",\"p6_source\":%u,\"p6_valid\":%s,\"p6_cam0_mm\":",
+            r->status_seq, r->stereo_pair_id, r->cam0_v4l2_seq, r->cam1_v4l2_seq,
+            dv_bool_str(r->pair_fresh), dv_bool_str(r->held), dv_bool_str(r->is_synthetic),
+            (unsigned)r->p6_source, dv_bool_str(r->p6_valid));
+        if (r->p6_valid) {
+            dv_sb_append_fmt(sb, "[%.3f,%.3f,%.3f]", r->p6_cam0_mm[0], r->p6_cam0_mm[1], r->p6_cam0_mm[2]);
+        } else {
+            dv_sb_append_str(sb, "null");
+        }
+        dv_sb_append_fmt(sb, ",\"follow_ray_valid\":%s,\"follow_ray_dir_cam0\":", dv_bool_str(r->follow_ray_valid));
+        if (r->follow_ray_valid) {
+            dv_sb_append_fmt(sb, "[%.6f,%.6f,%.6f]",
+                             r->follow_ray_dir_cam0[0], r->follow_ray_dir_cam0[1], r->follow_ray_dir_cam0[2]);
+        } else {
+            dv_sb_append_str(sb, "null");
+        }
+        dv_sb_append_fmt(sb, ",\"follow_hit_valid\":%s,\"follow_hit_cam0_mm\":", dv_bool_str(r->follow_hit_valid));
+        if (r->follow_hit_valid) {
+            dv_sb_append_fmt(sb, "[%.3f,%.3f,%.3f],\"follow_hit_p6_offset_mm\":%.3f",
+                             r->follow_hit_cam0_mm[0], r->follow_hit_cam0_mm[1], r->follow_hit_cam0_mm[2],
+                             r->follow_hit_p6_offset_mm);
+        } else {
+            dv_sb_append_str(sb, "null,\"follow_hit_p6_offset_mm\":null");
+        }
+        dv_sb_append_fmt(sb, ",\"follow_invalid_reason\":\"%s\",\"pred_spot_valid\":%s,\"invalid_reason\":\"%s\"}",
+                         dv_voa_preview_reason_str(r->follow_invalid_reason),
+                         dv_bool_str(r->pred_spot_valid),
+                         dv_voa_preview_reason_str(r->invalid_reason));
+    }
+    dv_sb_append_str(sb, "]}");
 }
 
 static void dv_format_voa_telemetry_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
@@ -1851,8 +1952,8 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                                        "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
                                        "Access-Control-Allow-Headers: Content-Type\r\n",
                                        NULL, 0, 0, use_ka);
-        } else if (srv->cfg.voa_preview_enabled && strcmp(method, "POST") == 0) {
-            const char *err = "{\"ok\":false,\"error\":\"read-only voa preview mode: write/capture/record/control POST forbidden\"}";
+        } else if ((srv->cfg.voa_preview_enabled || srv->cfg.voa_headless_diag) && strcmp(method, "POST") == 0) {
+            const char *err = "{\"ok\":false,\"error\":\"read-only voa diagnostic/preview mode: write/capture/record/control POST forbidden\"}";
             send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
                                        NULL, err, strlen(err), 0, use_ka);
         } else if ((is_get || is_head) &&
@@ -1873,8 +1974,48 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
             send_rc = dv_send_response(srv, cfd,200, "OK", "application/json", NULL,
                                        is_head ? NULL : body,
                                        is_head ? 0 : blen, blen, use_ka);
+        } else if (is_get && strcmp(raw_path, "/api/voa/headless") == 0) {
+            if (!srv->cfg.voa_headless_diag) {
+                const char *err = "{\"ok\":false,\"error\":\"voa headless diagnostic disabled\"}";
+                send_rc = dv_send_response(srv, cfd, 404, "Not Found", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                dv_voa_headless_stats_t hst;
+                dv_voa_headless_rec_t *copy = NULL;
+                uint32_t cnt = 0;
+                pthread_mutex_lock(srv->mu);
+                hst = srv->voa_headless_stats;
+                cnt = srv->voa_headless_count;
+                if (cnt > 0u) {
+                    copy = (dv_voa_headless_rec_t *)malloc((size_t)cnt * sizeof(dv_voa_headless_rec_t));
+                    if (copy) {
+                        uint32_t start = (srv->voa_headless_head + DV_VOA_HEADLESS_RING_CAP - cnt) %
+                                         DV_VOA_HEADLESS_RING_CAP;
+                        for (uint32_t i = 0; i < cnt; ++i) {
+                            copy[i] = srv->voa_headless_ring[(start + i) % DV_VOA_HEADLESS_RING_CAP];
+                        }
+                    } else {
+                        cnt = 0;
+                    }
+                }
+                pthread_mutex_unlock(srv->mu);
+
+                sb->len = 0;
+                sb->oom = false;
+                dv_format_voa_headless_json(&hst, copy, cnt, sb);
+                free(copy);
+                if (sb->oom || !sb->data) {
+                    const char *err = "{\"ok\":false,\"error\":\"oom\"}";
+                    send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                               NULL, err, strlen(err), 0, false);
+                    use_ka = false;
+                } else {
+                    send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
+                                               sb->data, sb->len, 0, use_ka);
+                }
+            }
         } else if (is_get && strcmp(raw_path, "/api/voa/preview") == 0) {
-            if (!srv->cfg.voa_preview_enabled) {
+            if (!srv->cfg.voa_preview_enabled && !srv->cfg.voa_headless_diag) {
                 const char *err = "{\"ok\":false,\"error\":\"voa preview disabled\"}";
                 send_rc = dv_send_response(srv, cfd, 404, "Not Found", "application/json",
                                            NULL, err, strlen(err), 0, use_ka);
@@ -3013,7 +3154,7 @@ int dv_http_bound_port(const dv_http_server_t *srv) {
 }
 
 bool dv_http_preview_requested(const dv_http_server_t *srv, uint64_t now_us) {
-    if (!srv || !srv->mu) {
+    if (!srv || !srv->mu || srv->cfg.voa_headless_diag) {
         return false;
     }
     pthread_mutex_lock(srv->mu);
@@ -3897,6 +4038,63 @@ void dv_http_publish_voa_preview_raw(dv_http_server_t *srv,
                                      const dv_raw10_view_t *cam1,
                                      int preview_w, int preview_h) {
     dv_voa_prev_submit_common(srv, preview, true, cam0, cam1, preview_w, preview_h, NULL, 0, 0, NULL, 0, 0);
+}
+
+void dv_http_publish_voa_numeric(dv_http_server_t *srv,
+                                 const dv_voa_preview_t *preview) {
+    if (!srv || !srv->mu || !preview || !srv->cfg.voa_headless_diag) {
+        return;
+    }
+    pthread_mutex_lock(srv->mu);
+    srv->voa_preview = *preview;
+    srv->voa_preview_valid = true;
+    srv->voa_prev_has_images = false;
+
+    dv_voa_headless_stats_t *st = &srv->voa_headless_stats;
+    if (preview->pair_fresh && !preview->held) {
+        st->evaluated_pairs++;
+        st->last_pair_id = preview->stereo_pair_id;
+        st->fresh_p6_pairs += preview->p6_valid;
+        st->follow_ray_valid_pairs += preview->follow_ray_valid;
+        st->follow_hit_valid_pairs += preview->follow_hit_valid;
+        st->invalid_pairs += !preview->follow_ray_valid;
+    }
+    if (st->has_prev) {
+        if (st->prev_follow_valid && !preview->follow_ray_valid) {
+            st->drop_events++;
+        } else if (!st->prev_follow_valid && preview->follow_ray_valid) {
+            st->recover_events++;
+        }
+    }
+    st->prev_follow_valid = preview->follow_ray_valid;
+    st->has_prev = true;
+
+    dv_voa_headless_rec_t *r = &srv->voa_headless_ring[srv->voa_headless_head];
+    memset(r, 0, sizeof(*r));
+    memcpy(r->session_id, preview->session_id, sizeof(r->session_id));
+    r->status_seq = preview->status_seq;
+    r->stereo_pair_id = preview->stereo_pair_id;
+    r->cam0_v4l2_seq = preview->cam0_v4l2_seq;
+    r->cam1_v4l2_seq = preview->cam1_v4l2_seq;
+    r->pair_fresh = preview->pair_fresh;
+    r->held = preview->held;
+    r->is_synthetic = preview->is_synthetic;
+    r->p6_source = preview->p6_source;
+    r->p6_valid = preview->p6_valid;
+    memcpy(r->p6_cam0_mm, preview->p6_cam0_mm, sizeof(r->p6_cam0_mm));
+    r->follow_ray_valid = preview->follow_ray_valid;
+    memcpy(r->follow_ray_dir_cam0, preview->follow_ray_dir_cam0, sizeof(r->follow_ray_dir_cam0));
+    r->follow_hit_valid = preview->follow_hit_valid;
+    memcpy(r->follow_hit_cam0_mm, preview->follow_hit_cam0_mm, sizeof(r->follow_hit_cam0_mm));
+    r->follow_hit_p6_offset_mm = preview->follow_hit_p6_offset_mm;
+    r->follow_invalid_reason = preview->follow_invalid_reason;
+    r->pred_spot_valid = preview->pred_spot_valid;
+    r->invalid_reason = preview->invalid_reason;
+    srv->voa_headless_head = (srv->voa_headless_head + 1u) % DV_VOA_HEADLESS_RING_CAP;
+    if (srv->voa_headless_count < DV_VOA_HEADLESS_RING_CAP) {
+        srv->voa_headless_count++;
+    }
+    pthread_mutex_unlock(srv->mu);
 }
 
 void dv_http_stop(dv_http_server_t *srv) {
