@@ -907,7 +907,10 @@ static void run_case(bool sync_mode) {
     assert(strstr(buf, "\"available\":true") != NULL);
     assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-inv-test\",\"stereo_pair_id\":4") != NULL);
 
-    /* Case C (Async late-job guard): Valid pair 5 in-flight -> Pair 6 P6_NOT_STEREO arrives -> late pair 5 discarded! */
+    /* Case C (Async late-job guard + target recovery):
+     * 1) Valid pair 5 in-flight -> Pair 6 P6_NOT_STEREO arrives -> late pair 5 discarded, pair 6 publishes with pred_spot=false!
+     * 2) Consecutive no-hit pairs (7, 8, 9, 10) under slow 70ms encode -> MUST keep publishing paired images with zero stale discards!
+     * 3) Target returns on pair 11 (valid) -> restores pred_spot=true ONLY with pair 11's own images! */
     if (!sync_mode) {
         setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "120", 1);
         dv_voa_preview_t p5 = make_prev(5, 5, true, (uint8_t)DV_VOA_PREV_OK);
@@ -915,18 +918,37 @@ static void run_case(bool sync_mode) {
         sleep_ms(20); /* pair 5 now in-flight */
         dv_voa_preview_t p6 = make_prev(6, 6, false, (uint8_t)DV_VOA_PREV_INVALID_P6_NOT_STEREO);
         dv_http_publish_voa_preview(srv, &p6, rgb, 64, 36, rgb, 64, 36);
-        /* Immediately cleared, no old images mixed */
-        fetch_preview(port, buf, sizeof(buf));
-        assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
-        assert(strstr(buf, "\"invalid_reason\":\"P6_NOT_STEREO\"") != NULL);
-        assert(strstr(buf, "\"available\":false") != NULL);
-        /* After both pair 5 (late, discarded) and pair 6 finish */
+        /* Wait for both pair 5 (late valid -> discarded) and pair 6 (no-hit -> published) */
         sleep_ms(280);
         fetch_preview(port, buf, sizeof(buf));
         assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
         assert(strstr(buf, "\"invalid_reason\":\"P6_NOT_STEREO\"") != NULL);
         assert(strstr(buf, "\"discarded_stale\":1") != NULL);
         assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-inv-test\",\"stereo_pair_id\":6") != NULL);
+
+        /* Consecutive fresh no-hit pairs (7..10) under 65ms slow encode: MUST publish paired images with 0 extra stale discards */
+        setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "65", 1);
+        for (uint64_t k = 7; k <= 10; ++k) {
+            dv_voa_preview_t pk = make_prev(k, k, false, (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION);
+            dv_http_publish_voa_preview(srv, &pk, rgb, 64, 36, rgb, 64, 36);
+            sleep_ms(40);
+        }
+        sleep_ms(160);
+        fetch_preview(port, buf, sizeof(buf));
+        assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+        assert(strstr(buf, "\"available\":true") != NULL);
+        assert(strstr(buf, "\"discarded_stale\":1") != NULL); /* still 1! consecutive no-hit pairs were NOT canceled */
+        assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-inv-test\",\"stereo_pair_id\":10") != NULL);
+
+        /* Target returns on pair 11: restores pred_spot_valid=true ONLY with pair 11's own paired images */
+        dv_voa_preview_t p11 = make_prev(11, 11, true, (uint8_t)DV_VOA_PREV_OK);
+        dv_http_publish_voa_preview(srv, &p11, rgb, 64, 36, rgb, 64, 36);
+        sleep_ms(120);
+        fetch_preview(port, buf, sizeof(buf));
+        assert(strstr(buf, "\"pred_spot_valid\":true") != NULL);
+        assert(strstr(buf, "\"available\":true") != NULL);
+        assert(strstr(buf, "\"stereo_pair_id\":11") != NULL);
+        assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-inv-test\",\"stereo_pair_id\":11") != NULL);
     }
 
     dv_http_stop(srv);

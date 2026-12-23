@@ -236,7 +236,8 @@ struct dv_http_server {
     bool voa_prev_thread_started;
     bool voa_prev_stop;
     uint64_t voa_prev_submit_gen;
-    uint64_t voa_prev_min_valid_gen;
+    uint64_t voa_prev_min_valid_gen;  /* Whole-package invalidation watermark (held/session/fail) */
+    uint64_t voa_prev_min_spot_gen;   /* Predicted-spot invalidation watermark (blocks late valid hits) */
     char voa_prev_active_session[32];
     dv_voa_prev_job_t voa_prev_pending;
     dv_voa_prev_job_t voa_prev_inflight;
@@ -3524,17 +3525,19 @@ static void *dv_voa_preview_worker_main(void *arg) {
         if (enc_us > srv->voa_prev_stats.max_encode_us) {
             srv->voa_prev_stats.max_encode_us = enc_us;
         }
-        bool stale = srv->voa_prev_stop ||
-                     (srv->voa_prev_inflight.gen < srv->voa_prev_min_valid_gen) ||
-                     (strcmp(srv->voa_prev_inflight.preview.session_id, srv->voa_prev_active_session) != 0);
+        bool pkg_stale = srv->voa_prev_stop ||
+                         (srv->voa_prev_inflight.gen < srv->voa_prev_min_valid_gen) ||
+                         (strcmp(srv->voa_prev_inflight.preview.session_id, srv->voa_prev_active_session) != 0);
+        bool spot_stale = srv->voa_prev_inflight.preview.pred_spot_valid &&
+                          (srv->voa_prev_inflight.gen < srv->voa_prev_min_spot_gen);
         if (!ok) {
             srv->voa_prev_stats.encode_failures++;
             free(j0);
             free(j1);
-            if (!stale) {
-                /* Atomically invalidate old published snapshot on encode failure so stale
-                 * pred_spot / images never linger on screen. */
+            if (!pkg_stale) {
+                /* Whole-package invalidation on single-cam/dual encode failure */
                 srv->voa_prev_min_valid_gen = srv->voa_prev_inflight.gen;
+                srv->voa_prev_min_spot_gen = srv->voa_prev_inflight.gen;
                 srv->voa_preview = srv->voa_prev_inflight.preview;
                 srv->voa_preview.pred_spot_valid = false;
                 memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
@@ -3543,7 +3546,9 @@ static void *dv_voa_preview_worker_main(void *arg) {
                 srv->voa_preview_valid = true;
                 srv->voa_prev_has_images = false;
             }
-        } else if (stale) {
+        } else if (pkg_stale || spot_stale) {
+            /* Discard either a whole-package stale job OR a late valid-spot job that
+             * would otherwise resurrect an old predicted spot after a drop/no-hit. */
             srv->voa_prev_stats.discarded_stale++;
             free(j0);
             free(j1);
@@ -3605,15 +3610,18 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
             return;
         }
         if (!preview->pred_spot_valid) {
-            /* Clear previous valid overlay and image binding BEFORE slow sync JPEG encode starts. */
+            /* Only clear old valid overlay & image binding on valid -> invalid transition;
+             * consecutive fresh no-hit frames keep last no-hit pair intact until swapped. */
             pthread_mutex_lock(srv->mu);
-            srv->voa_preview = *preview;
-            srv->voa_preview.pred_spot_valid = false;
-            memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
-            memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
-            memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
-            srv->voa_preview_valid = true;
-            srv->voa_prev_has_images = false;
+            if (srv->voa_preview.pred_spot_valid) {
+                srv->voa_preview = *preview;
+                srv->voa_preview.pred_spot_valid = false;
+                memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
+                memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
+                memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+                srv->voa_preview_valid = true;
+                srv->voa_prev_has_images = false;
+            }
             pthread_mutex_unlock(srv->mu);
         }
         dv_voa_prev_job_t tmp;
@@ -3680,10 +3688,11 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
 
     uint64_t gen = ++srv->voa_prev_submit_gen;
 
-    /* Immediate fail-closed clear on held/stale/no-hit/session-change:
-     * bump min_valid_gen so any older in-flight encode finishing late is discarded! */
+    /* Whole-package invalidation on held/stale/stream-drop or session change:
+     * bump BOTH watermarks and drop pending. */
     if (is_held_or_stale || session_changed) {
         srv->voa_prev_min_valid_gen = gen;
+        srv->voa_prev_min_spot_gen = gen;
         if (srv->voa_prev_pending.occupied) {
             srv->voa_prev_pending.occupied = false;
             srv->voa_prev_stats.dropped_pending++;
@@ -3697,17 +3706,21 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
     }
 
     if (!preview->pred_spot_valid) {
-        /* Fresh pair with invalid/missing pred_spot: atomically invalidate old snapshot
-         * AND old images (never pair new status with old images!) until this pair's own
-         * JPEGs finish encoding, and reject older in-flight jobs (gen < current gen). */
-        srv->voa_prev_min_valid_gen = gen;
-        srv->voa_preview = *preview;
-        srv->voa_preview.pred_spot_valid = false;
-        memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
-        memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
-        memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
-        srv->voa_preview_valid = true;
-        srv->voa_prev_has_images = false;
+        /* Separate spot-clearing from whole-package image-dropping:
+         * - Always bump min_spot_gen so any older in-flight valid-spot job is discarded.
+         * - Only clear the live published overlay & old image binding on valid -> invalid
+         *   transition; consecutive fresh no-hit frames keep encoding and publishing their
+         *   own paired images cleanly with pred_spot_valid=false. */
+        srv->voa_prev_min_spot_gen = gen;
+        if (srv->voa_preview.pred_spot_valid) {
+            srv->voa_preview = *preview;
+            srv->voa_preview.pred_spot_valid = false;
+            memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
+            memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
+            memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+            srv->voa_preview_valid = true;
+            srv->voa_prev_has_images = false;
+        }
     }
 
     size_t sz0 = is_raw ? raw0->data_bytes : ((size_t)w0 * (size_t)h0 * 3u);
@@ -3716,6 +3729,7 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
         !dv_voa_prev_ensure_buf(&srv->voa_prev_pending.buf[1], &srv->voa_prev_pending.cap[1], sz1)) {
         srv->voa_prev_stats.encode_failures++;
         srv->voa_prev_min_valid_gen = gen;
+        srv->voa_prev_min_spot_gen = gen;
         srv->voa_preview = *preview;
         srv->voa_preview.pred_spot_valid = false;
         srv->voa_preview_valid = true;
