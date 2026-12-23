@@ -149,6 +149,34 @@ typedef struct dv_preview_cam {
     uint64_t encoded_gen;     /* last generation picked up by the encoder */
 } dv_preview_cam_t;
 
+typedef struct dv_voa_prev_job {
+    bool occupied;
+    uint64_t gen;
+    dv_voa_preview_t preview;
+    bool is_raw;
+    int preview_w;
+    int preview_h;
+    /* Owned stable buffers (either RAW copies or RGB copies) */
+    uint8_t *buf[2];
+    size_t len[2];
+    size_t cap[2];
+    dv_raw10_view_t raw_meta[2]; /* data pointer patched to buf[c] inside worker */
+    int rgb_w[2];
+    int rgb_h[2];
+} dv_voa_prev_job_t;
+
+typedef struct dv_voa_prev_stats {
+    uint64_t submitted_pairs;
+    uint64_t published_pairs;
+    uint64_t dropped_pending;
+    uint64_t discarded_stale;
+    uint64_t encode_failures;
+    uint64_t last_submit_copy_us;
+    uint64_t max_submit_copy_us;
+    uint64_t last_encode_us;
+    uint64_t max_encode_us;
+} dv_voa_prev_stats_t;
+
 struct dv_http_server {
     dv_http_cfg_t cfg;
     int listen_fd;
@@ -201,6 +229,18 @@ struct dv_http_server {
     uint64_t voa_prev_img_pair_id;
     uint32_t voa_prev_img_cam_seq[2];
     bool voa_prev_has_images;
+    /* Bounded 2-slot async worker state (1 pending + 1 in-flight, latest-only) */
+    pthread_cond_t voa_prev_cv;
+    bool voa_prev_cv_init;
+    pthread_t voa_prev_thread;
+    bool voa_prev_thread_started;
+    bool voa_prev_stop;
+    uint64_t voa_prev_submit_gen;
+    uint64_t voa_prev_min_valid_gen;
+    char voa_prev_active_session[32];
+    dv_voa_prev_job_t voa_prev_pending;
+    dv_voa_prev_job_t voa_prev_inflight;
+    dv_voa_prev_stats_t voa_prev_stats;
 };
 
 typedef struct dv_sb {
@@ -404,6 +444,8 @@ static void dv_format_voa_preview_json(const dv_voa_preview_t *p,
                                        uint64_t img_pair_id,
                                        uint32_t img_c0_seq,
                                        uint32_t img_c1_seq,
+                                       bool sync_mode,
+                                       const dv_voa_prev_stats_t *st,
                                        dv_sb_t *sb) {
     const char *sid = p->session_id[0] ? p->session_id : "unknown";
     const char *isid = (img_sid && img_sid[0]) ? img_sid : "unknown";
@@ -460,8 +502,24 @@ static void dv_format_voa_preview_json(const dv_voa_preview_t *p,
         dv_voa_preview_reason_str(p->invalid_reason),
         dv_bool_str(has_images));
     dv_sb_append_json_str(sb, isid);
-    dv_sb_append_fmt(sb, ",\"stereo_pair_id\":%" PRIu64 ",\"cam0_v4l2_seq\":%" PRIu32 ",\"cam1_v4l2_seq\":%" PRIu32 "}}",
-                     img_pair_id, img_c0_seq, img_c1_seq);
+    dv_sb_append_fmt(
+        sb,
+        ",\"stereo_pair_id\":%" PRIu64 ",\"cam0_v4l2_seq\":%" PRIu32 ",\"cam1_v4l2_seq\":%" PRIu32 "},"
+        "\"async_stats\":{\"mode\":\"%s\",\"submitted_pairs\":%" PRIu64 ",\"published_pairs\":%" PRIu64
+        ",\"dropped_pending\":%" PRIu64 ",\"discarded_stale\":%" PRIu64 ",\"encode_failures\":%" PRIu64
+        ",\"last_submit_copy_us\":%" PRIu64 ",\"max_submit_copy_us\":%" PRIu64
+        ",\"last_encode_us\":%" PRIu64 ",\"max_encode_us\":%" PRIu64 "}}",
+        img_pair_id, img_c0_seq, img_c1_seq,
+        sync_mode ? "sync" : "async",
+        st ? st->submitted_pairs : 0u,
+        st ? st->published_pairs : 0u,
+        st ? st->dropped_pending : 0u,
+        st ? st->discarded_stale : 0u,
+        st ? st->encode_failures : 0u,
+        st ? st->last_submit_copy_us : 0u,
+        st ? st->max_submit_copy_us : 0u,
+        st ? st->last_encode_us : 0u,
+        st ? st->max_encode_us : 0u);
 }
 
 static void dv_format_voa_telemetry_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
@@ -1785,13 +1843,14 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                                            NULL, err, strlen(err), 0, use_ka);
             } else {
                 dv_voa_preview_t prev;
+                dv_voa_prev_stats_t vstats;
                 bool has_img = false;
                 char img_sid[32] = {0};
                 uint64_t img_pair = 0;
                 uint32_t img_c0 = 0, img_c1 = 0;
                 pthread_mutex_lock(srv->mu);
-                srv->last_preview_req_us = dv_http_now_us();
                 prev = srv->voa_preview;
+                vstats = srv->voa_prev_stats;
                 has_img = srv->voa_prev_has_images;
                 memcpy(img_sid, srv->voa_prev_img_session, sizeof(img_sid));
                 img_pair = srv->voa_prev_img_pair_id;
@@ -1801,7 +1860,8 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
 
                 sb->len = 0;
                 sb->oom = false;
-                dv_format_voa_preview_json(&prev, has_img, img_sid, img_pair, img_c0, img_c1, sb);
+                dv_format_voa_preview_json(&prev, has_img, img_sid, img_pair, img_c0, img_c1,
+                                           srv->cfg.voa_preview_sync, &vstats, sb);
                 if (sb->oom || !sb->data) {
                     const char *err = "{\"ok\":false,\"error\":\"oom\"}";
                     send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
@@ -1826,7 +1886,6 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                 uint64_t img_pair = 0;
                 uint32_t img_c0 = 0, img_c1 = 0;
                 pthread_mutex_lock(srv->mu);
-                srv->last_preview_req_us = dv_http_now_us();
                 if (srv->voa_prev_has_images && srv->voa_prev_jpeg[cam_idx] && srv->voa_prev_jpeg_len[cam_idx] > 0) {
                     len = srv->voa_prev_jpeg_len[cam_idx];
                     copy = (uint8_t *)malloc(len);
@@ -2757,6 +2816,8 @@ static void *dv_preview_encoder_main(void *arg) {
     return NULL;
 }
 
+static void *dv_voa_preview_worker_main(void *arg);
+
 dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
     dv_http_server_t *srv = (dv_http_server_t *)calloc(1, sizeof(*srv));
     if (!srv) {
@@ -2810,6 +2871,12 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
         return NULL;
     }
     srv->preview_cv_init = true;
+
+    if (pthread_cond_init(&srv->voa_prev_cv, NULL) != 0) {
+        dv_http_stop(srv);
+        return NULL;
+    }
+    srv->voa_prev_cv_init = true;
 
     if (pthread_mutex_init(&srv->trial_mu, NULL) != 0) {
         dv_http_stop(srv);
@@ -2887,6 +2954,14 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
         return NULL;
     }
     srv->trial_snap_started = true;
+
+    if (srv->cfg.voa_preview_enabled && !srv->cfg.voa_preview_sync) {
+        if (pthread_create(&srv->voa_prev_thread, NULL, dv_voa_preview_worker_main, srv) != 0) {
+            dv_http_stop(srv);
+            return NULL;
+        }
+        srv->voa_prev_thread_started = true;
+    }
 
     if (pthread_create(&srv->thread, NULL, dv_http_thread_main, srv) != 0) {
         dv_http_stop(srv);
@@ -3318,51 +3393,384 @@ void dv_http_set_aa55_manual(dv_http_server_t *srv, dv_aa55_manual_fn cb, void *
     pthread_mutex_unlock(srv->mu);
 }
 
+static void dv_voa_prev_job_free(dv_voa_prev_job_t *j) {
+    if (!j) return;
+    free(j->buf[0]); j->buf[0] = NULL;
+    free(j->buf[1]); j->buf[1] = NULL;
+    j->len[0] = j->len[1] = 0;
+    j->cap[0] = j->cap[1] = 0;
+    j->occupied = false;
+}
+
+static bool dv_voa_prev_ensure_buf(uint8_t **ptr, size_t *cap, size_t need) {
+    if (need == 0) return false;
+    if (*ptr && *cap >= need) return true;
+    uint8_t *nb = (uint8_t *)realloc(*ptr, need);
+    if (!nb) return false;
+    *ptr = nb;
+    *cap = need;
+    return true;
+}
+
+static bool dv_voa_prev_encode_pair(dv_http_server_t *srv,
+                                    const dv_voa_prev_job_t *job,
+                                    uint8_t **work_rgb0, size_t *work_rgb0_cap,
+                                    uint8_t **work_rgb1, size_t *work_rgb1_cap,
+                                    uint8_t **out_j0, size_t *out_l0,
+                                    uint8_t **out_j1, size_t *out_l1) {
+    *out_j0 = NULL; *out_j1 = NULL;
+    *out_l0 = 0; *out_l1 = 0;
+
+    /* Optional deterministic test hooks (offline regression only) */
+    const char *delay_env = getenv("DV_VOA_PREVIEW_TEST_DELAY_MS");
+    if (delay_env && delay_env[0]) {
+        long ms = strtol(delay_env, NULL, 10);
+        if (ms > 0 && ms <= 500) {
+            struct timespec ts = {ms / 1000L, (ms % 1000L) * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+    }
+    const char *fail_env = getenv("DV_VOA_PREVIEW_TEST_FAIL_CAM");
+    int fail_cam = (fail_env && (fail_env[0] == '0' || fail_env[0] == '1')) ? (fail_env[0] - '0') : -1;
+
+    const uint8_t *rgb[2] = {NULL, NULL};
+    int w[2] = {0, 0}, h[2] = {0, 0};
+
+    if (job->is_raw) {
+        if (!srv->cfg.voa_raw_to_rgb_fn || job->preview_w <= 0 || job->preview_h <= 0) {
+            return false;
+        }
+        size_t rgb_bytes = (size_t)job->preview_w * (size_t)job->preview_h * 3u;
+        if (!dv_voa_prev_ensure_buf(work_rgb0, work_rgb0_cap, rgb_bytes) ||
+            !dv_voa_prev_ensure_buf(work_rgb1, work_rgb1_cap, rgb_bytes)) {
+            return false;
+        }
+        uint8_t *dsts[2] = {*work_rgb0, *work_rgb1};
+        for (int c = 0; c < 2; ++c) {
+            if (fail_cam == c) return false;
+            dv_raw10_view_t view = job->raw_meta[c];
+            view.data = job->buf[c];
+            view.data_bytes = job->len[c];
+            if (!view.data || view.data_bytes == 0) return false;
+            if (srv->cfg.voa_raw_to_rgb_fn(&view, job->preview_w, job->preview_h, dsts[c]) != 0) {
+                return false;
+            }
+            rgb[c] = dsts[c];
+            w[c] = job->preview_w;
+            h[c] = job->preview_h;
+        }
+    } else {
+        for (int c = 0; c < 2; ++c) {
+            if (fail_cam == c) return false;
+            rgb[c] = job->buf[c];
+            w[c] = job->rgb_w[c];
+            h[c] = job->rgb_h[c];
+            if (!rgb[c] || w[c] <= 0 || h[c] <= 0) return false;
+        }
+    }
+
+    size_t cap0 = (size_t)w[0] * (size_t)h[0] + 16384u;
+    size_t cap1 = (size_t)w[1] * (size_t)h[1] + 16384u;
+    uint8_t *j0 = (uint8_t *)malloc(cap0);
+    uint8_t *j1 = (uint8_t *)malloc(cap1);
+    size_t l0 = 0, l1 = 0;
+    bool ok = (j0 && j1 &&
+               dv_jpeg_encode_rgb(rgb[0], w[0], h[0], DV_HTTP_JPEG_QUALITY, j0, cap0, &l0, NULL, NULL) &&
+               dv_jpeg_encode_rgb(rgb[1], w[1], h[1], DV_HTTP_JPEG_QUALITY, j1, cap1, &l1, NULL, NULL) &&
+               l0 > 0 && l1 > 0);
+    if (!ok) {
+        free(j0);
+        free(j1);
+        return false;
+    }
+    *out_j0 = j0; *out_l0 = l0;
+    *out_j1 = j1; *out_l1 = l1;
+    return true;
+}
+
+static void *dv_voa_preview_worker_main(void *arg) {
+    dv_http_server_t *srv = (dv_http_server_t *)arg;
+    uint8_t *work_rgb0 = NULL, *work_rgb1 = NULL;
+    size_t work_rgb0_cap = 0, work_rgb1_cap = 0;
+
+    for (;;) {
+        pthread_mutex_lock(srv->mu);
+        while (!srv->voa_prev_stop && !srv->voa_prev_pending.occupied) {
+            pthread_cond_wait(&srv->voa_prev_cv, srv->mu);
+        }
+        if (srv->voa_prev_stop) {
+            pthread_mutex_unlock(srv->mu);
+            break;
+        }
+        /* O(1) pointer swap: move pending -> inflight, recycle inflight buffers to pending */
+        dv_voa_prev_job_t tmp = srv->voa_prev_inflight;
+        srv->voa_prev_inflight = srv->voa_prev_pending;
+        srv->voa_prev_pending = tmp;
+        srv->voa_prev_pending.occupied = false;
+        srv->voa_prev_inflight.occupied = true;
+        pthread_mutex_unlock(srv->mu);
+
+        uint64_t t_enc0 = dv_http_now_us();
+        uint8_t *j0 = NULL, *j1 = NULL;
+        size_t l0 = 0, l1 = 0;
+        bool ok = dv_voa_prev_encode_pair(srv, &srv->voa_prev_inflight,
+                                          &work_rgb0, &work_rgb0_cap,
+                                          &work_rgb1, &work_rgb1_cap,
+                                          &j0, &l0, &j1, &l1);
+        uint64_t enc_us = dv_http_now_us() - t_enc0;
+
+        pthread_mutex_lock(srv->mu);
+        srv->voa_prev_stats.last_encode_us = enc_us;
+        if (enc_us > srv->voa_prev_stats.max_encode_us) {
+            srv->voa_prev_stats.max_encode_us = enc_us;
+        }
+        bool stale = srv->voa_prev_stop ||
+                     (srv->voa_prev_inflight.gen < srv->voa_prev_min_valid_gen) ||
+                     (strcmp(srv->voa_prev_inflight.preview.session_id, srv->voa_prev_active_session) != 0);
+        if (!ok) {
+            srv->voa_prev_stats.encode_failures++;
+            free(j0);
+            free(j1);
+            if (!stale) {
+                /* Atomically invalidate old published snapshot on encode failure so stale
+                 * pred_spot / images never linger on screen. */
+                srv->voa_prev_min_valid_gen = srv->voa_prev_inflight.gen;
+                srv->voa_preview = srv->voa_prev_inflight.preview;
+                srv->voa_preview.pred_spot_valid = false;
+                memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
+                memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
+                memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+                srv->voa_preview_valid = true;
+                srv->voa_prev_has_images = false;
+            }
+        } else if (stale) {
+            srv->voa_prev_stats.discarded_stale++;
+            free(j0);
+            free(j1);
+        } else {
+            /* Atomic same-pair publish: overlay + both JPEGs swapped together */
+            srv->voa_preview = srv->voa_prev_inflight.preview;
+            srv->voa_preview_valid = true;
+            free(srv->voa_prev_jpeg[0]);
+            free(srv->voa_prev_jpeg[1]);
+            srv->voa_prev_jpeg[0] = j0;
+            srv->voa_prev_jpeg[1] = j1;
+            srv->voa_prev_jpeg_len[0] = l0;
+            srv->voa_prev_jpeg_len[1] = l1;
+            srv->voa_prev_jpeg_cap[0] = l0;
+            srv->voa_prev_jpeg_cap[1] = l1;
+            memcpy(srv->voa_prev_img_session, srv->voa_prev_inflight.preview.session_id,
+                   sizeof(srv->voa_prev_img_session));
+            srv->voa_prev_img_pair_id = srv->voa_prev_inflight.preview.stereo_pair_id;
+            srv->voa_prev_img_cam_seq[0] = srv->voa_prev_inflight.preview.cam0_v4l2_seq;
+            srv->voa_prev_img_cam_seq[1] = srv->voa_prev_inflight.preview.cam1_v4l2_seq;
+            srv->voa_prev_has_images = true;
+            srv->voa_prev_stats.published_pairs++;
+        }
+        srv->voa_prev_inflight.occupied = false;
+        pthread_mutex_unlock(srv->mu);
+    }
+
+    free(work_rgb0);
+    free(work_rgb1);
+    return NULL;
+}
+
+static void dv_voa_prev_submit_common(dv_http_server_t *srv,
+                                      const dv_voa_preview_t *preview,
+                                      bool is_raw,
+                                      const dv_raw10_view_t *raw0, const dv_raw10_view_t *raw1,
+                                      int preview_w, int preview_h,
+                                      const uint8_t *rgb0, int w0, int h0,
+                                      const uint8_t *rgb1, int w1, int h1) {
+    if (!srv || !srv->mu || !preview || !srv->cfg.voa_preview_enabled) {
+        return;
+    }
+
+    bool have_src = is_raw
+        ? (raw0 && raw1 && raw0->data && raw1->data && raw0->data_bytes > 0 && raw1->data_bytes > 0)
+        : (rgb0 && rgb1 && w0 > 0 && h0 > 0 && w1 > 0 && h1 > 0);
+    bool is_held_or_stale = preview->held || !preview->pair_fresh || !have_src;
+
+    /* Synchronous A/B fallback path (when --voa-preview-sync is explicitly set) */
+    if (srv->cfg.voa_preview_sync) {
+        uint64_t t0 = dv_http_now_us();
+        if (is_held_or_stale) {
+            pthread_mutex_lock(srv->mu);
+            srv->voa_preview = *preview;
+            srv->voa_preview.pred_spot_valid = false;
+            srv->voa_preview_valid = true;
+            srv->voa_prev_has_images = false;
+            pthread_mutex_unlock(srv->mu);
+            return;
+        }
+        if (!preview->pred_spot_valid) {
+            /* Clear previous valid overlay and image binding BEFORE slow sync JPEG encode starts. */
+            pthread_mutex_lock(srv->mu);
+            srv->voa_preview = *preview;
+            srv->voa_preview.pred_spot_valid = false;
+            memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
+            memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
+            memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+            srv->voa_preview_valid = true;
+            srv->voa_prev_has_images = false;
+            pthread_mutex_unlock(srv->mu);
+        }
+        dv_voa_prev_job_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.preview = *preview;
+        tmp.is_raw = is_raw;
+        tmp.preview_w = preview_w;
+        tmp.preview_h = preview_h;
+        if (is_raw) {
+            tmp.raw_meta[0] = *raw0; tmp.raw_meta[1] = *raw1;
+            tmp.buf[0] = (uint8_t *)raw0->data; tmp.len[0] = raw0->data_bytes;
+            tmp.buf[1] = (uint8_t *)raw1->data; tmp.len[1] = raw1->data_bytes;
+        } else {
+            tmp.buf[0] = (uint8_t *)rgb0; tmp.rgb_w[0] = w0; tmp.rgb_h[0] = h0;
+            tmp.buf[1] = (uint8_t *)rgb1; tmp.rgb_w[1] = w1; tmp.rgb_h[1] = h1;
+        }
+        uint8_t *w0b = NULL, *w1b = NULL, *j0 = NULL, *j1 = NULL;
+        size_t w0c = 0, w1c = 0, l0 = 0, l1 = 0;
+        bool ok = dv_voa_prev_encode_pair(srv, &tmp, &w0b, &w0c, &w1b, &w1c, &j0, &l0, &j1, &l1);
+        free(w0b); free(w1b);
+        uint64_t enc_us = dv_http_now_us() - t0;
+
+        pthread_mutex_lock(srv->mu);
+        srv->voa_prev_stats.submitted_pairs++;
+        srv->voa_prev_stats.last_encode_us = enc_us;
+        if (enc_us > srv->voa_prev_stats.max_encode_us) srv->voa_prev_stats.max_encode_us = enc_us;
+        if (ok) {
+            srv->voa_preview = *preview;
+            srv->voa_preview_valid = true;
+            free(srv->voa_prev_jpeg[0]); free(srv->voa_prev_jpeg[1]);
+            srv->voa_prev_jpeg[0] = j0; srv->voa_prev_jpeg[1] = j1;
+            srv->voa_prev_jpeg_len[0] = l0; srv->voa_prev_jpeg_len[1] = l1;
+            srv->voa_prev_jpeg_cap[0] = l0; srv->voa_prev_jpeg_cap[1] = l1;
+            memcpy(srv->voa_prev_img_session, preview->session_id, sizeof(srv->voa_prev_img_session));
+            srv->voa_prev_img_pair_id = preview->stereo_pair_id;
+            srv->voa_prev_img_cam_seq[0] = preview->cam0_v4l2_seq;
+            srv->voa_prev_img_cam_seq[1] = preview->cam1_v4l2_seq;
+            srv->voa_prev_has_images = true;
+            srv->voa_prev_stats.published_pairs++;
+        } else {
+            srv->voa_prev_stats.encode_failures++;
+            /* Atomically invalidate old snapshot on sync encode failure */
+            srv->voa_preview = *preview;
+            srv->voa_preview.pred_spot_valid = false;
+            memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
+            memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
+            memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+            srv->voa_preview_valid = true;
+            srv->voa_prev_has_images = false;
+        }
+        pthread_mutex_unlock(srv->mu);
+        return;
+    }
+
+    /* Async bounded 2-slot path (1 in-flight + 1 pending latest-only) */
+    uint64_t t_sub0 = dv_http_now_us();
+    pthread_mutex_lock(srv->mu);
+
+    bool session_changed = (srv->voa_prev_active_session[0] != '\0' &&
+                            strcmp(srv->voa_prev_active_session, preview->session_id) != 0);
+    if (srv->voa_prev_active_session[0] == '\0' || session_changed) {
+        memcpy(srv->voa_prev_active_session, preview->session_id, sizeof(srv->voa_prev_active_session));
+    }
+
+    uint64_t gen = ++srv->voa_prev_submit_gen;
+
+    /* Immediate fail-closed clear on held/stale/no-hit/session-change:
+     * bump min_valid_gen so any older in-flight encode finishing late is discarded! */
+    if (is_held_or_stale || session_changed) {
+        srv->voa_prev_min_valid_gen = gen;
+        if (srv->voa_prev_pending.occupied) {
+            srv->voa_prev_pending.occupied = false;
+            srv->voa_prev_stats.dropped_pending++;
+        }
+        srv->voa_preview = *preview;
+        srv->voa_preview.pred_spot_valid = false;
+        srv->voa_preview_valid = true;
+        srv->voa_prev_has_images = false;
+        pthread_mutex_unlock(srv->mu);
+        return;
+    }
+
+    if (!preview->pred_spot_valid) {
+        /* Fresh pair with invalid/missing pred_spot: atomically invalidate old snapshot
+         * AND old images (never pair new status with old images!) until this pair's own
+         * JPEGs finish encoding, and reject older in-flight jobs (gen < current gen). */
+        srv->voa_prev_min_valid_gen = gen;
+        srv->voa_preview = *preview;
+        srv->voa_preview.pred_spot_valid = false;
+        memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
+        memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
+        memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+        srv->voa_preview_valid = true;
+        srv->voa_prev_has_images = false;
+    }
+
+    size_t sz0 = is_raw ? raw0->data_bytes : ((size_t)w0 * (size_t)h0 * 3u);
+    size_t sz1 = is_raw ? raw1->data_bytes : ((size_t)w1 * (size_t)h1 * 3u);
+    if (!dv_voa_prev_ensure_buf(&srv->voa_prev_pending.buf[0], &srv->voa_prev_pending.cap[0], sz0) ||
+        !dv_voa_prev_ensure_buf(&srv->voa_prev_pending.buf[1], &srv->voa_prev_pending.cap[1], sz1)) {
+        srv->voa_prev_stats.encode_failures++;
+        srv->voa_prev_min_valid_gen = gen;
+        srv->voa_preview = *preview;
+        srv->voa_preview.pred_spot_valid = false;
+        srv->voa_preview_valid = true;
+        srv->voa_prev_has_images = false;
+        pthread_mutex_unlock(srv->mu);
+        return;
+    }
+
+    if (srv->voa_prev_pending.occupied) {
+        srv->voa_prev_stats.dropped_pending++;
+    }
+    memcpy(srv->voa_prev_pending.buf[0], is_raw ? raw0->data : rgb0, sz0);
+    memcpy(srv->voa_prev_pending.buf[1], is_raw ? raw1->data : rgb1, sz1);
+    srv->voa_prev_pending.len[0] = sz0;
+    srv->voa_prev_pending.len[1] = sz1;
+    srv->voa_prev_pending.gen = gen;
+    srv->voa_prev_pending.preview = *preview;
+    srv->voa_prev_pending.is_raw = is_raw;
+    srv->voa_prev_pending.preview_w = preview_w;
+    srv->voa_prev_pending.preview_h = preview_h;
+    if (is_raw) {
+        srv->voa_prev_pending.raw_meta[0] = *raw0;
+        srv->voa_prev_pending.raw_meta[0].data = NULL; /* never retain V4L2 pointer */
+        srv->voa_prev_pending.raw_meta[1] = *raw1;
+        srv->voa_prev_pending.raw_meta[1].data = NULL;
+    } else {
+        srv->voa_prev_pending.rgb_w[0] = w0; srv->voa_prev_pending.rgb_h[0] = h0;
+        srv->voa_prev_pending.rgb_w[1] = w1; srv->voa_prev_pending.rgb_h[1] = h1;
+    }
+    srv->voa_prev_pending.occupied = true;
+    srv->voa_prev_stats.submitted_pairs++;
+
+    uint64_t copy_us = dv_http_now_us() - t_sub0;
+    srv->voa_prev_stats.last_submit_copy_us = copy_us;
+    if (copy_us > srv->voa_prev_stats.max_submit_copy_us) {
+        srv->voa_prev_stats.max_submit_copy_us = copy_us;
+    }
+
+    pthread_cond_signal(&srv->voa_prev_cv);
+    pthread_mutex_unlock(srv->mu);
+}
+
 void dv_http_publish_voa_preview(dv_http_server_t *srv,
                                  const dv_voa_preview_t *preview,
                                  const uint8_t *rgb0, int w0, int h0,
                                  const uint8_t *rgb1, int w1, int h1) {
-    if (!srv || !srv->mu || !preview || !srv->cfg.voa_preview_enabled) {
-        return;
-    }
-    uint8_t *j0 = NULL, *j1 = NULL;
-    size_t l0 = 0, l1 = 0;
-    bool have_imgs = false;
-    if (rgb0 && rgb1 && w0 > 0 && h0 > 0 && w1 > 0 && h1 > 0 && !preview->held && preview->pair_fresh) {
-        size_t cap0 = (size_t)w0 * (size_t)h0 + 16384u;
-        size_t cap1 = (size_t)w1 * (size_t)h1 + 16384u;
-        j0 = (uint8_t *)malloc(cap0);
-        j1 = (uint8_t *)malloc(cap1);
-        if (j0 && j1 &&
-            dv_jpeg_encode_rgb(rgb0, w0, h0, DV_HTTP_JPEG_QUALITY, j0, cap0, &l0, NULL, NULL) &&
-            dv_jpeg_encode_rgb(rgb1, w1, h1, DV_HTTP_JPEG_QUALITY, j1, cap1, &l1, NULL, NULL) &&
-            l0 > 0 && l1 > 0) {
-            have_imgs = true;
-        } else {
-            free(j0); j0 = NULL;
-            free(j1); j1 = NULL;
-        }
-    }
+    dv_voa_prev_submit_common(srv, preview, false, NULL, NULL, 0, 0, rgb0, w0, h0, rgb1, w1, h1);
+}
 
-    pthread_mutex_lock(srv->mu);
-    srv->voa_preview = *preview;
-    srv->voa_preview_valid = true;
-    if (have_imgs) {
-        free(srv->voa_prev_jpeg[0]);
-        free(srv->voa_prev_jpeg[1]);
-        srv->voa_prev_jpeg[0] = j0;
-        srv->voa_prev_jpeg[1] = j1;
-        srv->voa_prev_jpeg_len[0] = l0;
-        srv->voa_prev_jpeg_len[1] = l1;
-        srv->voa_prev_jpeg_cap[0] = l0;
-        srv->voa_prev_jpeg_cap[1] = l1;
-        memcpy(srv->voa_prev_img_session, preview->session_id, sizeof(srv->voa_prev_img_session));
-        srv->voa_prev_img_pair_id = preview->stereo_pair_id;
-        srv->voa_prev_img_cam_seq[0] = preview->cam0_v4l2_seq;
-        srv->voa_prev_img_cam_seq[1] = preview->cam1_v4l2_seq;
-        srv->voa_prev_has_images = true;
-    }
-    pthread_mutex_unlock(srv->mu);
+void dv_http_publish_voa_preview_raw(dv_http_server_t *srv,
+                                     const dv_voa_preview_t *preview,
+                                     const dv_raw10_view_t *cam0,
+                                     const dv_raw10_view_t *cam1,
+                                     int preview_w, int preview_h) {
+    dv_voa_prev_submit_common(srv, preview, true, cam0, cam1, preview_w, preview_h, NULL, 0, 0, NULL, 0, 0);
 }
 
 void dv_http_stop(dv_http_server_t *srv) {
@@ -3383,6 +3791,10 @@ void dv_http_stop(dv_http_server_t *srv) {
         pthread_mutex_lock(srv->mu);
         srv->enc_stop = true;
         pthread_cond_broadcast(&srv->preview_cv);
+        if (srv->voa_prev_cv_init) {
+            srv->voa_prev_stop = true;
+            pthread_cond_broadcast(&srv->voa_prev_cv);
+        }
         pthread_mutex_unlock(srv->mu);
     }
     if (srv->wake_pipe[1] >= 0) {
@@ -3397,6 +3809,10 @@ void dv_http_stop(dv_http_server_t *srv) {
     if (srv->preview_enc_started) {
         pthread_join(srv->preview_enc_thread, NULL);
         srv->preview_enc_started = false;
+    }
+    if (srv->voa_prev_thread_started) {
+        pthread_join(srv->voa_prev_thread, NULL);
+        srv->voa_prev_thread_started = false;
     }
     if (srv->trial_mu_init && srv->trial_snap_cv_init) {
         pthread_mutex_lock(&srv->trial_mu);
@@ -3454,6 +3870,12 @@ void dv_http_stop(dv_http_server_t *srv) {
     if (srv->preview_cv_init) {
         pthread_cond_destroy(&srv->preview_cv);
         srv->preview_cv_init = false;
+    }
+    dv_voa_prev_job_free(&srv->voa_prev_pending);
+    dv_voa_prev_job_free(&srv->voa_prev_inflight);
+    if (srv->voa_prev_cv_init) {
+        pthread_cond_destroy(&srv->voa_prev_cv);
+        srv->voa_prev_cv_init = false;
     }
     if (srv->trial_mu_init) {
         if (srv->trial_rec.fp) {

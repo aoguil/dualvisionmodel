@@ -600,6 +600,8 @@ int main(int argc, char **argv) {
         } else if (!strcmp(arg, "--voa-preview")) {
             voa_prev_cfg.enabled = true;
             http_cfg.voa_preview_enabled = true;
+        } else if (!strcmp(arg, "--voa-preview-sync")) {
+            http_cfg.voa_preview_sync = true;
         } else if (!strcmp(arg, "--voa-preview-cad-v56")) {
             voa_prev_cfg.cad = dv_voa_preview_cad_v56_panel();
         } else if (i + 1 >= argc) {
@@ -753,6 +755,7 @@ int main(int argc, char **argv) {
     mailbox.dirty = false;
     mailbox.target_id = trk_cfg.initial_target_id;
     http_cfg.target_read_only = aa.v12 || voa_prev_cfg.enabled;
+    http_cfg.voa_raw_to_rgb_fn = dv_raw10_extract_preview_rgb;
     http_cfg.on_target_change = dv_on_http_target_change;
     http_cfg.user_ctx = &mailbox;
 
@@ -1458,29 +1461,20 @@ int main(int argc, char **argv) {
 
             dv_http_publish_status(http, &snap);
 
-            bool extracted_preview = false;
             if (voa_prev_cfg.enabled) {
                 dv_voa_preview_t voa_prev;
                 dv_voa_preview_eval(&voa_prev_cfg, have_dvsc_cal ? &dvsc_cal : NULL, &snap, &voa_prev);
-                bool ok0 = (dv_raw10_extract_preview_rgb(&pair.cam0, DV_PREVIEW_W, DV_PREVIEW_H, preview0) == 0);
-                bool ok1 = (dv_raw10_extract_preview_rgb(&pair.cam1, DV_PREVIEW_W, DV_PREVIEW_H, preview1) == 0);
-                extracted_preview = ok0 && ok1;
-                dv_http_publish_voa_preview(http, &voa_prev,
-                                            extracted_preview ? preview0 : NULL, DV_PREVIEW_W, DV_PREVIEW_H,
-                                            extracted_preview ? preview1 : NULL, DV_PREVIEW_W, DV_PREVIEW_H);
+                dv_http_publish_voa_preview_raw(http, &voa_prev,
+                                                &pair.cam0, &pair.cam1,
+                                                DV_PREVIEW_W, DV_PREVIEW_H);
             }
 
             if (dv_http_preview_requested(http, t_done)) {
-                if (extracted_preview) {
+                if (dv_raw10_extract_preview_rgb(&pair.cam0, DV_PREVIEW_W, DV_PREVIEW_H, preview0) == 0) {
                     dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
+                }
+                if (dv_raw10_extract_preview_rgb(&pair.cam1, DV_PREVIEW_W, DV_PREVIEW_H, preview1) == 0) {
                     dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
-                } else {
-                    if (dv_raw10_extract_preview_rgb(&pair.cam0, DV_PREVIEW_W, DV_PREVIEW_H, preview0) == 0) {
-                        dv_http_publish_preview_rgb(http, 0, preview0, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
-                    }
-                    if (dv_raw10_extract_preview_rgb(&pair.cam1, DV_PREVIEW_W, DV_PREVIEW_H, preview1) == 0) {
-                        dv_http_publish_preview_rgb(http, 1, preview1, DV_PREVIEW_W, DV_PREVIEW_H, snap.seq);
-                    }
                 }
             }
         }

@@ -32,6 +32,8 @@ typedef struct dv_aa55_manual_req {
 
 typedef void (*dv_aa55_manual_fn)(const dv_aa55_manual_req_t *req, void *user_ctx);
 
+typedef int (*dv_voa_raw_to_rgb_fn)(const dv_raw10_view_t *raw, int dst_w, int dst_h, uint8_t *dst_rgb);
+
 typedef struct dv_http_cfg {
     char bind_host[64];               /* e.g. "0.0.0.0" or "127.0.0.1" */
     int port;                         /* e.g. 8765 (0 = ephemeral port for unit tests) */
@@ -41,6 +43,8 @@ typedef struct dv_http_cfg {
     bool target_read_only;
     bool voa_telemetry_enabled;       /* Opt-in read-only GET /api/voa/telemetry; default false */
     bool voa_preview_enabled;         /* Opt-in read-only GET /api/voa/preview*; default false */
+    bool voa_preview_sync;            /* Debug/A-B toggle: true = sync encode on vision thread; default false (async) */
+    dv_voa_raw_to_rgb_fn voa_raw_to_rgb_fn; /* Optional RAW->RGB extractor for async worker */
 } dv_http_cfg_t;
 
 typedef struct dv_trial_caps {
@@ -90,11 +94,20 @@ void dv_http_publish_preview_rgb(dv_http_server_t *srv,
                                  uint64_t seq);
 
 /* Atomically publishes board-computed VOA preview overlay + paired cam0/cam1 RGB frames
- * from the exact same stereo pair. No-op when cfg.voa_preview_enabled == false. */
+ * from the exact same stereo pair (async bounded 2-slot worker by default, sync if cfg.voa_preview_sync).
+ * No-op when cfg.voa_preview_enabled == false. */
 void dv_http_publish_voa_preview(dv_http_server_t *srv,
                                  const dv_voa_preview_t *preview,
                                  const uint8_t *rgb0, int w0, int h0,
                                  const uint8_t *rgb1, int w1, int h1);
+
+/* Submits a paired RAW10/RAW12 frame pair + overlay for off-thread RAW->RGB and JPEG encoding.
+ * Copies raw bytes into a worker-owned buffer (never touches V4L2 memory after return). */
+void dv_http_publish_voa_preview_raw(dv_http_server_t *srv,
+                                     const dv_voa_preview_t *preview,
+                                     const dv_raw10_view_t *cam0,
+                                     const dv_raw10_view_t *cam1,
+                                     int preview_w, int preview_h);
 
 /* Opt-in head-profile trial hooks called by the single camera owner loop.
  * dv_http_trial_on_pair() must be called while cam0/cam1 RAW10 buffers are still valid

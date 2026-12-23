@@ -12,6 +12,7 @@ Verifies:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -574,4 +575,450 @@ console.log("BROWSER_JS_REGRESSIONS_OK");
     )
     res = subprocess.run(["node", str(runner)], capture_output=True, text=True, check=True)
     assert "BROWSER_JS_REGRESSIONS_OK" in res.stdout
+
+
+def test_async_slow_encode_pending_overwrite_and_clean_inflight_shutdown():
+    """Verify slow background JPEG encode does NOT block tracker, overwrites 1 pending slot,
+    preserves exact same-pair binding, and shuts down cleanly with in-flight work."""
+    env = dict(os.environ)
+    env["DV_VOA_PREVIEW_TEST_DELAY_MS"] = "80"
+
+    def run_mode(extra_flags: list[str]) -> dict:
+        port = _free_port()
+        proc = subprocess.Popen(
+            [
+                str(HOST_DAEMON), "--mock-mode", "--calib", str(CALIB_DVSC),
+                "--voa-preview", "--voa-preview-cad-v56", *extra_flags,
+                "--port", str(port),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+        try:
+            _wait_health(port)
+            base = f"http://127.0.0.1:{port}"
+            t0 = time.monotonic()
+            seen_pairs = set()
+            seen_status_seqs = set()
+            bound_ok = 0
+            bound_fail = 0
+            last_stats = {}
+            while time.monotonic() - t0 < 1.5:
+                st = fetch_board_voa_preview_state(base, timeout=1.5, max_retries=2)
+                if st.get("frame_binding_ok"):
+                    bound_ok += 1
+                    seen_pairs.add(st.get("stereo_pair_id"))
+                elif st.get("binding_reason") != "NO_PAIRED_IMAGES":
+                    bound_fail += 1
+                if isinstance(st.get("async_stats"), dict):
+                    last_stats = st["async_stats"]
+                with urllib.request.urlopen(f"{base}/api/status", timeout=1.0) as r:
+                    sd = json.loads(r.read().decode("utf-8"))
+                    seen_status_seqs.add(sd.get("seq"))
+                time.sleep(0.05)
+            elapsed = time.monotonic() - t0
+            return {
+                "elapsed_s": elapsed,
+                "status_seqs": sorted(s for s in seen_status_seqs if s),
+                "unique_web_pairs": len(seen_pairs),
+                "bound_ok": bound_ok,
+                "bound_fail": bound_fail,
+                "async_stats": last_stats,
+            }
+        finally:
+            # Terminate while an 80ms background encode may be in-flight -> must exit cleanly
+            proc.terminate()
+            rc = proc.wait(timeout=3.0)
+            assert rc in (0, -15), f"Unexpected exit code on in-flight shutdown: {rc}"
+
+    res_async = run_mode([])
+    res_sync = run_mode(["--voa-preview-sync"])
+
+    ast = res_async["async_stats"]
+    sst = res_sync["async_stats"]
+    assert ast.get("mode") == "async"
+    assert sst.get("mode") == "sync"
+    assert res_async["bound_ok"] > 0 and res_async["bound_fail"] == 0
+    assert ast["dropped_pending"] > 0, f"Expected pending slot overwrites under 80ms slow encode: {ast}"
+    assert ast["submitted_pairs"] > ast["published_pairs"] >= 5
+    # Async tracker output must be dramatically faster than sync under 80ms encode delay
+    async_tracker_frames = res_async["status_seqs"][-1] - res_async["status_seqs"][0]
+    sync_tracker_frames = res_sync["status_seqs"][-1] - res_sync["status_seqs"][0]
+    assert async_tracker_frames > sync_tracker_frames * 1.6, (
+        f"Async tracker ({async_tracker_frames}) should not be blocked like sync ({sync_tracker_frames})"
+    )
+
+
+def test_async_single_cam_encode_failure_publishes_nothing():
+    """Verify single-camera encode failure NEVER publishes a partial/mismatched pair."""
+    env = dict(os.environ)
+    env["DV_VOA_PREVIEW_TEST_FAIL_CAM"] = "1"
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            str(HOST_DAEMON), "--mock-mode", "--calib", str(CALIB_DVSC),
+            "--voa-preview", "--voa-preview-cad-v56", "--port", str(port),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    )
+    try:
+        _wait_health(port)
+        time.sleep(0.35)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/voa/preview", timeout=1.0) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        assert d["async_stats"]["encode_failures"] > 0
+        assert d["async_stats"]["published_pairs"] == 0
+        assert d["image_binding"]["available"] is False
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/voa/preview/frame/0", timeout=1.0)
+        assert exc.value.code == 503
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3.0)
+
+
+def test_async_held_drop_clears_immediately_and_discards_late_inflight_job(tmp_path: Path):
+    """Direct C99 test: late background encode finishing after a held/drop clear MUST be discarded."""
+    harness_c = tmp_path / "test_async_stale_discard.c"
+    harness_bin = tmp_path / "test_async_stale_discard"
+    harness_c.write_text(
+        r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "dualvisiond/http_server.h"
+
+static void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000L, (ms % 1000L) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+int main(void) {
+    setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "120", 1);
+
+    dv_http_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.bind_host, sizeof(cfg.bind_host), "127.0.0.1");
+    cfg.port = 0;
+    cfg.voa_preview_enabled = true;
+    cfg.voa_preview_sync = false;
+
+    dv_http_server_t *srv = dv_http_start(&cfg);
+    assert(srv != NULL);
+
+    uint8_t rgb[64 * 36 * 3];
+    memset(rgb, 96, sizeof(rgb));
+
+    /* 1. Submit valid pair 1 (starts 120ms background encode) */
+    dv_voa_preview_t p1;
+    memset(&p1, 0, sizeof(p1));
+    snprintf(p1.session_id, sizeof(p1.session_id), "dv-async-test");
+    p1.status_seq = 1;
+    p1.stereo_pair_id = 1;
+    p1.cam0_v4l2_seq = 101;
+    p1.cam1_v4l2_seq = 201;
+    p1.pair_fresh = true;
+    p1.held = false;
+    p1.pred_spot_valid = true;
+    p1.pred_spot_cam0_mm[2] = 550.0;
+    dv_http_publish_voa_preview(srv, &p1, rgb, 64, 36, rgb, 64, 36);
+
+    /* 2. Wait 25ms so worker picks up pair 1 into inflight, then send held/drop clear */
+    sleep_ms(25);
+    dv_voa_preview_t p_drop;
+    memset(&p_drop, 0, sizeof(p_drop));
+    snprintf(p_drop.session_id, sizeof(p_drop.session_id), "dv-async-test");
+    p_drop.status_seq = 2;
+    p_drop.stereo_pair_id = 1;
+    p_drop.pair_fresh = false;
+    p_drop.held = true;
+    p_drop.pred_spot_valid = false;
+    p_drop.invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_FRAME_HELD;
+    dv_http_publish_voa_preview(srv, &p_drop, NULL, 0, 0, NULL, 0, 0);
+
+    /* 3. Wait 160ms so late pair 1 finishes encoding; verify it was DISCARDED via HTTP */
+    sleep_ms(160);
+    int port = dv_http_bound_port(srv);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "curl -sS http://127.0.0.1:%d/api/voa/preview", port);
+    FILE *fp = popen(cmd, "r");
+    assert(fp != NULL);
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    buf[n] = '\0';
+    pclose(fp);
+
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"available\":false") != NULL);
+    assert(strstr(buf, "\"published_pairs\":0") != NULL);
+    assert(strstr(buf, "\"discarded_stale\":1") != NULL);
+
+    /* 4. Submit another pair and immediately stop while in-flight -> clean teardown */
+    p1.status_seq = 3;
+    p1.stereo_pair_id = 2;
+    dv_http_publish_voa_preview(srv, &p1, rgb, 64, 36, rgb, 64, 36);
+    sleep_ms(15);
+    dv_http_stop(srv);
+    printf("ASYNC_STALE_DISCARD_AND_SHUTDOWN_OK\n");
+    return 0;
+}
+'''
+    )
+    edge_dir = REPO_ROOT / "edge"
+    subprocess.run(
+        [
+            "clang", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+            f"-I{edge_dir}",
+            str(harness_c),
+            str(edge_dir / "dualvisiond" / "http_server.c"),
+            str(edge_dir / "dualvisiond" / "v4l2_stereo.c"),
+            str(edge_dir / "dv_jpeg.c"),
+            "-lm", "-o", str(harness_bin),
+        ],
+        check=True,
+    )
+    res = subprocess.run([str(harness_bin)], capture_output=True, text=True, check=True)
+    assert "ASYNC_STALE_DISCARD_AND_SHUTDOWN_OK" in res.stdout
+
+
+def test_sync_and_async_valid_to_invalid_transitions_never_retain_stale_spot_or_mix_images(tmp_path: Path):
+    """Cover BOTH sync and async modes for valid -> (single-cam fail / no-hit / P6 drop).
+    Verifies:
+    - Old pred_spot never lingers;
+    - When new paired images are not ready yet, old images are atomically invalidated
+      (new status is NEVER paired with old images);
+    - Late in-flight valid jobs cannot repaint pred_spot back.
+    """
+    harness_c = tmp_path / "test_invalidation_transitions.c"
+    harness_bin = tmp_path / "test_invalidation_transitions"
+    harness_c.write_text(
+        r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "dualvisiond/http_server.h"
+
+static void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000L, (ms % 1000L) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+static void fetch_preview(int port, char *buf, size_t cap) {
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "curl -sS http://127.0.0.1:%d/api/voa/preview", port);
+    FILE *fp = popen(cmd, "r");
+    assert(fp != NULL);
+    size_t n = fread(buf, 1, cap - 1, fp);
+    buf[n] = '\0';
+    pclose(fp);
+}
+
+static dv_voa_preview_t make_prev(uint64_t seq, uint64_t pair, bool valid_spot, uint8_t reason) {
+    dv_voa_preview_t p;
+    memset(&p, 0, sizeof(p));
+    snprintf(p.session_id, sizeof(p.session_id), "dv-inv-test");
+    p.status_seq = seq;
+    p.stereo_pair_id = pair;
+    p.cam0_v4l2_seq = (uint32_t)(100 + pair);
+    p.cam1_v4l2_seq = (uint32_t)(200 + pair);
+    p.pair_fresh = (reason != (uint8_t)DV_VOA_PREV_INVALID_FRAME_HELD);
+    p.held = (reason == (uint8_t)DV_VOA_PREV_INVALID_FRAME_HELD);
+    p.pred_spot_valid = valid_spot;
+    if (valid_spot) {
+        p.pred_spot_cam0_mm[0] = 27.5;
+        p.pred_spot_cam0_mm[1] = 3.1;
+        p.pred_spot_cam0_mm[2] = 555.0;
+        p.pred_spot_uv0[0] = 1900.0; p.pred_spot_uv0[1] = 1080.0;
+        p.pred_spot_uv1[0] = 960.0;  p.pred_spot_uv1[1] = 540.0;
+    }
+    p.invalid_reason = reason;
+    return p;
+}
+
+static void run_case(bool sync_mode) {
+    uint8_t rgb[64 * 36 * 3];
+    memset(rgb, 80, sizeof(rgb));
+    char buf[4096];
+
+    unsetenv("DV_VOA_PREVIEW_TEST_DELAY_MS");
+    unsetenv("DV_VOA_PREVIEW_TEST_FAIL_CAM");
+
+    dv_http_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.bind_host, sizeof(cfg.bind_host), "127.0.0.1");
+    cfg.port = 0;
+    cfg.voa_preview_enabled = true;
+    cfg.voa_preview_sync = sync_mode;
+    dv_http_server_t *srv = dv_http_start(&cfg);
+    assert(srv != NULL);
+    int port = dv_http_bound_port(srv);
+
+    /* Case A: Valid pair 1 -> Pair 2 single-cam encode failure */
+    dv_voa_preview_t p1 = make_prev(1, 1, true, (uint8_t)DV_VOA_PREV_OK);
+    dv_http_publish_voa_preview(srv, &p1, rgb, 64, 36, rgb, 64, 36);
+    if (!sync_mode) sleep_ms(40);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+
+    setenv("DV_VOA_PREVIEW_TEST_FAIL_CAM", "1", 1);
+    dv_voa_preview_t p2 = make_prev(2, 2, true, (uint8_t)DV_VOA_PREV_OK);
+    dv_http_publish_voa_preview(srv, &p2, rgb, 64, 36, rgb, 64, 36);
+    if (!sync_mode) sleep_ms(40);
+    fetch_preview(port, buf, sizeof(buf));
+    /* Old pred_spot & old images MUST be invalidated on encode failure */
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"available\":false") != NULL);
+    assert(strstr(buf, "\"encode_failures\":1") != NULL);
+    unsetenv("DV_VOA_PREVIEW_TEST_FAIL_CAM");
+
+    /* Case B: Valid pair 3 -> Pair 4 NO_FORWARD_INTERSECTION (no mixed new status + old images!) */
+    dv_voa_preview_t p3 = make_prev(3, 3, true, (uint8_t)DV_VOA_PREV_OK);
+    dv_http_publish_voa_preview(srv, &p3, rgb, 64, 36, rgb, 64, 36);
+    if (!sync_mode) sleep_ms(40);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":true") != NULL);
+
+    if (!sync_mode) setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "100", 1);
+    dv_voa_preview_t p4 = make_prev(4, 4, false, (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION);
+    dv_http_publish_voa_preview(srv, &p4, rgb, 64, 36, rgb, 64, 36);
+    if (!sync_mode) {
+        /* Immediately before pair 4 finishes encoding: old images MUST be invalidated (available=false) */
+        sleep_ms(15);
+        fetch_preview(port, buf, sizeof(buf));
+        assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+        assert(strstr(buf, "\"invalid_reason\":\"NO_FORWARD_INTERSECTION\"") != NULL);
+        assert(strstr(buf, "\"available\":false") != NULL);
+        /* After pair 4 finishes encoding: available=true with pair 4's own images, pred_spot still false */
+        sleep_ms(140);
+    }
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"invalid_reason\":\"NO_FORWARD_INTERSECTION\"") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-inv-test\",\"stereo_pair_id\":4") != NULL);
+
+    /* Case C (Async late-job guard): Valid pair 5 in-flight -> Pair 6 P6_NOT_STEREO arrives -> late pair 5 discarded! */
+    if (!sync_mode) {
+        setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "120", 1);
+        dv_voa_preview_t p5 = make_prev(5, 5, true, (uint8_t)DV_VOA_PREV_OK);
+        dv_http_publish_voa_preview(srv, &p5, rgb, 64, 36, rgb, 64, 36);
+        sleep_ms(20); /* pair 5 now in-flight */
+        dv_voa_preview_t p6 = make_prev(6, 6, false, (uint8_t)DV_VOA_PREV_INVALID_P6_NOT_STEREO);
+        dv_http_publish_voa_preview(srv, &p6, rgb, 64, 36, rgb, 64, 36);
+        /* Immediately cleared, no old images mixed */
+        fetch_preview(port, buf, sizeof(buf));
+        assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+        assert(strstr(buf, "\"invalid_reason\":\"P6_NOT_STEREO\"") != NULL);
+        assert(strstr(buf, "\"available\":false") != NULL);
+        /* After both pair 5 (late, discarded) and pair 6 finish */
+        sleep_ms(280);
+        fetch_preview(port, buf, sizeof(buf));
+        assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+        assert(strstr(buf, "\"invalid_reason\":\"P6_NOT_STEREO\"") != NULL);
+        assert(strstr(buf, "\"discarded_stale\":1") != NULL);
+        assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-inv-test\",\"stereo_pair_id\":6") != NULL);
+    }
+
+    dv_http_stop(srv);
+}
+
+typedef struct sync_pub_arg {
+    dv_http_server_t *srv;
+    dv_voa_preview_t prev;
+    uint8_t rgb[64 * 36 * 3];
+} sync_pub_arg_t;
+
+static void *sync_pub_thread(void *arg) {
+    sync_pub_arg_t *a = (sync_pub_arg_t *)arg;
+    dv_http_publish_voa_preview(a->srv, &a->prev, a->rgb, 64, 36, a->rgb, 64, 36);
+    return NULL;
+}
+
+static void run_sync_concurrent_pre_clear_case(void) {
+    unsetenv("DV_VOA_PREVIEW_TEST_DELAY_MS");
+    unsetenv("DV_VOA_PREVIEW_TEST_FAIL_CAM");
+
+    dv_http_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.bind_host, sizeof(cfg.bind_host), "127.0.0.1");
+    cfg.port = 0;
+    cfg.voa_preview_enabled = true;
+    cfg.voa_preview_sync = true;
+    dv_http_server_t *srv = dv_http_start(&cfg);
+    assert(srv != NULL);
+    int port = dv_http_bound_port(srv);
+    char buf[4096];
+
+    sync_pub_arg_t arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.srv = srv;
+    memset(arg.rgb, 90, sizeof(arg.rgb));
+
+    /* 1. Publish valid pair 1 */
+    arg.prev = make_prev(1, 1, true, (uint8_t)DV_VOA_PREV_OK);
+    dv_http_publish_voa_preview(srv, &arg.prev, arg.rgb, 64, 36, arg.rgb, 64, 36);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+
+    /* 2. Submit invalid pair 2 with slow 160ms sync encode on a worker thread */
+    setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "160", 1);
+    arg.prev = make_prev(2, 2, false, (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, sync_pub_thread, &arg) == 0);
+
+    /* 3. Mid-encode concurrent GET MUST see available=false & pred_spot_valid=false */
+    sleep_ms(30);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"available\":false") != NULL);
+    assert(strstr(buf, "\"invalid_reason\":\"NO_FORWARD_INTERSECTION\"") != NULL);
+
+    /* 4. After slow sync encode completes: pair 2 published with pred_spot_valid=false (old overlay never restored) */
+    pthread_join(th, NULL);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"invalid_reason\":\"NO_FORWARD_INTERSECTION\"") != NULL);
+    assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-inv-test\",\"stereo_pair_id\":2") != NULL);
+
+    dv_http_stop(srv);
+}
+
+int main(void) {
+    run_case(true);   /* sync */
+    run_case(false);  /* async */
+    run_sync_concurrent_pre_clear_case();
+    printf("SYNC_AND_ASYNC_INVALIDATION_OK\n");
+    return 0;
+}
+'''
+    )
+    edge_dir = REPO_ROOT / "edge"
+    subprocess.run(
+        [
+            "clang", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+            f"-I{edge_dir}",
+            str(harness_c),
+            str(edge_dir / "dualvisiond" / "http_server.c"),
+            str(edge_dir / "dualvisiond" / "v4l2_stereo.c"),
+            str(edge_dir / "dv_jpeg.c"),
+            "-lm", "-o", str(harness_bin),
+        ],
+        check=True,
+    )
+    res = subprocess.run([str(harness_bin)], capture_output=True, text=True, check=True)
+    assert "SYNC_AND_ASYNC_INVALIDATION_OK" in res.stdout
+
+
 
