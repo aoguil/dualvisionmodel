@@ -236,8 +236,10 @@ struct dv_http_server {
     bool voa_prev_thread_started;
     bool voa_prev_stop;
     uint64_t voa_prev_submit_gen;
-    uint64_t voa_prev_min_valid_gen;  /* Whole-package invalidation watermark (held/session/fail) */
-    uint64_t voa_prev_min_spot_gen;   /* Predicted-spot invalidation watermark (blocks late valid hits) */
+    uint64_t voa_prev_min_valid_gen;      /* Whole-package invalidation watermark (held/session/fail) */
+    uint64_t voa_prev_min_spot_gen;       /* Fixed CAD spot invalidation watermark */
+    uint64_t voa_prev_min_follow_ray_gen; /* Software follow ray invalidation watermark */
+    uint64_t voa_prev_min_follow_hit_gen; /* Software follow hit invalidation watermark */
     char voa_prev_active_session[32];
     dv_voa_prev_job_t voa_prev_pending;
     dv_voa_prev_job_t voa_prev_inflight;
@@ -495,6 +497,40 @@ static void dv_format_voa_preview_json(const dv_voa_preview_t *p,
     } else {
         dv_sb_append_str(sb, "null,\"pred_spot_uv0\":null,\"pred_spot_uv1\":null,\"pred_spot_t_mm\":null");
     }
+    dv_sb_append_fmt(sb, ",\"follow_ray_valid\":%s,\"follow_ray_origin_cam0_mm\":",
+                     dv_bool_str(p->follow_ray_valid));
+    if (p->follow_ray_valid) {
+        dv_sb_append_fmt(sb, "[%.3f,%.3f,%.3f],\"follow_ray_dir_cam0\":[%.6f,%.6f,%.6f],\"follow_p6_dist_mm\":%.3f",
+                         p->follow_ray_origin_cam0_mm[0], p->follow_ray_origin_cam0_mm[1],
+                         p->follow_ray_origin_cam0_mm[2],
+                         p->follow_ray_dir_cam0[0], p->follow_ray_dir_cam0[1], p->follow_ray_dir_cam0[2],
+                         p->follow_p6_dist_mm);
+        if (p->follow_ray_start_uv_valid) {
+            dv_sb_append_fmt(sb, ",\"follow_ray_start_uv0\":[%.2f,%.2f],\"follow_ray_start_uv1\":[%.2f,%.2f]",
+                             p->follow_ray_start_uv0[0], p->follow_ray_start_uv0[1],
+                             p->follow_ray_start_uv1[0], p->follow_ray_start_uv1[1]);
+        } else {
+            dv_sb_append_str(sb, ",\"follow_ray_start_uv0\":null,\"follow_ray_start_uv1\":null");
+        }
+    } else {
+        dv_sb_append_str(sb, "null,\"follow_ray_dir_cam0\":null,\"follow_p6_dist_mm\":null,"
+                             "\"follow_ray_start_uv0\":null,\"follow_ray_start_uv1\":null");
+    }
+    dv_sb_append_fmt(sb, ",\"follow_hit_valid\":%s,\"follow_hit_cam0_mm\":",
+                     dv_bool_str(p->follow_hit_valid));
+    if (p->follow_hit_valid) {
+        dv_sb_append_fmt(sb, "[%.3f,%.3f,%.3f],\"follow_hit_uv0\":[%.2f,%.2f],\"follow_hit_uv1\":[%.2f,%.2f],"
+                             "\"follow_hit_t_mm\":%.3f,\"follow_hit_p6_offset_mm\":%.3f",
+                         p->follow_hit_cam0_mm[0], p->follow_hit_cam0_mm[1], p->follow_hit_cam0_mm[2],
+                         p->follow_hit_uv0[0], p->follow_hit_uv0[1],
+                         p->follow_hit_uv1[0], p->follow_hit_uv1[1],
+                         p->follow_hit_t_mm, p->follow_hit_p6_offset_mm);
+    } else {
+        dv_sb_append_str(sb, "null,\"follow_hit_uv0\":null,\"follow_hit_uv1\":null,"
+                             "\"follow_hit_t_mm\":null,\"follow_hit_p6_offset_mm\":null");
+    }
+    dv_sb_append_fmt(sb, ",\"follow_invalid_reason\":\"%s\"",
+                     dv_voa_preview_reason_str(p->follow_invalid_reason));
     dv_sb_append_fmt(
         sb,
         ",\"valid_surface_tris\":%" PRIu32 ",\"depth_rejected_tris\":%" PRIu32
@@ -3528,8 +3564,13 @@ static void *dv_voa_preview_worker_main(void *arg) {
         bool pkg_stale = srv->voa_prev_stop ||
                          (srv->voa_prev_inflight.gen < srv->voa_prev_min_valid_gen) ||
                          (strcmp(srv->voa_prev_inflight.preview.session_id, srv->voa_prev_active_session) != 0);
-        bool spot_stale = srv->voa_prev_inflight.preview.pred_spot_valid &&
-                          (srv->voa_prev_inflight.gen < srv->voa_prev_min_spot_gen);
+        bool fixed_spot_stale = srv->voa_prev_inflight.preview.pred_spot_valid &&
+                                (srv->voa_prev_inflight.gen < srv->voa_prev_min_spot_gen);
+        bool follow_ray_stale = srv->voa_prev_inflight.preview.follow_ray_valid &&
+                                (srv->voa_prev_inflight.gen < srv->voa_prev_min_follow_ray_gen);
+        bool follow_hit_stale = srv->voa_prev_inflight.preview.follow_hit_valid &&
+                                (srv->voa_prev_inflight.gen < srv->voa_prev_min_follow_hit_gen);
+        bool spot_stale = fixed_spot_stale || follow_ray_stale || follow_hit_stale;
         if (!ok) {
             srv->voa_prev_stats.encode_failures++;
             free(j0);
@@ -3538,11 +3579,19 @@ static void *dv_voa_preview_worker_main(void *arg) {
                 /* Whole-package invalidation on single-cam/dual encode failure */
                 srv->voa_prev_min_valid_gen = srv->voa_prev_inflight.gen;
                 srv->voa_prev_min_spot_gen = srv->voa_prev_inflight.gen;
+                srv->voa_prev_min_follow_ray_gen = srv->voa_prev_inflight.gen;
+                srv->voa_prev_min_follow_hit_gen = srv->voa_prev_inflight.gen;
                 srv->voa_preview = srv->voa_prev_inflight.preview;
                 srv->voa_preview.pred_spot_valid = false;
                 memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
                 memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
                 memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+                srv->voa_preview.follow_ray_valid = false;
+                srv->voa_preview.follow_ray_start_uv_valid = false;
+                srv->voa_preview.follow_hit_valid = false;
+                memset(srv->voa_preview.follow_hit_cam0_mm, 0, sizeof(srv->voa_preview.follow_hit_cam0_mm));
+                memset(srv->voa_preview.follow_hit_uv0, 0, sizeof(srv->voa_preview.follow_hit_uv0));
+                memset(srv->voa_preview.follow_hit_uv1, 0, sizeof(srv->voa_preview.follow_hit_uv1));
                 srv->voa_preview_valid = true;
                 srv->voa_prev_has_images = false;
             }
@@ -3604,21 +3653,34 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
             pthread_mutex_lock(srv->mu);
             srv->voa_preview = *preview;
             srv->voa_preview.pred_spot_valid = false;
+            srv->voa_preview.follow_ray_valid = false;
+            srv->voa_preview.follow_ray_start_uv_valid = false;
+            srv->voa_preview.follow_hit_valid = false;
             srv->voa_preview_valid = true;
             srv->voa_prev_has_images = false;
             pthread_mutex_unlock(srv->mu);
             return;
         }
-        if (!preview->pred_spot_valid) {
+        if (!preview->pred_spot_valid || !preview->follow_ray_valid || !preview->follow_hit_valid) {
             /* Only clear old valid overlay & image binding on valid -> invalid transition;
              * consecutive fresh no-hit frames keep last no-hit pair intact until swapped. */
             pthread_mutex_lock(srv->mu);
-            if (srv->voa_preview.pred_spot_valid) {
+            bool dropped_any =
+                (srv->voa_preview.pred_spot_valid && !preview->pred_spot_valid) ||
+                (srv->voa_preview.follow_ray_valid && !preview->follow_ray_valid) ||
+                (srv->voa_preview.follow_hit_valid && !preview->follow_hit_valid);
+            if (dropped_any) {
                 srv->voa_preview = *preview;
-                srv->voa_preview.pred_spot_valid = false;
-                memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
-                memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
-                memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+                if (!preview->pred_spot_valid) {
+                    memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
+                    memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
+                    memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+                }
+                if (!preview->follow_hit_valid) {
+                    memset(srv->voa_preview.follow_hit_cam0_mm, 0, sizeof(srv->voa_preview.follow_hit_cam0_mm));
+                    memset(srv->voa_preview.follow_hit_uv0, 0, sizeof(srv->voa_preview.follow_hit_uv0));
+                    memset(srv->voa_preview.follow_hit_uv1, 0, sizeof(srv->voa_preview.follow_hit_uv1));
+                }
                 srv->voa_preview_valid = true;
                 srv->voa_prev_has_images = false;
             }
@@ -3669,6 +3731,12 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
             memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
             memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
             memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+            srv->voa_preview.follow_ray_valid = false;
+            srv->voa_preview.follow_ray_start_uv_valid = false;
+            srv->voa_preview.follow_hit_valid = false;
+            memset(srv->voa_preview.follow_hit_cam0_mm, 0, sizeof(srv->voa_preview.follow_hit_cam0_mm));
+            memset(srv->voa_preview.follow_hit_uv0, 0, sizeof(srv->voa_preview.follow_hit_uv0));
+            memset(srv->voa_preview.follow_hit_uv1, 0, sizeof(srv->voa_preview.follow_hit_uv1));
             srv->voa_preview_valid = true;
             srv->voa_prev_has_images = false;
         }
@@ -3689,16 +3757,21 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
     uint64_t gen = ++srv->voa_prev_submit_gen;
 
     /* Whole-package invalidation on held/stale/stream-drop or session change:
-     * bump BOTH watermarks and drop pending. */
+     * bump all watermarks and drop pending. */
     if (is_held_or_stale || session_changed) {
         srv->voa_prev_min_valid_gen = gen;
         srv->voa_prev_min_spot_gen = gen;
+        srv->voa_prev_min_follow_ray_gen = gen;
+        srv->voa_prev_min_follow_hit_gen = gen;
         if (srv->voa_prev_pending.occupied) {
             srv->voa_prev_pending.occupied = false;
             srv->voa_prev_stats.dropped_pending++;
         }
         srv->voa_preview = *preview;
         srv->voa_preview.pred_spot_valid = false;
+        srv->voa_preview.follow_ray_valid = false;
+        srv->voa_preview.follow_ray_start_uv_valid = false;
+        srv->voa_preview.follow_hit_valid = false;
         srv->voa_preview_valid = true;
         srv->voa_prev_has_images = false;
         pthread_mutex_unlock(srv->mu);
@@ -3706,21 +3779,35 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
     }
 
     if (!preview->pred_spot_valid) {
-        /* Separate spot-clearing from whole-package image-dropping:
-         * - Always bump min_spot_gen so any older in-flight valid-spot job is discarded.
-         * - Only clear the live published overlay & old image binding on valid -> invalid
-         *   transition; consecutive fresh no-hit frames keep encoding and publishing their
-         *   own paired images cleanly with pred_spot_valid=false. */
         srv->voa_prev_min_spot_gen = gen;
-        if (srv->voa_preview.pred_spot_valid) {
-            srv->voa_preview = *preview;
-            srv->voa_preview.pred_spot_valid = false;
+    }
+    if (!preview->follow_ray_valid) {
+        srv->voa_prev_min_follow_ray_gen = gen;
+    }
+    if (!preview->follow_hit_valid) {
+        srv->voa_prev_min_follow_hit_gen = gen;
+    }
+    /* Separate spot/ray clearing from whole-package image-dropping:
+     * Only clear the live published overlay & old image binding on a valid -> invalid
+     * transition; consecutive fresh frames keep encoding and publishing cleanly. */
+    bool dropped_any =
+        (srv->voa_preview.pred_spot_valid && !preview->pred_spot_valid) ||
+        (srv->voa_preview.follow_ray_valid && !preview->follow_ray_valid) ||
+        (srv->voa_preview.follow_hit_valid && !preview->follow_hit_valid);
+    if (dropped_any) {
+        srv->voa_preview = *preview;
+        if (!preview->pred_spot_valid) {
             memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
             memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
             memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
-            srv->voa_preview_valid = true;
-            srv->voa_prev_has_images = false;
         }
+        if (!preview->follow_hit_valid) {
+            memset(srv->voa_preview.follow_hit_cam0_mm, 0, sizeof(srv->voa_preview.follow_hit_cam0_mm));
+            memset(srv->voa_preview.follow_hit_uv0, 0, sizeof(srv->voa_preview.follow_hit_uv0));
+            memset(srv->voa_preview.follow_hit_uv1, 0, sizeof(srv->voa_preview.follow_hit_uv1));
+        }
+        srv->voa_preview_valid = true;
+        srv->voa_prev_has_images = false;
     }
 
     size_t sz0 = is_raw ? raw0->data_bytes : ((size_t)w0 * (size_t)h0 * 3u);
@@ -3730,8 +3817,13 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
         srv->voa_prev_stats.encode_failures++;
         srv->voa_prev_min_valid_gen = gen;
         srv->voa_prev_min_spot_gen = gen;
+        srv->voa_prev_min_follow_ray_gen = gen;
+        srv->voa_prev_min_follow_hit_gen = gen;
         srv->voa_preview = *preview;
         srv->voa_preview.pred_spot_valid = false;
+        srv->voa_preview.follow_ray_valid = false;
+        srv->voa_preview.follow_ray_start_uv_valid = false;
+        srv->voa_preview.follow_hit_valid = false;
         srv->voa_preview_valid = true;
         srv->voa_prev_has_images = false;
         pthread_mutex_unlock(srv->mu);

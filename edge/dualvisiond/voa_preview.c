@@ -129,9 +129,10 @@ void dv_voa_preview_eval(const dv_voa_preview_cfg_t *cfg,
                          const dv_status_snapshot_t *snap,
                          dv_voa_preview_t *out) {
     if (!out) return;
-    /* Zero-init guarantees zero carry-over of any previous frame's predicted spot. */
+    /* Zero-init guarantees zero carry-over of any previous frame's predicted spot or follow ray. */
     memset(out, 0, sizeof(*out));
     out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_DISABLED;
+    out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_DISABLED;
 
     if (snap) {
         copy_str(out->session_id, sizeof(out->session_id),
@@ -155,6 +156,7 @@ void dv_voa_preview_eval(const dv_voa_preview_cfg_t *cfg,
 
     if (!cfg || !cfg->enabled) {
         out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_DISABLED;
+        out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_DISABLED;
         return;
     }
     copy_str(out->cad_label, sizeof(out->cad_label), cfg->cad.cad_label);
@@ -162,11 +164,13 @@ void dv_voa_preview_eval(const dv_voa_preview_cfg_t *cfg,
     if (!cfg->cad.explicit_cad_loaded || !cfg->cad.has_emitter_origin || !cfg->cad.has_emitter_dir ||
         !finite3(cfg->cad.emitter_origin_cam0_mm) || !finite3(cfg->cad.emitter_dir_cam0)) {
         out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_CAD_UNCONFIGURED;
+        out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_CAD_UNCONFIGURED;
         return;
     }
     double d_len = norm3(cfg->cad.emitter_dir_cam0);
     if (!isfinite(d_len) || d_len < 1e-6) {
         out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_CAD_UNCONFIGURED;
+        out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_CAD_UNCONFIGURED;
         return;
     }
     double dir[3] = {
@@ -178,12 +182,14 @@ void dv_voa_preview_eval(const dv_voa_preview_cfg_t *cfg,
 
     if (!snap || !calib || !snap->calib_loaded) {
         out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_CALIB_NOT_LOADED;
+        out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_CALIB_NOT_LOADED;
         return;
     }
 
     /* Status sequence increment is NOT a new frame: reject held/stale frames immediately. */
     if (snap->held || !snap->pair_fresh || snap->cam0_hold || snap->cam1_hold) {
         out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_FRAME_HELD;
+        out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_FRAME_HELD;
         return;
     }
 
@@ -193,16 +199,19 @@ void dv_voa_preview_eval(const dv_voa_preview_cfg_t *cfg,
     out->p6_source = p6_src;
     if (p6_src == NIR25_SOURCE_TEMPLATE_FILLED) {
         out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_P6_TEMPLATE_FILLED;
+        out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_P6_TEMPLATE_FILLED;
         return;
     }
     if (p6_src != NIR25_SOURCE_TRIANGULATED || !snap->cam0_face_ok || !snap->cam1_face_ok) {
         out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_P6_NOT_STEREO;
+        out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_P6_NOT_STEREO;
         return;
     }
     if (!finite3(p6_xyz) ||
         p6_xyz[2] < cfg->min_valid_z_mm ||
         p6_xyz[2] > cfg->max_valid_z_mm) {
         out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_P6_COORD;
+        out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_P6_COORD;
         return;
     }
 
@@ -230,11 +239,47 @@ void dv_voa_preview_eval(const dv_voa_preview_cfg_t *cfg,
         }
     }
 
+    /* Populate software follow virtual ray from explicit CAD emitter origin -> current-frame P6.
+     * Software prediction ONLY; does NOT imply motor target angles or real laser alignment. */
+    double follow_vec[3];
+    sub3(out->p6_cam0_mm, orig, follow_vec);
+    double follow_dist = norm3(follow_vec);
+    double follow_dir[3] = {0.0, 0.0, 0.0};
+    if (isfinite(follow_dist) && follow_dist > 10.0) {
+        follow_dir[0] = follow_vec[0] / follow_dist;
+        follow_dir[1] = follow_vec[1] / follow_dist;
+        follow_dir[2] = follow_vec[2] / follow_dist;
+        memcpy(out->follow_ray_origin_cam0_mm, orig, sizeof(out->follow_ray_origin_cam0_mm));
+        memcpy(out->follow_ray_dir_cam0, follow_dir, sizeof(out->follow_ray_dir_cam0));
+        out->follow_p6_dist_mm = follow_dist;
+        out->follow_ray_valid = true;
+
+        /* Project a forward point along the ray (well in front of both lenses) for 2D ray drawing. */
+        double t_start = fmax(150.0, 0.55 * follow_dist);
+        if (t_start >= follow_dist - 20.0) {
+            t_start = 0.5 * follow_dist;
+        }
+        double start_pt[3] = {
+            orig[0] + t_start * follow_dir[0],
+            orig[1] + t_start * follow_dir[1],
+            orig[2] + t_start * follow_dir[2]
+        };
+        if (project_cam(calib, 0u, start_pt, out->follow_ray_start_uv0) &&
+            project_cam(calib, 1u, start_pt, out->follow_ray_start_uv1)) {
+            out->follow_ray_start_uv_valid = true;
+        }
+    } else {
+        out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_P6_COORD;
+    }
+
     /* Build local facial surface strictly from current-frame triangulated vertices (source == 1)
-     * with depth-discontinuity & edge-length rejection, and test forward ray intersection. */
+     * with depth-discontinuity & edge-length rejection, and test forward intersections for BOTH
+     * the fixed CAD optical axis and the software follow ray. */
     const size_t n_tris = sizeof(kFaceTris) / sizeof(kFaceTris[0]);
     double best_t = DBL_MAX;
     bool hit = false;
+    double best_follow_t = DBL_MAX;
+    bool follow_hit = false;
     uint32_t valid_tris = 0u;
     uint32_t depth_rej = 0u;
 
@@ -279,34 +324,73 @@ void dv_voa_preview_eval(const dv_voa_preview_cfg_t *cfg,
                 hit = true;
             }
         }
+        if (out->follow_ray_valid) {
+            double ft = 0.0;
+            if (ray_tri_intersect_forward(orig, follow_dir, pa, pb, pc, &ft)) {
+                if (ft < best_follow_t) {
+                    best_follow_t = ft;
+                    follow_hit = true;
+                }
+            }
+        }
     }
 
     out->valid_surface_tris = valid_tris;
     out->depth_rejected_tris = depth_rej;
 
     if (valid_tris == 0u) {
-        out->invalid_reason = (depth_rej > 0u)
+        uint8_t surf_reason = (depth_rej > 0u)
             ? (uint8_t)DV_VOA_PREV_INVALID_DEPTH_DISCONTINUITY
             : (uint8_t)DV_VOA_PREV_INVALID_NO_VALID_SURFACE;
-        return;
-    }
-    if (!hit) {
-        out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION;
+        out->invalid_reason = surf_reason;
+        if (out->follow_ray_valid) {
+            out->follow_invalid_reason = surf_reason;
+        }
         return;
     }
 
-    double spot[3] = {
-        orig[0] + best_t * dir[0],
-        orig[1] + best_t * dir[1],
-        orig[2] + best_t * dir[2]
-    };
-    if (project_cam(calib, 0u, spot, out->pred_spot_uv0) &&
-        project_cam(calib, 1u, spot, out->pred_spot_uv1)) {
-        memcpy(out->pred_spot_cam0_mm, spot, sizeof(out->pred_spot_cam0_mm));
-        out->pred_spot_t_mm = best_t;
-        out->pred_spot_valid = true;
-        out->invalid_reason = (uint8_t)DV_VOA_PREV_OK;
-    } else {
+    /* Fixed CAD ray intersection result */
+    if (!hit) {
         out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION;
+    } else {
+        double spot[3] = {
+            orig[0] + best_t * dir[0],
+            orig[1] + best_t * dir[1],
+            orig[2] + best_t * dir[2]
+        };
+        if (project_cam(calib, 0u, spot, out->pred_spot_uv0) &&
+            project_cam(calib, 1u, spot, out->pred_spot_uv1)) {
+            memcpy(out->pred_spot_cam0_mm, spot, sizeof(out->pred_spot_cam0_mm));
+            out->pred_spot_t_mm = best_t;
+            out->pred_spot_valid = true;
+            out->invalid_reason = (uint8_t)DV_VOA_PREV_OK;
+        } else {
+            out->invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION;
+        }
+    }
+
+    /* Software follow ray first forward intersection (NEVER substitutes P6 when no hit) */
+    if (out->follow_ray_valid) {
+        if (!follow_hit) {
+            out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION;
+        } else {
+            double fspot[3] = {
+                orig[0] + best_follow_t * follow_dir[0],
+                orig[1] + best_follow_t * follow_dir[1],
+                orig[2] + best_follow_t * follow_dir[2]
+            };
+            if (project_cam(calib, 0u, fspot, out->follow_hit_uv0) &&
+                project_cam(calib, 1u, fspot, out->follow_hit_uv1)) {
+                double diff[3];
+                sub3(fspot, out->p6_cam0_mm, diff);
+                memcpy(out->follow_hit_cam0_mm, fspot, sizeof(out->follow_hit_cam0_mm));
+                out->follow_hit_t_mm = best_follow_t;
+                out->follow_hit_p6_offset_mm = norm3(diff);
+                out->follow_hit_valid = true;
+                out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_OK;
+            } else {
+                out->follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION;
+            }
+        }
     }
 }

@@ -75,16 +75,34 @@ typedef struct dv_voa_preview {
     double cad_ref_uv0[2];
     double cad_ref_uv1[2];
 
-    /* 3. Forward ray-surface predicted intersection (strictly cleared when invalid) */
+    /* 3. Fixed CAD optical axis forward ray-surface predicted intersection (cleared when invalid) */
     bool pred_spot_valid;
     double pred_spot_cam0_mm[3];
     double pred_spot_uv0[2];
     double pred_spot_uv1[2];
     double pred_spot_t_mm;
 
+    /* 4. Software follow virtual optical axis (explicit CAD emitter origin -> current-frame stereo P6).
+     * Software prediction ONLY — NOT real laser spot, NOT motor target angle. */
+    bool follow_ray_valid;
+    double follow_ray_origin_cam0_mm[3];
+    double follow_ray_dir_cam0[3];
+    bool follow_ray_start_uv_valid;
+    double follow_ray_start_uv0[2];
+    double follow_ray_start_uv1[2];
+    double follow_p6_dist_mm;
+
+    bool follow_hit_valid;            /* First forward surface intersection; NEVER substitutes P6 */
+    double follow_hit_cam0_mm[3];
+    double follow_hit_uv0[2];
+    double follow_hit_uv1[2];
+    double follow_hit_t_mm;
+    double follow_hit_p6_offset_mm;   /* ||follow_hit - P6|| (non-zero if another triangle is hit first) */
+    uint8_t follow_invalid_reason;    /* dv_voa_preview_invalid_reason_t */
+
     uint32_t valid_surface_tris;
     uint32_t depth_rejected_tris;
-    uint8_t invalid_reason;           /* dv_voa_preview_invalid_reason_t */
+    uint8_t invalid_reason;           /* dv_voa_preview_invalid_reason_t (fixed CAD ray) */
     char cad_label[32];
 } dv_voa_preview_t;
 

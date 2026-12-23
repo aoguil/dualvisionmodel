@@ -125,9 +125,12 @@ def test_voa_preview_default_off_and_server_level_read_only():
         assert state["p6_valid"] is True
         assert state["cad_ref_valid"] is True
         assert state["pred_spot_valid"] is True
+        assert state["follow_ray_valid"] is True
+        assert state["follow_hit_valid"] is True
+        assert state["follow_invalid_reason"] == "NONE"
         assert state["invalid_reason"] == "NONE"
         assert state["cam0_jpeg_b64"] and state["cam1_jpeg_b64"]
-        # P6, CAD Ref, and Pred Spot must be distinct coordinates
+        # P6, CAD Ref, and Fixed Pred Spot must be distinct coordinates
         assert state["p6_cam0_mm"] != state["pred_spot_cam0_mm"]
         assert state["cad_ref_cam0_mm"] != state["pred_spot_cam0_mm"]
     finally:
@@ -187,13 +190,17 @@ def test_same_pair_binding_mismatch_clears_overlay_and_html_is_read_only():
     assert st["pred_spot_valid"] is False
     assert st["pred_spot_cam0_mm"] is None
     assert st["pred_spot_uv0"] is None and st["pred_spot_uv1"] is None
+    assert st["follow_ray_valid"] is False
+    assert st["follow_hit_valid"] is False
+    assert st["follow_hit_cam0_mm"] is None
 
-    # Verify read-only HTML has no motion control calls or buttons
+    # Verify read-only HTML has no motion control calls or buttons and separates all 3 layers
     html = render_voa_preview_html()
     assert "/api/virtual-spot/follow" not in html
     assert "/api/aa55/" not in html
     assert "POST" not in html
-    assert "CAD Ref" in html and "Pred Spot" in html and "P6" in html
+    assert "CAD Ref" in html and "Fixed Spot" in html and "Follow Hit" in html and "P6" in html
+    assert "软件预测，非真实光斑" in html
 
 
 def test_c99_voa_preview_geometry_and_fail_closed_cases(tmp_path: Path):
@@ -251,69 +258,94 @@ int main(int argc, char **argv) {
     make_valid_snap(&s, 1, 1);
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(!out.pred_spot_valid && out.invalid_reason == DV_VOA_PREV_INVALID_DISABLED);
+    assert(!out.follow_ray_valid && !out.follow_hit_valid && out.follow_invalid_reason == DV_VOA_PREV_INVALID_DISABLED);
 
     /* 2. Enabled without explicit CAD -> CAD_UNCONFIGURED */
     cfg.enabled = true;
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(!out.pred_spot_valid && out.invalid_reason == DV_VOA_PREV_INVALID_CAD_UNCONFIGURED);
+    assert(!out.follow_ray_valid && !out.follow_hit_valid && out.follow_invalid_reason == DV_VOA_PREV_INVALID_CAD_UNCONFIGURED);
 
-    /* 3. Valid real stereo P6 + valid surface -> valid hit distinct from P6 & CAD ref */
+    /* 3. Valid real stereo P6 + valid surface -> valid fixed hit AND valid software follow ray/hit */
     cfg.cad = dv_voa_preview_cad_v56_panel();
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(out.p6_valid && out.cad_ref_valid && out.pred_spot_valid);
-    assert(out.invalid_reason == DV_VOA_PREV_OK);
+    assert(out.follow_ray_valid && out.follow_ray_start_uv_valid && out.follow_hit_valid);
+    assert(out.invalid_reason == DV_VOA_PREV_OK && out.follow_invalid_reason == DV_VOA_PREV_OK);
     assert(out.valid_surface_tris > 0);
     assert(fabs(out.pred_spot_cam0_mm[2] - out.p6_cam0_mm[2]) > 0.5);
+    assert(out.follow_hit_p6_offset_mm < 1e-3);
 
-    /* 4. Held frame (status_seq increments, held=true, pair_fresh=false) -> MUST clear old pred_spot! */
+    /* 4. Held frame (status_seq increments, held=true, pair_fresh=false) -> MUST clear old pred_spot & follow ray! */
     make_valid_snap(&s, 2, 1);
     s.held = true; s.pair_fresh = false;
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(!out.pred_spot_valid && out.pred_spot_cam0_mm[2] == 0.0);
+    assert(!out.follow_ray_valid && !out.follow_hit_valid);
     assert(out.invalid_reason == DV_VOA_PREV_INVALID_FRAME_HELD);
+    assert(out.follow_invalid_reason == DV_VOA_PREV_INVALID_FRAME_HELD);
 
-    /* 5. Template-filled P6 (source == 2) -> P6_TEMPLATE_FILLED, pred_spot cleared */
+    /* 5. Template-filled P6 (source == 2) -> P6_TEMPLATE_FILLED, both pred_spot and follow ray cleared */
     make_valid_snap(&s, 3, 2);
     s.nir25.points[NIR25_P6_NOSE_TIP].source = NIR25_SOURCE_TEMPLATE_FILLED;
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(!out.pred_spot_valid && out.invalid_reason == DV_VOA_PREV_INVALID_P6_TEMPLATE_FILLED);
+    assert(!out.follow_ray_valid && !out.follow_hit_valid && out.follow_invalid_reason == DV_VOA_PREV_INVALID_P6_TEMPLATE_FILLED);
 
     /* 6. Missing P6 (source == 0) -> P6_NOT_STEREO */
     make_valid_snap(&s, 4, 3);
     s.nir25.points[NIR25_P6_NOSE_TIP].source = NIR25_SOURCE_MISSING;
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(!out.pred_spot_valid && out.invalid_reason == DV_VOA_PREV_INVALID_P6_NOT_STEREO);
+    assert(!out.follow_ray_valid && !out.follow_hit_valid && out.follow_invalid_reason == DV_VOA_PREV_INVALID_P6_NOT_STEREO);
 
-    /* 7. No valid surface (only P6 triangulated) -> NO_VALID_SURFACE; cad_ref valid, pred_spot NULL */
+    /* 7. No valid surface (only P6 triangulated) -> follow_ray valid, follow_hit NULL (NEVER substitutes P6!) */
     make_valid_snap(&s, 5, 4);
     for (unsigned i = 0; i < 15u; ++i) {
         if (i != NIR25_P6_NOSE_TIP) s.nir25.points[i].source = NIR25_SOURCE_MISSING;
     }
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(out.p6_valid && out.cad_ref_valid && !out.pred_spot_valid);
+    assert(out.follow_ray_valid && !out.follow_hit_valid);
     assert(out.invalid_reason == DV_VOA_PREV_INVALID_NO_VALID_SURFACE);
+    assert(out.follow_invalid_reason == DV_VOA_PREV_INVALID_NO_VALID_SURFACE);
 
-    /* 8. Depth discontinuity (all non-P6 vertices jumped +90 mm) -> DEPTH_DISCONTINUITY */
+    /* 8. Depth discontinuity (all non-P6 vertices jumped +90 mm) -> DEPTH_DISCONTINUITY, follow_hit NULL */
     make_valid_snap(&s, 6, 5);
     for (unsigned i = 0; i < 15u; ++i) {
         if (i != NIR25_P6_NOSE_TIP) s.nir25.points[i].xyz_cam0_mm[2] += 90.0;
     }
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(!out.pred_spot_valid && out.depth_rejected_tris > 0);
+    assert(out.follow_ray_valid && !out.follow_hit_valid);
     assert(out.invalid_reason == DV_VOA_PREV_INVALID_DEPTH_DISCONTINUITY);
+    assert(out.follow_invalid_reason == DV_VOA_PREV_INVALID_DEPTH_DISCONTINUITY);
 
-    /* 9. No forward intersection (face shifted far right +250 mm) -> NO_FORWARD_INTERSECTION */
+    /* 9. Face shifted +250 mm off fixed CAD axis -> fixed CAD misses, software follow ray STILL hits P6! */
     make_valid_snap(&s, 7, 6);
     for (unsigned i = 0; i < 15u; ++i) s.nir25.points[i].xyz_cam0_mm[0] += 250.0;
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(out.p6_valid && out.cad_ref_valid && !out.pred_spot_valid);
     assert(out.invalid_reason == DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION);
+    assert(out.follow_ray_valid && out.follow_hit_valid && out.follow_invalid_reason == DV_VOA_PREV_OK);
 
-    /* 10. Backward ray dir (0, 0, -1) -> NO_FORWARD_INTERSECTION */
+    /* 10. Occluding triangle placed in front of P6 along follow ray -> first hit MUST be distinct from P6! */
     make_valid_snap(&s, 8, 7);
+    /* Pull triangle {4, 0, 5} forward in front of P6 (P6 is at (22, 6, 546)) */
+    s.nir25.points[4].xyz_cam0_mm[0] = 22.0; s.nir25.points[4].xyz_cam0_mm[1] = -8.0; s.nir25.points[4].xyz_cam0_mm[2] = 526.0;
+    s.nir25.points[0].xyz_cam0_mm[0] =  6.0; s.nir25.points[0].xyz_cam0_mm[1] = 18.0; s.nir25.points[0].xyz_cam0_mm[2] = 526.0;
+    s.nir25.points[5].xyz_cam0_mm[0] = 38.0; s.nir25.points[5].xyz_cam0_mm[1] = 18.0; s.nir25.points[5].xyz_cam0_mm[2] = 526.0;
+    dv_voa_preview_eval(&cfg, &cal, &s, &out);
+    assert(out.p6_valid && out.follow_ray_valid && out.follow_hit_valid);
+    assert(out.follow_hit_p6_offset_mm > 15.0);
+    assert(out.follow_hit_t_mm < out.follow_p6_dist_mm - 15.0);
+
+    /* 11. Backward fixed CAD ray dir (0, 0, -1) -> fixed CAD misses, software follow ray still points to P6 */
+    make_valid_snap(&s, 9, 8);
     cfg.cad.emitter_dir_cam0[2] = -1.0;
     dv_voa_preview_eval(&cfg, &cal, &s, &out);
     assert(!out.pred_spot_valid && out.invalid_reason == DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION);
+    assert(out.follow_ray_valid && out.follow_hit_valid);
 
     printf("ALL_C99_VOA_PREVIEW_TESTS_OK\n");
     return 0;
@@ -422,6 +454,7 @@ function makeCanvas(id) {
     fillRect: (...a) => ops.push(["fillRect", ...a]),
     fillText: (txt, ...a) => ops.push(["fillText", txt, ...a]),
     beginPath: () => {},
+    closePath: () => {},
     moveTo: () => {},
     lineTo: () => {},
     arc: () => {},
@@ -443,8 +476,8 @@ const elems = {
   "leg-p6": { textContent: "" },
   "m-bind": { textContent: "" },
   "m-p6": { textContent: "" },
-  "m-ref": { textContent: "" },
-  "m-spot": { textContent: "" },
+  "m-fixed": { textContent: "" },
+  "m-follow": { textContent: "" },
   "m-reason": { textContent: "" },
   "c0-seq": { textContent: "" },
   "c1-seq": { textContent: "" },
@@ -495,6 +528,15 @@ function validPayload(pairId, synthetic) {
     pred_spot_cam0_mm: [27.5, 3.1, 558.0],
     pred_spot_uv0: [1948, 1084],
     pred_spot_uv1: [979, 541],
+    follow_ray_valid: true,
+    follow_ray_start_uv0: [1920, 1060],
+    follow_ray_start_uv1: [968, 530],
+    follow_hit_valid: true,
+    follow_hit_cam0_mm: [22.0, 12.0, 546.0],
+    follow_hit_uv0: [1900, 1080],
+    follow_hit_uv1: [960, 540],
+    follow_hit_p6_offset_mm: 0.0,
+    follow_invalid_reason: "NONE",
     valid_surface_tris: 18,
     depth_rejected_tris: 0,
     invalid_reason: "NONE",
@@ -503,8 +545,11 @@ function validPayload(pairId, synthetic) {
   };
 }
 
-function drewPredSpot(cv) {
-  return cv.ops.some((op) => op[0] === "fillText" && op[1] === "Pred Spot");
+function drewFixedSpot(cv) {
+  return cv.ops.some((op) => op[0] === "fillText" && op[1] === "Fixed Spot");
+}
+function drewFollowHit(cv) {
+  return cv.ops.some((op) => op[0] === "fillText" && String(op[1]).startsWith("Follow Hit"));
 }
 
 // 1. Valid synthetic frame -> shows 合成演示 and never claims 真实双目
@@ -516,17 +561,19 @@ createdImages[1].onload();
 assert.equal(elems["badge-synthetic"].style.display, "inline-block");
 assert.ok(elems["lbl-p6"].textContent.includes("合成演示"));
 assert.ok(!elems["lbl-p6"].textContent.includes("真实双目"));
-assert.ok(drewPredSpot(elems.cv0) && drewPredSpot(elems.cv1));
+assert.ok(drewFixedSpot(elems.cv0) && drewFixedSpot(elems.cv1));
+assert.ok(drewFollowHit(elems.cv0) && drewFollowHit(elems.cv1));
 
 // 2. Poll network failure -> clears BOTH canvases and ALL stale metrics
 elems.cv0.ops.length = 0; elems.cv1.ops.length = 0;
 nextFetchImpl = async () => { throw new Error("network down"); };
 await pollOnce();
 assert.ok(elems["badge-status"].textContent.includes("POLL_NETWORK_ERROR"));
-assert.equal(elems["m-spot"].textContent, "null (已清空)");
+assert.equal(elems["m-fixed"].textContent, "null (已清空)");
+assert.equal(elems["m-follow"].textContent, "null (已清空)");
 assert.equal(elems["m-bind"].textContent, "-- (已清空)");
 assert.equal(elems["m-p6"].textContent, "-- (已清空)");
-assert.ok(!drewPredSpot(elems.cv0) && !drewPredSpot(elems.cv1));
+assert.ok(!drewFixedSpot(elems.cv0) && !drewFollowHit(elems.cv0));
 
 // 3. Single JPEG decode failure (cam1 onerror) -> clears BOTH canvases and metrics
 elems.cv0.ops.length = 0; elems.cv1.ops.length = 0;
@@ -536,8 +583,9 @@ await pollOnce();
 createdImages[0].onload();
 createdImages[1].onerror();
 assert.ok(elems["badge-status"].textContent.includes("JPEG_DECODE_FAILED_CAM1"));
-assert.equal(elems["m-spot"].textContent, "null (已清空)");
-assert.ok(!drewPredSpot(elems.cv0) && !drewPredSpot(elems.cv1));
+assert.equal(elems["m-fixed"].textContent, "null (已清空)");
+assert.equal(elems["m-follow"].textContent, "null (已清空)");
+assert.ok(!drewFixedSpot(elems.cv0) && !drewFollowHit(elems.cv0));
 
 // 4. Frame-pair mismatch -> clears BOTH canvases and metrics
 elems.cv0.ops.length = 0; elems.cv1.ops.length = 0;
@@ -547,8 +595,9 @@ nextFetchImpl = async () => ({
 });
 await pollOnce();
 assert.ok(elems["badge-status"].textContent.includes("PAIR_BINDING_MISMATCH"));
-assert.equal(elems["m-spot"].textContent, "null (已清空)");
-assert.ok(!drewPredSpot(elems.cv0) && !drewPredSpot(elems.cv1));
+assert.equal(elems["m-fixed"].textContent, "null (已清空)");
+assert.equal(elems["m-follow"].textContent, "null (已清空)");
+assert.ok(!drewFixedSpot(elems.cv0) && !drewFollowHit(elems.cv0));
 
 // 5. Generation guard: late old images from gen A MUST NOT paint back after gen B cleared!
 elems.cv0.ops.length = 0; elems.cv1.ops.length = 0;
@@ -566,7 +615,8 @@ staleImg0.onload();
 staleImg1.onload();
 assert.equal(elems.cv0.ops.length, 0, "Late old cam0 image painted over cleared canvas!");
 assert.equal(elems.cv1.ops.length, 0, "Late old cam1 image painted over cleared canvas!");
-assert.equal(elems["m-spot"].textContent, "null (已清空)");
+assert.equal(elems["m-fixed"].textContent, "null (已清空)");
+assert.equal(elems["m-follow"].textContent, "null (已清空)");
 assert.ok(!elems["m-bind"].textContent.includes("pair=10"));
 
 console.log("BROWSER_JS_REGRESSIONS_OK");
@@ -1041,6 +1091,168 @@ int main(void) {
     )
     res = subprocess.run([str(harness_bin)], capture_output=True, text=True, check=True)
     assert "SYNC_AND_ASYNC_INVALIDATION_OK" in res.stdout
+
+
+def test_software_follow_ray_async_drop_no_resurrection_and_new_pair_recovery(tmp_path: Path):
+    """Verify software follow ray async lifecycle:
+    1. Consecutive live follow frames (pred_spot_valid=false, follow_ray_valid=true, follow_hit_valid=true)
+       publish smoothly without self-cancellation.
+    2. P6 drop while a valid follow frame is slow-encoding immediately clears live overlay and discards
+       the late follow job (never resurrects old follow ray/hit).
+    3. Target return recovers ONLY with the new pair's images and overlay.
+    """
+    harness_c = tmp_path / "test_follow_ray_async.c"
+    harness_bin = tmp_path / "test_follow_ray_async"
+    harness_c.write_text(
+        r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "dualvisiond/http_server.h"
+
+static void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000L, (ms % 1000L) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+static void fetch_preview(int port, char *buf, size_t cap) {
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "curl -sS http://127.0.0.1:%d/api/voa/preview", port);
+    FILE *fp = popen(cmd, "r");
+    assert(fp != NULL);
+    size_t n = fread(buf, 1, cap - 1, fp);
+    buf[n] = '\0';
+    pclose(fp);
+}
+
+static dv_voa_preview_t make_follow_prev(uint64_t seq, uint64_t pair, bool follow_ok, bool hit_ok) {
+    dv_voa_preview_t p;
+    memset(&p, 0, sizeof(p));
+    snprintf(p.session_id, sizeof(p.session_id), "dv-follow-async");
+    p.status_seq = seq;
+    p.stereo_pair_id = pair;
+    p.cam0_v4l2_seq = (uint32_t)(100 + pair);
+    p.cam1_v4l2_seq = (uint32_t)(200 + pair);
+    p.pair_fresh = true;
+    p.held = false;
+    /* Fixed CAD misses face while software follow tracks P6 */
+    p.pred_spot_valid = false;
+    p.invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION;
+    p.follow_ray_valid = follow_ok;
+    p.follow_hit_valid = follow_ok && hit_ok;
+    if (follow_ok) {
+        p.p6_valid = true;
+        p.p6_source = 1;
+        p.p6_cam0_mm[0] = 120.0; p.p6_cam0_mm[1] = 10.0; p.p6_cam0_mm[2] = 540.0;
+        p.follow_ray_origin_cam0_mm[0] = 27.5; p.follow_ray_origin_cam0_mm[1] = 3.1; p.follow_ray_origin_cam0_mm[2] = -2.4;
+        p.follow_ray_dir_cam0[0] = 0.168; p.follow_ray_dir_cam0[1] = 0.012; p.follow_ray_dir_cam0[2] = 0.985;
+        p.follow_p6_dist_mm = 550.0;
+        if (hit_ok) {
+            p.follow_hit_cam0_mm[0] = 120.0; p.follow_hit_cam0_mm[1] = 10.0; p.follow_hit_cam0_mm[2] = 540.0;
+            p.follow_hit_t_mm = 550.0;
+            p.follow_invalid_reason = (uint8_t)DV_VOA_PREV_OK;
+        } else {
+            p.follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_NO_VALID_SURFACE;
+        }
+    } else {
+        p.follow_invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_P6_NOT_STEREO;
+    }
+    return p;
+}
+
+int main(void) {
+    uint8_t rgb[64 * 36 * 3];
+    memset(rgb, 72, sizeof(rgb));
+    char buf[4096];
+
+    unsetenv("DV_VOA_PREVIEW_TEST_DELAY_MS");
+    unsetenv("DV_VOA_PREVIEW_TEST_FAIL_CAM");
+
+    dv_http_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.bind_host, sizeof(cfg.bind_host), "127.0.0.1");
+    cfg.port = 0;
+    cfg.voa_preview_enabled = true;
+    cfg.voa_preview_sync = false;
+    dv_http_server_t *srv = dv_http_start(&cfg);
+    assert(srv != NULL);
+    int port = dv_http_bound_port(srv);
+
+    /* 1. Consecutive live follow frames (pred_spot=false, follow_ray=true, follow_hit=true)
+     * MUST NOT cancel each other! */
+    setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "45", 1);
+    for (uint64_t k = 1; k <= 3; ++k) {
+        dv_voa_preview_t pk = make_follow_prev(k, k, true, true);
+        dv_http_publish_voa_preview(srv, &pk, rgb, 64, 36, rgb, 64, 36);
+        sleep_ms(60);
+    }
+    sleep_ms(60);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"follow_ray_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"discarded_stale\":0") != NULL);
+    assert(strstr(buf, "\"stereo_pair_id\":3") != NULL);
+
+    /* 2. Start slow encode on valid follow pair 4, then drop P6 on pair 5 -> immediate clear + discard pair 4 */
+    setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "120", 1);
+    dv_voa_preview_t p4 = make_follow_prev(4, 4, true, true);
+    dv_http_publish_voa_preview(srv, &p4, rgb, 64, 36, rgb, 64, 36);
+    sleep_ms(25);
+    dv_voa_preview_t p5 = make_follow_prev(5, 5, false, false);
+    dv_http_publish_voa_preview(srv, &p5, rgb, 64, 36, rgb, 64, 36);
+
+    /* Immediately cleared */
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"follow_ray_valid\":false") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":false") != NULL);
+    assert(strstr(buf, "\"available\":false") != NULL);
+
+    /* After pair 4's slow encode finishes: pair 4 was discarded, pair 5 published with follow=false */
+    sleep_ms(260);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"follow_ray_valid\":false") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":false") != NULL);
+    assert(strstr(buf, "\"discarded_stale\":1") != NULL);
+    assert(strstr(buf, "\"stereo_pair_id\":5") != NULL);
+
+    /* 3. Target returns on pair 6 -> recovers ONLY with pair 6 */
+    unsetenv("DV_VOA_PREVIEW_TEST_DELAY_MS");
+    dv_voa_preview_t p6 = make_follow_prev(6, 6, true, true);
+    dv_http_publish_voa_preview(srv, &p6, rgb, 64, 36, rgb, 64, 36);
+    sleep_ms(60);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"follow_ray_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"stereo_pair_id\":6") != NULL);
+    assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-follow-async\",\"stereo_pair_id\":6") != NULL);
+
+    dv_http_stop(srv);
+    printf("FOLLOW_RAY_ASYNC_LIFECYCLE_OK\n");
+    return 0;
+}
+'''
+    )
+    edge_dir = REPO_ROOT / "edge"
+    subprocess.run(
+        [
+            "clang", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+            f"-I{edge_dir}",
+            str(harness_c),
+            str(edge_dir / "dualvisiond" / "http_server.c"),
+            str(edge_dir / "dualvisiond" / "v4l2_stereo.c"),
+            str(edge_dir / "dv_jpeg.c"),
+            "-lm", "-o", str(harness_bin),
+        ],
+        check=True,
+    )
+    res = subprocess.run([str(harness_bin)], capture_output=True, text=True, check=True)
+    assert "FOLLOW_RAY_ASYNC_LIFECYCLE_OK" in res.stdout
+
 
 
 
