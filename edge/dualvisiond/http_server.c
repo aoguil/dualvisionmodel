@@ -3663,13 +3663,23 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
         }
         if (!preview->pred_spot_valid || !preview->follow_ray_valid || !preview->follow_hit_valid) {
             /* Only clear old valid overlay & image binding on valid -> invalid transition;
-             * consecutive fresh no-hit frames keep last no-hit pair intact until swapped. */
+             * if ONLY fixed CAD pred_spot dropped while live paired images & software follow ray
+             * remain valid, clear ONLY pred_spot in-place so paired images & follow ray stay live. */
             pthread_mutex_lock(srv->mu);
-            bool dropped_any =
-                (srv->voa_preview.pred_spot_valid && !preview->pred_spot_valid) ||
+            bool dropped_fixed = srv->voa_preview.pred_spot_valid && !preview->pred_spot_valid;
+            bool dropped_follow =
                 (srv->voa_preview.follow_ray_valid && !preview->follow_ray_valid) ||
                 (srv->voa_preview.follow_hit_valid && !preview->follow_hit_valid);
-            if (dropped_any) {
+            if (dropped_fixed && !dropped_follow &&
+                srv->voa_preview.follow_ray_valid && preview->follow_ray_valid &&
+                srv->voa_prev_has_images) {
+                srv->voa_preview.pred_spot_valid = false;
+                memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
+                memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
+                memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+                srv->voa_preview.pred_spot_t_mm = 0.0;
+                srv->voa_preview.invalid_reason = preview->invalid_reason;
+            } else if (dropped_fixed || dropped_follow) {
                 srv->voa_preview = *preview;
                 if (!preview->pred_spot_valid) {
                     memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
@@ -3788,13 +3798,23 @@ static void dv_voa_prev_submit_common(dv_http_server_t *srv,
         srv->voa_prev_min_follow_hit_gen = gen;
     }
     /* Separate spot/ray clearing from whole-package image-dropping:
-     * Only clear the live published overlay & old image binding on a valid -> invalid
-     * transition; consecutive fresh frames keep encoding and publishing cleanly. */
-    bool dropped_any =
-        (srv->voa_preview.pred_spot_valid && !preview->pred_spot_valid) ||
+     * If ONLY fixed CAD pred_spot dropped while live paired images & software follow ray
+     * remain valid, clear ONLY pred_spot in-place so paired images & follow ray stay live;
+     * otherwise clear live overlay & old image binding on valid -> invalid transition. */
+    bool dropped_fixed = srv->voa_preview.pred_spot_valid && !preview->pred_spot_valid;
+    bool dropped_follow =
         (srv->voa_preview.follow_ray_valid && !preview->follow_ray_valid) ||
         (srv->voa_preview.follow_hit_valid && !preview->follow_hit_valid);
-    if (dropped_any) {
+    if (dropped_fixed && !dropped_follow &&
+        srv->voa_preview.follow_ray_valid && preview->follow_ray_valid &&
+        srv->voa_prev_has_images) {
+        srv->voa_preview.pred_spot_valid = false;
+        memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));
+        memset(srv->voa_preview.pred_spot_uv0, 0, sizeof(srv->voa_preview.pred_spot_uv0));
+        memset(srv->voa_preview.pred_spot_uv1, 0, sizeof(srv->voa_preview.pred_spot_uv1));
+        srv->voa_preview.pred_spot_t_mm = 0.0;
+        srv->voa_preview.invalid_reason = preview->invalid_reason;
+    } else if (dropped_fixed || dropped_follow) {
         srv->voa_preview = *preview;
         if (!preview->pred_spot_valid) {
             memset(srv->voa_preview.pred_spot_cam0_mm, 0, sizeof(srv->voa_preview.pred_spot_cam0_mm));

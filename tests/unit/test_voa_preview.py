@@ -1254,5 +1254,248 @@ int main(void) {
     assert "FOLLOW_RAY_ASYNC_LIFECYCLE_OK" in res.stdout
 
 
+def test_slow_encode_alternating_fixed_spot_keeps_images_and_follow_ray_live(tmp_path: Path):
+    """Under slow encoding, alternating fixed CAD spot hit/miss while P6 & software follow ray
+    stay continuously valid MUST:
+    - Clear ONLY the invalid fixed CAD spot (pred_spot_valid=false);
+    - Keep same-pair dual images (available=true) and valid follow ray/hit live;
+    - Never allow a late-arriving old fixed CAD spot to resurrect.
+    """
+    harness_c = tmp_path / "test_alt_fixed_spot.c"
+    harness_bin = tmp_path / "test_alt_fixed_spot"
+    harness_c.write_text(
+        r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "dualvisiond/http_server.h"
+
+static void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000L, (ms % 1000L) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+static void fetch_preview(int port, char *buf, size_t cap) {
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "curl -sS http://127.0.0.1:%d/api/voa/preview", port);
+    FILE *fp = popen(cmd, "r");
+    assert(fp != NULL);
+    size_t n = fread(buf, 1, cap - 1, fp);
+    buf[n] = '\0';
+    pclose(fp);
+}
+
+static dv_voa_preview_t make_alt_prev(uint64_t pair, bool fixed_hit) {
+    dv_voa_preview_t p;
+    memset(&p, 0, sizeof(p));
+    snprintf(p.session_id, sizeof(p.session_id), "dv-alt-fixed");
+    p.status_seq = pair;
+    p.stereo_pair_id = pair;
+    p.cam0_v4l2_seq = (uint32_t)(100 + pair);
+    p.cam1_v4l2_seq = (uint32_t)(200 + pair);
+    p.pair_fresh = true;
+    p.held = false;
+    p.p6_valid = true;
+    p.p6_source = 1;
+    p.p6_cam0_mm[0] = 35.0; p.p6_cam0_mm[1] = 4.0; p.p6_cam0_mm[2] = 550.0;
+    p.pred_spot_valid = fixed_hit;
+    if (fixed_hit) {
+        p.pred_spot_cam0_mm[0] = 27.5; p.pred_spot_cam0_mm[1] = 3.1; p.pred_spot_cam0_mm[2] = 556.0;
+        p.pred_spot_uv0[0] = 1920.0; p.pred_spot_uv0[1] = 1080.0;
+        p.pred_spot_uv1[0] = 960.0;  p.pred_spot_uv1[1] = 540.0;
+        p.pred_spot_t_mm = 558.4;
+        p.invalid_reason = (uint8_t)DV_VOA_PREV_OK;
+    } else {
+        p.invalid_reason = (uint8_t)DV_VOA_PREV_INVALID_NO_FORWARD_INTERSECTION;
+    }
+    /* P6 & software follow ray stay continuously valid across all pairs */
+    p.follow_ray_valid = true;
+    p.follow_hit_valid = true;
+    p.follow_ray_origin_cam0_mm[0] = 27.5; p.follow_ray_origin_cam0_mm[1] = 3.1; p.follow_ray_origin_cam0_mm[2] = -2.4;
+    p.follow_ray_dir_cam0[0] = 0.0136; p.follow_ray_dir_cam0[1] = 0.0016; p.follow_ray_dir_cam0[2] = 0.9999;
+    p.follow_p6_dist_mm = 552.5;
+    p.follow_hit_cam0_mm[0] = 35.0; p.follow_hit_cam0_mm[1] = 4.0; p.follow_hit_cam0_mm[2] = 550.0;
+    p.follow_hit_t_mm = 552.5;
+    p.follow_invalid_reason = (uint8_t)DV_VOA_PREV_OK;
+    return p;
+}
+
+typedef struct sync_arg {
+    dv_http_server_t *srv;
+    dv_voa_preview_t prev;
+    uint8_t rgb[64 * 36 * 3];
+} sync_arg_t;
+
+static void *sync_worker(void *arg) {
+    sync_arg_t *a = (sync_arg_t *)arg;
+    dv_http_publish_voa_preview(a->srv, &a->prev, a->rgb, 64, 36, a->rgb, 64, 36);
+    return NULL;
+}
+
+static void run_async_test(void) {
+    uint8_t rgb[64 * 36 * 3];
+    memset(rgb, 88, sizeof(rgb));
+    char buf[4096];
+
+    unsetenv("DV_VOA_PREVIEW_TEST_DELAY_MS");
+    unsetenv("DV_VOA_PREVIEW_TEST_FAIL_CAM");
+
+    dv_http_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.bind_host, sizeof(cfg.bind_host), "127.0.0.1");
+    cfg.port = 0;
+    cfg.voa_preview_enabled = true;
+    cfg.voa_preview_sync = false;
+    dv_http_server_t *srv = dv_http_start(&cfg);
+    assert(srv != NULL);
+    int port = dv_http_bound_port(srv);
+
+    /* 1. Publish Pair 1 (fixed hit + follow valid) */
+    dv_voa_preview_t p1 = make_alt_prev(1, true);
+    dv_http_publish_voa_preview(srv, &p1, rgb, 64, 36, rgb, 64, 36);
+    sleep_ms(40);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_ray_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+
+    /* 2. Slow encode: Pair 2 (fixed hit) enters inflight, then Pair 3 (fixed miss, follow valid) arrives */
+    setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "110", 1);
+    dv_voa_preview_t p2 = make_alt_prev(2, true);
+    dv_http_publish_voa_preview(srv, &p2, rgb, 64, 36, rgb, 64, 36);
+    sleep_ms(25);
+    dv_voa_preview_t p3 = make_alt_prev(3, false);
+    dv_http_publish_voa_preview(srv, &p3, rgb, 64, 36, rgb, 64, 36);
+
+    /* Immediately after Pair 3 submits: ONLY fixed spot is cleared; Pair 1 images & follow ray STAY LIVE! */
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"follow_ray_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"stereo_pair_id\":1") != NULL);
+    assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-alt-fixed\",\"stereo_pair_id\":1") != NULL);
+
+    /* Wait for late Pair 2 to finish -> MUST be discarded (no fixed spot resurrection); images & follow stay live */
+    sleep_ms(115);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"follow_ray_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"discarded_stale\":1") != NULL);
+
+    /* Wait for Pair 3 to finish -> Pair 3 published with fixed=false, follow=true, available=true */
+    sleep_ms(140);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"follow_ray_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"stereo_pair_id\":3") != NULL);
+    assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-alt-fixed\",\"stereo_pair_id\":3") != NULL);
+
+    /* 3. Alternate again: Pair 4 (fixed hit) -> Pair 5 (fixed miss) */
+    dv_voa_preview_t p4 = make_alt_prev(4, true);
+    dv_http_publish_voa_preview(srv, &p4, rgb, 64, 36, rgb, 64, 36);
+    sleep_ms(140);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"stereo_pair_id\":4") != NULL);
+
+    dv_voa_preview_t p5 = make_alt_prev(5, false);
+    dv_http_publish_voa_preview(srv, &p5, rgb, 64, 36, rgb, 64, 36);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"follow_ray_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"stereo_pair_id\":4") != NULL);
+
+    dv_http_stop(srv);
+}
+
+static void run_sync_test(void) {
+    unsetenv("DV_VOA_PREVIEW_TEST_DELAY_MS");
+    unsetenv("DV_VOA_PREVIEW_TEST_FAIL_CAM");
+
+    dv_http_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.bind_host, sizeof(cfg.bind_host), "127.0.0.1");
+    cfg.port = 0;
+    cfg.voa_preview_enabled = true;
+    cfg.voa_preview_sync = true;
+    dv_http_server_t *srv = dv_http_start(&cfg);
+    assert(srv != NULL);
+    int port = dv_http_bound_port(srv);
+    char buf[4096];
+
+    sync_arg_t arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.srv = srv;
+    memset(arg.rgb, 92, sizeof(arg.rgb));
+
+    /* Pair 1: fixed hit + follow valid */
+    arg.prev = make_alt_prev(1, true);
+    dv_http_publish_voa_preview(srv, &arg.prev, arg.rgb, 64, 36, arg.rgb, 64, 36);
+
+    /* Pair 2: fixed miss + follow valid under slow 140ms sync encode */
+    setenv("DV_VOA_PREVIEW_TEST_DELAY_MS", "140", 1);
+    arg.prev = make_alt_prev(2, false);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, sync_worker, &arg) == 0);
+
+    sleep_ms(30);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"follow_ray_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"stereo_pair_id\":1") != NULL);
+    assert(strstr(buf, "\"image_binding\":{\"available\":true,\"session_id\":\"dv-alt-fixed\",\"stereo_pair_id\":1") != NULL);
+
+    pthread_join(th, NULL);
+    fetch_preview(port, buf, sizeof(buf));
+    assert(strstr(buf, "\"pred_spot_valid\":false") != NULL);
+    assert(strstr(buf, "\"follow_ray_valid\":true") != NULL);
+    assert(strstr(buf, "\"follow_hit_valid\":true") != NULL);
+    assert(strstr(buf, "\"available\":true") != NULL);
+    assert(strstr(buf, "\"stereo_pair_id\":2") != NULL);
+
+    dv_http_stop(srv);
+}
+
+int main(void) {
+    run_async_test();
+    run_sync_test();
+    printf("ALT_FIXED_SPOT_REGRESSION_OK\n");
+    return 0;
+}
+'''
+    )
+    edge_dir = REPO_ROOT / "edge"
+    subprocess.run(
+        [
+            "clang", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+            f"-I{edge_dir}",
+            str(harness_c),
+            str(edge_dir / "dualvisiond" / "http_server.c"),
+            str(edge_dir / "dualvisiond" / "v4l2_stereo.c"),
+            str(edge_dir / "dv_jpeg.c"),
+            "-lm", "-o", str(harness_bin),
+        ],
+        check=True,
+    )
+    res = subprocess.run([str(harness_bin)], capture_output=True, text=True, check=True)
+    assert "ALT_FIXED_SPOT_REGRESSION_OK" in res.stdout
+
+
+
 
 
