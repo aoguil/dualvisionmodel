@@ -45,6 +45,8 @@ typedef struct dv_v4l2_dev {
     int read_idx;
     uint64_t latest_ts_us;
     uint32_t latest_seq;
+    dv_cam_ts_meta_t latest_ts_meta;
+    bool imx415_bin30;
     bool has_fresh;
     bool borrow_raw;
     bool streaming;
@@ -293,6 +295,7 @@ static int dv_v4l2_dev_open(dv_v4l2_dev_t *dev, const dv_cam_cfg_t *cfg,
     dev->stride = stride;
     dev->bayer_phase = phase;
     dev->flip_180 = (cfg && cfg->flip_180) ? 1 : 0;
+    dev->imx415_bin30 = (cfg && cfg->imx415_bin30) ? true : false;
     dev->raw_size = (size_t)h * (size_t)stride;
     dev->write_idx = 0;
     dev->read_idx = 1;
@@ -382,21 +385,25 @@ static int dv_v4l2_dev_open(dv_v4l2_dev_t *dev, const dv_cam_cfg_t *cfg,
  */
 static uint64_t dv_normalize_v4l2_ts_us(dv_v4l2_dev_t *dev,
                                         const struct v4l2_buffer *buf,
-                                        uint64_t now_us) {
+                                        uint64_t now_us,
+                                        dv_cam_ts_meta_t *meta_out) {
     uint64_t ts_us = now_us;
+    uint64_t raw_buf_ts_us = 0;
     uint32_t ts_type = buf->flags & V4L2_BUF_FLAG_TIMESTAMP_MASK;
+    uint32_t ts_src = buf->flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
     bool used_v4l2 = false;
 
-    if (ts_type == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
-        buf->timestamp.tv_sec >= 0 &&
+    if (buf->timestamp.tv_sec >= 0 &&
         buf->timestamp.tv_usec >= 0 &&
         buf->timestamp.tv_usec < 1000000) {
-        uint64_t buf_ts_us = (uint64_t)buf->timestamp.tv_sec * UINT64_C(1000000) +
-                             (uint64_t)buf->timestamp.tv_usec;
-        if (buf_ts_us > 0 &&
-            buf_ts_us <= now_us &&
-            (now_us - buf_ts_us) < DV_V4L2_MAX_TS_DRIFT_US) {
-            ts_us = buf_ts_us;
+        raw_buf_ts_us = (uint64_t)buf->timestamp.tv_sec * UINT64_C(1000000) +
+                        (uint64_t)buf->timestamp.tv_usec;
+    }
+
+    if (ts_type == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC && raw_buf_ts_us > 0) {
+        if (raw_buf_ts_us <= now_us &&
+            (now_us - raw_buf_ts_us) < DV_V4L2_MAX_TS_DRIFT_US) {
+            ts_us = raw_buf_ts_us;
             used_v4l2 = true;
         }
     }
@@ -412,11 +419,49 @@ static uint64_t dv_normalize_v4l2_ts_us(dv_v4l2_dev_t *dev,
                 (unsigned long long)now_us);
     }
 
+    uint8_t repl_reason = (uint8_t)DV_TS_REPL_NONE;
+    if (!used_v4l2) {
+        repl_reason = (raw_buf_ts_us == 0u) ? (uint8_t)DV_TS_REPL_MISSING_RAW_TS
+                                            : (uint8_t)DV_TS_REPL_DQBUF_OUT_OF_DOMAIN;
+    }
+
     if (dev->latest_ts_us > 0 && ts_us <= dev->latest_ts_us) {
         ts_us = (now_us > dev->latest_ts_us) ? now_us : dev->latest_ts_us;
+        if (repl_reason == (uint8_t)DV_TS_REPL_NONE) {
+            repl_reason = (uint8_t)DV_TS_REPL_NON_MONOTONIC_BUMP;
+        }
     }
     if (ts_us > now_us) {
         ts_us = now_us;
+        if (repl_reason == (uint8_t)DV_TS_REPL_NONE) {
+            repl_reason = (uint8_t)DV_TS_REPL_FUTURE_CLAMP;
+        }
+    }
+
+    if (meta_out) {
+        memset(meta_out, 0, sizeof(*meta_out));
+        meta_out->raw_v4l2_ts_us = raw_buf_ts_us;
+        meta_out->normalized_ts_us = ts_us;
+        meta_out->v4l2_flags = buf->flags;
+        meta_out->v4l2_seq = buf->sequence;
+        meta_out->clock_domain_monotonic = true;
+        meta_out->dqbuf_fallback = !used_v4l2;
+        meta_out->ts_replaced = (!used_v4l2) || (ts_us != raw_buf_ts_us);
+        meta_out->replace_reason = meta_out->ts_replaced ? repl_reason : (uint8_t)DV_TS_REPL_NONE;
+        if (!used_v4l2) {
+            meta_out->ts_source = (uint8_t)DV_TS_SRC_DQBUF_FALLBACK;
+        } else if (ts_src == V4L2_BUF_FLAG_TSTAMP_SRC_SOE) {
+            meta_out->ts_source = (uint8_t)DV_TS_SRC_V4L2_MONOTONIC_SOE;
+        } else if (ts_src == V4L2_BUF_FLAG_TSTAMP_SRC_EOF) {
+            meta_out->ts_source = (uint8_t)DV_TS_SRC_V4L2_MONOTONIC_EOF;
+        } else {
+            meta_out->ts_source = (uint8_t)DV_TS_SRC_V4L2_MONOTONIC_UNSPECIFIED;
+        }
+        meta_out->width = dev->width;
+        meta_out->height = dev->height;
+        meta_out->flip_180 = dev->flip_180;
+        meta_out->raw_bits = dev->raw_bits;
+        meta_out->imx415_bin30 = dev->imx415_bin30;
     }
     return ts_us;
 }
@@ -448,6 +493,8 @@ static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
     uint32_t pending_off = 0;
     uint64_t pending_ts = 0;
     uint32_t pending_seq = 0;
+    dv_cam_ts_meta_t pending_meta;
+    memset(&pending_meta, 0, sizeof(pending_meta));
 
     for (unsigned iter = 0; iter < DV_V4L2_MAX_DRAIN; ++iter) {
         struct v4l2_plane plane;
@@ -489,7 +536,7 @@ static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
             have_pending = true;
             pending_idx = buf.index;
             pending_off = plane.data_offset;
-            pending_ts = dv_normalize_v4l2_ts_us(dev, &buf, dq_now_us);
+            pending_ts = dv_normalize_v4l2_ts_us(dev, &buf, dq_now_us, &pending_meta);
             pending_seq = buf.sequence;
             ++drained;
             if (frame_counter) {
@@ -518,6 +565,7 @@ static int dv_v4l2_drain_latest(dv_v4l2_dev_t *dev, uint64_t *frame_counter) {
         }
         dev->latest_ts_us = pending_ts;
         dev->latest_seq = pending_seq;
+        dev->latest_ts_meta = pending_meta;
         dev->has_fresh = true;
         if (!dev->borrow_raw && dv_v4l2_qbuf(dev, pending_idx) < 0) {
             return -1;
@@ -537,6 +585,7 @@ static void dv_populate_view(const dv_v4l2_dev_t *dev, dv_raw10_view_t *view) {
     view->flip_180 = dev->flip_180;
     view->timestamp_us = dev->latest_ts_us;
     view->seq = dev->latest_seq;
+    view->ts_meta = dev->latest_ts_meta;
 }
 
 static int imx415_reg(int fd, uint16_t reg, uint8_t *value, bool read_reg) {

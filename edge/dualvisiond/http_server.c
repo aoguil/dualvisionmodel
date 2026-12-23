@@ -345,6 +345,133 @@ static const char *dv_bool_str(bool v) {
     return v ? "true" : "false";
 }
 
+static const char *dv_v4l2_ts_source_str(uint8_t src) {
+    switch (src) {
+        case DV_TS_SRC_V4L2_MONOTONIC_SOE: return "v4l2_monotonic_soe";
+        case DV_TS_SRC_V4L2_MONOTONIC_EOF: return "v4l2_monotonic_eof";
+        case DV_TS_SRC_V4L2_MONOTONIC_UNSPECIFIED: return "v4l2_monotonic_unspecified";
+        case DV_TS_SRC_DQBUF_FALLBACK: return "dqbuf_fallback";
+        case DV_TS_SRC_MOCK_SYNTHETIC: return "mock_synthetic";
+        default: return "unknown";
+    }
+}
+
+static const char *dv_ts_replace_reason_str(uint8_t reason) {
+    switch (reason) {
+        case DV_TS_REPL_NONE: return "none";
+        case DV_TS_REPL_DQBUF_OUT_OF_DOMAIN: return "dqbuf_out_of_domain";
+        case DV_TS_REPL_NON_MONOTONIC_BUMP: return "non_monotonic_bump";
+        case DV_TS_REPL_FUTURE_CLAMP: return "future_clamp";
+        case DV_TS_REPL_MISSING_RAW_TS: return "missing_raw_ts";
+        default: return "unknown";
+    }
+}
+
+static void dv_append_cam_ts_json(dv_sb_t *sb, const dv_cam_ts_meta_t *c) {
+    const uint32_t ts_type_mask = 0x0000e000u; /* V4L2_BUF_FLAG_TIMESTAMP_MASK */
+    const uint32_t ts_src_mask = 0x00070000u;  /* V4L2_BUF_FLAG_TSTAMP_SRC_MASK */
+    dv_sb_append_fmt(
+        sb,
+        "{\"width\":%d,\"height\":%d,\"flip_180\":%d,\"raw_bits\":%d,\"imx415_bin30\":%s,"
+        "\"v4l2_seq\":%" PRIu32 ",\"raw_v4l2_ts_us\":%" PRIu64 ",\"normalized_ts_us\":%" PRIu64 ","
+        "\"v4l2_flags\":%" PRIu32 ",\"v4l2_ts_type_flag\":%" PRIu32 ",\"v4l2_ts_src_flag\":%" PRIu32 ","
+        "\"ts_source\":\"%s\",\"clock_domain\":\"%s\",\"dqbuf_fallback\":%s,"
+        "\"ts_replaced\":%s,\"replace_reason\":\"%s\"}",
+        c->width, c->height, c->flip_180, c->raw_bits, dv_bool_str(c->imx415_bin30),
+        c->v4l2_seq, c->raw_v4l2_ts_us, c->normalized_ts_us,
+        c->v4l2_flags, (c->v4l2_flags & ts_type_mask), (c->v4l2_flags & ts_src_mask),
+        dv_v4l2_ts_source_str(c->ts_source),
+        c->clock_domain_monotonic ? "CLOCK_MONOTONIC" : "unknown",
+        dv_bool_str(c->dqbuf_fallback),
+        dv_bool_str(c->ts_replaced),
+        dv_ts_replace_reason_str(c->replace_reason)
+    );
+}
+
+static void dv_format_voa_telemetry_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
+    const char *sid = s->session_id[0] ? s->session_id : "unknown";
+    dv_sb_append_str(sb, "{\"schema\":\"dv_voa_telemetry_snapshot_v1\",\"schema_version\":1,\"session_id\":");
+    dv_sb_append_json_str(sb, sid);
+    dv_sb_append_fmt(
+        sb,
+        ",\"session_epoch\":%" PRIu32 ",\"status_seq\":%" PRIu64 ",\"stereo_pair_id\":%" PRIu64
+        ",\"pair_fresh\":%s,\"held\":%s,\"tracker_start_ts_us\":%" PRIu64 ",\"eval_ts_us\":",
+        s->session_epoch, s->seq, s->stereo_pair_id,
+        dv_bool_str(s->pair_fresh), dv_bool_str(s->held), s->tracker_start_ts_us
+    );
+    if (s->eval_ts_us > 0u) {
+        dv_sb_append_fmt(sb, "%" PRIu64, s->eval_ts_us);
+    } else {
+        dv_sb_append_str(sb, "null");
+    }
+    dv_sb_append_fmt(
+        sb,
+        ",\"eval_clock_domain\":\"%s\",\"calib_loaded\":%s,\"calib_crc32\":",
+        (s->eval_ts_us > 0u && s->eval_clock_monotonic) ? "CLOCK_MONOTONIC" : "unknown",
+        dv_bool_str(s->calib_loaded)
+    );
+    if (s->calib_loaded) {
+        dv_sb_append_fmt(sb, "\"0x%08" PRIx32 "\"", s->calib_crc32);
+    } else {
+        dv_sb_append_str(sb, "null");
+    }
+    dv_sb_append_str(sb, ",\"cam0\":");
+    dv_append_cam_ts_json(sb, &s->cam0_ts);
+    dv_sb_append_str(sb, ",\"cam1\":");
+    dv_append_cam_ts_json(sb, &s->cam1_ts);
+    dv_sb_append_str(sb, ",\"signed_sync_delta_ms\":");
+    dv_sb_append_double(sb, s->signed_sync_delta_ms);
+
+    /* Same-frame P6 (nose tip) and P12 (chin tip) 3D coords and source flags */
+    dv_sb_append_str(sb, ",\"targets\":{\"P6\":{\"xyz_mm\":[");
+    dv_sb_append_double(sb, s->nir25.points[6].xyz_cam0_mm[0]);
+    dv_sb_append_str(sb, ",");
+    dv_sb_append_double(sb, s->nir25.points[6].xyz_cam0_mm[1]);
+    dv_sb_append_str(sb, ",");
+    dv_sb_append_double(sb, s->nir25.points[6].xyz_cam0_mm[2]);
+    dv_sb_append_fmt(sb, "],\"source\":%u},\"P12\":{\"xyz_mm\":[", (unsigned)s->nir25.points[6].source);
+    dv_sb_append_double(sb, s->nir25.points[12].xyz_cam0_mm[0]);
+    dv_sb_append_str(sb, ",");
+    dv_sb_append_double(sb, s->nir25.points[12].xyz_cam0_mm[1]);
+    dv_sb_append_str(sb, ",");
+    dv_sb_append_double(sb, s->nir25.points[12].xyz_cam0_mm[2]);
+    dv_sb_append_fmt(sb, "],\"source\":%u}}", (unsigned)s->nir25.points[12].source);
+
+    /* AA55 raw readback ring history: rx_ts_us strictly separated from encoder_sample_ts_us */
+    const dv_aa55_telemetry_t *u = &s->aa55;
+    uint32_t win_us = u->rx_history_window_us ? u->rx_history_window_us : DV_AA55_HIST_RETENTION_US;
+    uint32_t min_iv = u->rx_history_min_interval_us ? u->rx_history_min_interval_us : DV_AA55_HIST_MIN_INTERVAL_US;
+    dv_sb_append_fmt(
+        sb,
+        ",\"aa55_readbacks\":{\"rx_clock_domain\":\"CLOCK_MONOTONIC\","
+        "\"rx_ts_source\":\"uart_rx_monotonic\","
+        "\"encoder_sample_ts_source\":\"absent_in_protocol\","
+        "\"encoder_sample_clock_domain\":null,"
+        "\"link_ok\":%s,\"history_policy\":{\"capacity\":%u,\"retention_window_us\":%" PRIu32
+        ",\"min_interval_us\":%" PRIu32 ",\"retained_count\":%u},\"samples\":[",
+        dv_bool_str(u->link_ok), (unsigned)DV_AA55_HIST_CAP,
+        win_us, min_iv, (unsigned)u->rx_history_count
+    );
+    uint8_t n = u->rx_history_count <= DV_AA55_HIST_CAP ? u->rx_history_count : (uint8_t)DV_AA55_HIST_CAP;
+    for (uint8_t i = 0; i < n; ++i) {
+        const dv_aa55_rx_sample_t *rs = &u->rx_history[i];
+        dv_sb_append_fmt(sb, "%s{\"session_id\":", i ? "," : "");
+        dv_sb_append_json_str(sb, sid);
+        dv_sb_append_fmt(sb, ",\"rx_ts_us\":%" PRIu64 ",\"encoder_sample_ts_us\":", rs->rx_ts_us);
+        if (rs->has_encoder_sample_ts) {
+            dv_sb_append_fmt(sb, "%" PRIu64, rs->encoder_sample_ts_us);
+        } else {
+            dv_sb_append_str(sb, "null");
+        }
+        dv_sb_append_fmt(
+            sb,
+            ",\"rx_seq\":%" PRIu32 ",\"act_yaw_deg\":%.1f,\"act_pitch_deg\":%.1f,\"link_ok\":%s}",
+            rs->rx_seq, rs->act_yaw_deg, rs->act_pitch_deg, dv_bool_str(rs->link_ok)
+        );
+    }
+    dv_sb_append_str(sb, "]}}");
+}
+
 static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
     dv_sb_append_fmt(sb,
         "{\"seq\":%" PRIu64
@@ -1571,6 +1698,30 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
             send_rc = dv_send_response(srv, cfd,200, "OK", "application/json", NULL,
                                        is_head ? NULL : body,
                                        is_head ? 0 : blen, blen, use_ka);
+        } else if (is_get && strcmp(raw_path, "/api/voa/telemetry") == 0) {
+            if (!srv->cfg.voa_telemetry_enabled) {
+                const char *err = "{\"ok\":false,\"error\":\"voa telemetry diagnostic disabled\"}";
+                send_rc = dv_send_response(srv, cfd, 404, "Not Found", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                dv_status_snapshot_t snap;
+                pthread_mutex_lock(srv->mu);
+                snap = srv->snapshot;
+                pthread_mutex_unlock(srv->mu);
+
+                sb->len = 0;
+                sb->oom = false;
+                dv_format_voa_telemetry_json(&snap, sb);
+                if (sb->oom || !sb->data) {
+                    const char *err = "{\"ok\":false,\"error\":\"oom\"}";
+                    send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                               NULL, err, strlen(err), 0, false);
+                    use_ka = false;
+                } else {
+                    send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
+                                               sb->data, sb->len, 0, use_ka);
+                }
+            }
         } else if (is_get && strcmp(raw_path, "/api/status") == 0) {
             dv_status_snapshot_t snap;
             pthread_mutex_lock(srv->mu);

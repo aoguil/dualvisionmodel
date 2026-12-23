@@ -38,6 +38,7 @@ typedef struct dv_http_cfg {
     void *user_ctx;
     char trial_dir[DV_MAX_PATH_LEN];  /* opt-in private dir for head-profile trial API; empty = disabled */
     bool target_read_only;
+    bool voa_telemetry_enabled;       /* Opt-in read-only GET /api/voa/telemetry; default false */
 } dv_http_cfg_t;
 
 typedef struct dv_trial_caps {

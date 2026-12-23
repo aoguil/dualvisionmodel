@@ -7,6 +7,7 @@ typedef struct {
     bool v12, red_ind, auto_dist_lut;
     int red_ma, ir_ma;
     bool yaw_only, web_dark;
+    bool voa_telemetry_history; /* Opt-in read-only rx ring; default false (no writes when off) */
 } aa55_options;
 
 typedef struct {

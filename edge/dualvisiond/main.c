@@ -72,6 +72,13 @@ static void dv_on_http_aa55_manual(const dv_aa55_manual_req_t *req, void *user_c
     aa55_set_manual(follow, &cmd);
 }
 
+static double dv_signed_delta_ms(uint64_t a_us, uint64_t b_us) {
+    if (a_us >= b_us) {
+        return (double)(a_us - b_us) / 1000.0;
+    }
+    return -(double)(b_us - a_us) / 1000.0;
+}
+
 static uint64_t dv_now_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -585,6 +592,9 @@ int main(int argc, char **argv) {
             aa.red_ind=true;
         } else if (!strcmp(arg, "--aa55-auto-dist-lut")) {
             aa.auto_dist_lut=true;
+        } else if (!strcmp(arg, "--voa-telemetry-diag")) {
+            http_cfg.voa_telemetry_enabled = true;
+            aa.voa_telemetry_history = true;
         } else if (i + 1 >= argc) {
             fprintf(stderr, "[dualvisiond] missing value for %s\n", arg);
             return 2;
@@ -753,6 +763,8 @@ int main(int argc, char **argv) {
     int exit_code = 0;
     uint64_t frame_count = 0;
     uint64_t status_seq = 0;
+    char session_id[32];
+    snprintf(session_id, sizeof(session_id), "dv-%u-%" PRIx64, (unsigned)getpid(), dv_now_us());
     uint32_t gb01_seq = 0;
     uint64_t last_pair_us = 0;
     dv_status_snapshot_t last_snap;
@@ -1008,6 +1020,38 @@ int main(int argc, char **argv) {
             }
             snap.seq = ++status_seq;
             snap.nir25.frame_id = (uint32_t)snap.seq;
+            dv_copy_str(snap.session_id, sizeof(snap.session_id), session_id);
+            snap.session_epoch = 1u;
+            snap.stereo_pair_id = frame_count + 1u;
+            snap.pair_fresh = true;
+            snap.held = false;
+            snap.tracker_start_ts_us = t_n25_start;
+            snap.eval_ts_us = t_n25_end;
+            snap.eval_clock_monotonic = true;
+            snap.calib_loaded = have_dvsc_cal;
+            snap.calib_crc32 = have_dvsc_cal ? dvsc_cal.crc32 : 0u;
+            snap.cam0_ts.width = lm0.image_w;
+            snap.cam0_ts.height = lm0.image_h;
+            snap.cam0_ts.v4l2_seq = (uint32_t)snap.stereo_pair_id;
+            snap.cam0_ts.raw_v4l2_ts_us = lm0.timestamp_us;
+            snap.cam0_ts.normalized_ts_us = lm0.timestamp_us;
+            snap.cam0_ts.ts_source = (uint8_t)DV_TS_SRC_MOCK_SYNTHETIC;
+            snap.cam0_ts.clock_domain_monotonic = true;
+            snap.cam0_ts.dqbuf_fallback = false;
+            snap.cam0_ts.ts_replaced = false;
+            snap.cam0_ts.replace_reason = (uint8_t)DV_TS_REPL_NONE;
+            snap.cam1_ts.width = lm1.image_w;
+            snap.cam1_ts.height = lm1.image_h;
+            snap.cam1_ts.v4l2_seq = (uint32_t)snap.stereo_pair_id;
+            snap.cam1_ts.raw_v4l2_ts_us = lm1.timestamp_us;
+            snap.cam1_ts.normalized_ts_us = lm1.timestamp_us;
+            snap.cam1_ts.ts_source = (uint8_t)DV_TS_SRC_MOCK_SYNTHETIC;
+            snap.cam1_ts.clock_domain_monotonic = true;
+            snap.cam1_ts.dqbuf_fallback = false;
+            snap.cam1_ts.ts_replaced = false;
+            snap.cam1_ts.replace_reason = (uint8_t)DV_TS_REPL_NONE;
+            snap.signed_sync_delta_ms =
+                dv_signed_delta_ms(snap.cam0_ts.normalized_ts_us, snap.cam1_ts.normalized_ts_us);
 
             if (uart && have_gb01) {
                 uint64_t t_g0 = dv_now_us();
@@ -1060,6 +1104,11 @@ int main(int argc, char **argv) {
                     grace_snap.seq = ++status_seq;
                     grace_snap.timestamp_us = t_to;
                     grace_snap.nir25.frame_id = (uint32_t)grace_snap.seq;
+                    /* Explicit held/not-fresh flags: incremented status_seq MUST NOT look like a new pair */
+                    grace_snap.pair_fresh = false;
+                    grace_snap.held = true;
+                    grace_snap.eval_ts_us = t_to;
+                    grace_snap.eval_clock_monotonic = true;
                     /* No new pair arrived: the overlay is retained, not a
                      * current detection. Never present it as a fresh face. */
                     grace_snap.cam0_face_ok = false;
@@ -1277,6 +1326,36 @@ int main(int argc, char **argv) {
             snap.timing.nir25_ms = (double)(t_n25_end - t_n25_start) / 1000.0;
             snap.seq = ++status_seq;
             snap.nir25.frame_id = (uint32_t)snap.seq;
+            dv_copy_str(snap.session_id, sizeof(snap.session_id), session_id);
+            snap.session_epoch = 1u;
+            snap.stereo_pair_id = pair.pair_seq;
+            snap.pair_fresh = true;
+            snap.held = false;
+            snap.tracker_start_ts_us = t_n25_start;
+            snap.eval_ts_us = t_n25_end;
+            snap.eval_clock_monotonic = true;
+            snap.calib_loaded = have_dvsc_cal;
+            snap.calib_crc32 = have_dvsc_cal ? dvsc_cal.crc32 : 0u;
+            snap.cam0_ts = pair.cam0.ts_meta;
+            snap.cam1_ts = pair.cam1.ts_meta;
+            if (snap.cam0_ts.normalized_ts_us == 0u) {
+                snap.cam0_ts.normalized_ts_us = pair.cam0.timestamp_us;
+                snap.cam0_ts.v4l2_seq = pair.cam0.seq;
+                snap.cam0_ts.width = pair.cam0.width;
+                snap.cam0_ts.height = pair.cam0.height;
+                snap.cam0_ts.flip_180 = pair.cam0.flip_180;
+                snap.cam0_ts.raw_bits = pair.cam0.raw_bits;
+            }
+            if (snap.cam1_ts.normalized_ts_us == 0u) {
+                snap.cam1_ts.normalized_ts_us = pair.cam1.timestamp_us;
+                snap.cam1_ts.v4l2_seq = pair.cam1.seq;
+                snap.cam1_ts.width = pair.cam1.width;
+                snap.cam1_ts.height = pair.cam1.height;
+                snap.cam1_ts.flip_180 = pair.cam1.flip_180;
+                snap.cam1_ts.raw_bits = pair.cam1.raw_bits;
+            }
+            snap.signed_sync_delta_ms =
+                dv_signed_delta_ms(snap.cam0_ts.normalized_ts_us, snap.cam1_ts.normalized_ts_us);
 
             if (uart) {
                 uint64_t t_g0 = dv_now_us();

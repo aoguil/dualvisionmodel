@@ -50,6 +50,40 @@ typedef struct dv_cam_cfg {
     int imx415_i2c_bus;
 } dv_cam_cfg_t;
 
+typedef enum dv_v4l2_ts_source {
+    DV_TS_SRC_UNKNOWN = 0,
+    DV_TS_SRC_V4L2_MONOTONIC_SOE = 1,
+    DV_TS_SRC_V4L2_MONOTONIC_EOF = 2,
+    DV_TS_SRC_V4L2_MONOTONIC_UNSPECIFIED = 3,
+    DV_TS_SRC_DQBUF_FALLBACK = 4,
+    DV_TS_SRC_MOCK_SYNTHETIC = 5
+} dv_v4l2_ts_source_t;
+
+typedef enum dv_ts_replace_reason {
+    DV_TS_REPL_NONE = 0,
+    DV_TS_REPL_DQBUF_OUT_OF_DOMAIN = 1,
+    DV_TS_REPL_NON_MONOTONIC_BUMP = 2,
+    DV_TS_REPL_FUTURE_CLAMP = 3,
+    DV_TS_REPL_MISSING_RAW_TS = 4
+} dv_ts_replace_reason_t;
+
+typedef struct dv_cam_ts_meta {
+    uint64_t raw_v4l2_ts_us;          /* Raw v4l2_buffer.timestamp in us before normalization */
+    uint64_t normalized_ts_us;        /* Normalized CLOCK_MONOTONIC us */
+    uint32_t v4l2_flags;              /* Exact raw v4l2_buffer.flags */
+    uint32_t v4l2_seq;                /* Exact v4l2_buffer.sequence */
+    uint8_t ts_source;                /* dv_v4l2_ts_source_t */
+    bool clock_domain_monotonic;      /* True iff normalized_ts_us is CLOCK_MONOTONIC */
+    bool dqbuf_fallback;              /* True iff driver timestamp fell back to DQBUF now_us */
+    bool ts_replaced;                 /* True iff normalized_ts_us differs from raw_v4l2_ts_us */
+    uint8_t replace_reason;           /* dv_ts_replace_reason_t */
+    int width;
+    int height;
+    int flip_180;
+    int raw_bits;
+    bool imx415_bin30;
+} dv_cam_ts_meta_t;
+
 typedef struct dv_raw10_view {
     const uint8_t *data;              /* LE40 RAW10 or unpacked LE16 RAW12 */
     size_t data_bytes;
@@ -61,6 +95,7 @@ typedef struct dv_raw10_view {
     uint64_t timestamp_us;            /* CLOCK_MONOTONIC microseconds */
     uint32_t seq;
     int raw_bits; /* 0/10 packed LE40, 12 low-aligned LE16 */
+    dv_cam_ts_meta_t ts_meta;         /* Raw V4L2 timestamp provenance (read-only telemetry) */
 } dv_raw10_view_t;
 
 typedef struct dv_rgb_view {
@@ -123,6 +158,22 @@ typedef struct dv_stage_timing {
     double loop_total_ms;
 } dv_stage_timing_t;
 
+/* Dynamic retention ring capacity: covers >= 300 ms at up to 100 Hz (ceil(300/10)+2 = 32),
+ * or > 1.0 s at nominal 30 Hz UART rate. Actual retained slice is governed by retention_window_us. */
+#define DV_AA55_HIST_CAP 32u
+#define DV_AA55_HIST_RETENTION_US UINT32_C(300000)
+#define DV_AA55_HIST_MIN_INTERVAL_US UINT32_C(10000)
+
+typedef struct dv_aa55_rx_sample {
+    uint64_t rx_ts_us;                /* Board UART receive CLOCK_MONOTONIC us (NOT encoder sample time!) */
+    bool has_encoder_sample_ts;       /* False when STM32 protocol omits encoder sample timestamp */
+    uint64_t encoder_sample_ts_us;    /* 0/absent when has_encoder_sample_ts == false */
+    uint32_t rx_seq;                  /* Monotonic rx_status_frames sequence */
+    double act_yaw_deg;
+    double act_pitch_deg;
+    bool link_ok;
+} dv_aa55_rx_sample_t;
+
 typedef struct dv_aa55_telemetry {
     bool enabled, link_ok, armed, motor_on, v12_ima_mode;
     uint8_t last_ctl;
@@ -135,6 +186,10 @@ typedef struct dv_aa55_telemetry {
     uint8_t soc_pct;
     uint64_t status_ts_us;
     uint32_t tx_frames, rx_status_frames, rx_batt_frames, rx_crc_errors, tx_timeouts, safety_mask;
+    dv_aa55_rx_sample_t rx_history[DV_AA55_HIST_CAP];
+    uint8_t rx_history_count;
+    uint32_t rx_history_window_us;
+    uint32_t rx_history_min_interval_us;
 } dv_aa55_telemetry_t;
 
 /* Display-only provenance for the published 25-point overlay. It never
@@ -190,6 +245,20 @@ typedef struct dv_status_snapshot {
     char detector_name[DV_MAX_NAME_LEN];
     dv_stage_timing_t timing;
     dv_aa55_telemetry_t aa55;
+    /* Versioned read-only VOA telemetry metadata (same-session, same-frame atomic copy) */
+    char session_id[32];
+    uint32_t session_epoch;
+    uint64_t stereo_pair_id;          /* Real stereo pair counter (does NOT increment on held/grace) */
+    bool pair_fresh;                  /* True ONLY when a genuine new stereo pair was captured */
+    bool held;                        /* True on timeout/grace reuse of previous frame */
+    uint64_t tracker_start_ts_us;     /* Tracking entry CLOCK_MONOTONIC us (NOT exposure/eval) */
+    uint64_t eval_ts_us;              /* Evaluation CLOCK_MONOTONIC us for age checks (0 if absent) */
+    bool eval_clock_monotonic;        /* True iff eval_ts_us is CLOCK_MONOTONIC */
+    bool calib_loaded;
+    uint32_t calib_crc32;
+    dv_cam_ts_meta_t cam0_ts;
+    dv_cam_ts_meta_t cam1_ts;
+    double signed_sync_delta_ms;      /* cam0.normalized_ts_us - cam1.normalized_ts_us (signed ms) */
 } dv_status_snapshot_t;
 
 #ifdef __cplusplus

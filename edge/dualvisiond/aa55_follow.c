@@ -44,6 +44,9 @@ struct aa55_link {
     size_t used, queued;
     aa55_manual_cmd_t manual;
     uint64_t manual_expire_us;
+    dv_aa55_rx_sample_t rx_ring[DV_AA55_HIST_CAP];
+    size_t rx_ring_head;
+    size_t rx_ring_count;
 };
 
 static uint64_t mono(void) {
@@ -150,6 +153,19 @@ void aa55_get_telemetry(const aa55_link *l, dv_aa55_telemetry_t *out) {
     *out=l->tele;
     out->status_ts_us=l->status_ts;
     uint64_t now=mono();
+    out->rx_history_window_us = DV_AA55_HIST_RETENTION_US;
+    out->rx_history_min_interval_us = DV_AA55_HIST_MIN_INTERVAL_US;
+    out->rx_history_count = 0;
+    if (l->options.voa_telemetry_history && l->rx_ring_count > 0) {
+        size_t total = l->rx_ring_count < DV_AA55_HIST_CAP ? l->rx_ring_count : DV_AA55_HIST_CAP;
+        size_t start = (l->rx_ring_head + DV_AA55_HIST_CAP - total) % DV_AA55_HIST_CAP;
+        for (size_t i = 0; i < total; ++i) {
+            const dv_aa55_rx_sample_t *s = &l->rx_ring[(start + i) % DV_AA55_HIST_CAP];
+            if (s->rx_ts_us > 0 && now >= s->rx_ts_us && (now - s->rx_ts_us) <= DV_AA55_HIST_RETENTION_US) {
+                out->rx_history[out->rx_history_count++] = *s;
+            }
+        }
+    }
     out->dark_ready=dark_ready(l,now);
     if (now-l->status_ts>70000) out->link_ok=false;
     if (!out->link_ok) {
@@ -390,6 +406,19 @@ static int receive(aa55_link *l,sample *out) {
                     else {
                         *out=(sample){mono(),{y,p}};
                         l->status_ts=out->ts;
+                        if (l->options.voa_telemetry_history) {
+                            l->rx_ring[l->rx_ring_head] = (dv_aa55_rx_sample_t){
+                                .rx_ts_us = out->ts,
+                                .has_encoder_sample_ts = false,
+                                .encoder_sample_ts_us = 0u,
+                                .rx_seq = t->rx_status_frames,
+                                .act_yaw_deg = y,
+                                .act_pitch_deg = p,
+                                .link_ok = true
+                            };
+                            l->rx_ring_head = (l->rx_ring_head + 1u) % DV_AA55_HIST_CAP;
+                            if (l->rx_ring_count < DV_AA55_HIST_CAP) l->rx_ring_count++;
+                        }
                         result=1;
                     }
                 }
