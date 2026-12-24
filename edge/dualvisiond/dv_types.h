@@ -123,6 +123,14 @@ typedef struct dv_face_box {
     float kps5[5][2];                 /* right_eye, left_eye, nose, mouth_l, mouth_r */
 } dv_face_box_t;
 
+enum dv_face_evidence {
+    DV_FACE_LEGACY = 0, /* zero-initialized providers report face_ok only */
+    DV_FACE_MESH,
+    DV_FACE_NONE,
+    DV_FACE_SINGLE,
+    DV_FACE_MULTIPLE
+};
+
 typedef struct dv_view_landmarks {
     bool face_ok;
     bool used_full_detector;
@@ -137,6 +145,7 @@ typedef struct dv_view_landmarks {
     uint64_t timestamp_us;
     double preview_extra[10][2];
     unsigned preview_mask;
+    uint8_t face_evidence; /* enum dv_face_evidence */
 } dv_view_landmarks_t;
 
 typedef struct dv_detect_timing {
@@ -186,6 +195,12 @@ typedef struct dv_aa55_telemetry {
     uint8_t soc_pct;
     uint64_t status_ts_us;
     uint32_t tx_frames, rx_status_frames, rx_batt_frames, rx_crc_errors, tx_timeouts, safety_mask;
+    bool v13_homing_valid;            /* True iff STM32 v1.3 CMD 0x81 LEN=16 received */
+    uint8_t homing_state;             /* 0=NOT_HOMED, 1=HOMING, 2=DONE, 3=FAILED */
+    uint8_t status_flags;             /* bit0=PITCH_LOCK, bit1=PITCH_SOFT, bit2=FRAME_REF */
+    bool frame_ref_established;       /* (status_flags & 0x04) != 0 */
+    uint8_t home_epoch;               /* Non-zero STM32 .noinit boot/home epoch */
+    uint32_t encoder_sample_ts_ms;    /* STM32 HAL_GetTick() ms at encoder sample */
     dv_aa55_rx_sample_t rx_history[DV_AA55_HIST_CAP];
     uint8_t rx_history_count;
     uint32_t rx_history_window_us;

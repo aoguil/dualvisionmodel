@@ -48,7 +48,7 @@ dv_tracker_t *fixture_create(const char *calib, const char *profile, bool verifi
 
 void fixture_step(dv_tracker_t *t, const double *uv, const int dims[4],
                   const uint64_t times[3], unsigned frame, unsigned occlusion,
-                  bool full_det, uint32_t missing, double stats[27],
+                  bool full_det, uint32_t missing, double stats[28],
                   uint8_t packet[GB01_FRAME_BYTES], double *display, char *profile)
 {
     dv_view_landmarks_t cams[2] = {
@@ -58,9 +58,20 @@ void fixture_step(dv_tracker_t *t, const double *uv, const int dims[4],
     for (unsigned cam = 0; cam < 2; ++cam) {
         dv_view_landmarks_t *v = &cams[cam];
         v->timestamp_us = times[cam];
-        v->face_ok = !(occlusion == 1 && cam == 1);
+        v->face_ok = !(occlusion == 1 && cam == 1) && occlusion != 3 &&
+                     !(occlusion == 4 && cam == 0);
+#ifndef BASELINE
+        if (occlusion == 5 && cam == 1)
+            v->face_evidence = DV_FACE_MULTIPLE;
+        else if (occlusion == 6 && cam == 0)
+            v->face_evidence = DV_FACE_MESH;
+        else if (full_det)
+            v->face_evidence = v->face_ok ? DV_FACE_SINGLE : DV_FACE_NONE;
+#endif
         v->used_full_detector = full_det;
         v->next_roi_hint = (dv_roi_box_t){true, 600 + 2*frame, 350, 250, 0};
+        if (occlusion == 7 && cam == 1)
+            v->next_roi_hint.cx += 300;
         memcpy(v->pts25_uv, uv + cam*2*NIR25_POINT_COUNT, sizeof(v->pts25_uv));
         for (unsigned i = 0; i < NIR25_POINT_COUNT; ++i) {
             v->pts25_conf[i] = (missing & (UINT32_C(1) << i)) ? 0 : 0.95;
@@ -96,6 +107,9 @@ void fixture_step(dv_tracker_t *t, const double *uv, const int dims[4],
     stats[24] = s.cam1_obs_conf[12];
     stats[25] = s.cam0_obs_uv[12][0];
     stats[26] = s.cam1_obs_uv[12][0];
+    stats[27] = 0;
+    for (unsigned j = 0; j < NIR25_POINT_COUNT; ++j)
+        stats[27] += s.nir25.points[j].source == NIR25_SOURCE_TRIANGULATED;
     memcpy(display, s.cam0_uv, sizeof(s.cam0_uv));
     memcpy(display + 2*NIR25_POINT_COUNT, s.cam1_uv, sizeof(s.cam1_uv));
     memcpy(profile, s.active_profile, sizeof(s.active_profile));
@@ -136,7 +150,7 @@ def build_dir(tmp_path_factory):
     return path
 
 
-def compile_core(compiler, build_dir, name):
+def compile_core(compiler, build_dir, name, root=ROOT):
     output = build_dir / name
     sources = [
         "dualvisiond/tracker_core.c", "dualvisiond/stm32_uart.c",
@@ -144,8 +158,8 @@ def compile_core(compiler, build_dir, name):
     ]
     result = subprocess.run([
         *compiler, "-std=c99", "-O3", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
-        "-I", ROOT / "edge", build_dir / "fixture.c",
-        *(ROOT / "edge" / path for path in sources), "-lm", "-o", output,
+        "-I", root / "edge", build_dir / "fixture.c",
+        *(root / "edge" / path for path in sources), "-lm", "-o", output,
     ], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
@@ -173,6 +187,37 @@ def test_arm_build(build_dir):
 
 @pytest.fixture(scope="module")
 def lib(host):
+    return load_tracker(host)
+
+
+class HomingHint(ct.Structure):
+    _fields_ = [("camera", ct.c_uint64), ("attitude", ct.c_uint64),
+                ("yaw", ct.c_double), ("pitch", ct.c_double),
+                ("epoch", ct.c_uint64), ("ttl", ct.c_uint64),
+                ("base_yaw", ct.c_double), ("base_pitch", ct.c_double)]
+
+
+class BootPlan(ct.Structure):
+    _fields_ = [
+        ("plan", ct.c_int), ("phase", ct.c_int), ("reason", ct.c_int),
+        ("valid", ct.c_bool), ("saved", ct.c_bool), ("trips", ct.c_uint),
+        ("epoch", ct.c_uint64), ("start", ct.c_uint64), ("ready", ct.c_uint64),
+        ("complete", ct.c_uint64), ("timeout", ct.c_uint64),
+        ("yaw_min", ct.c_double), ("yaw_max", ct.c_double),
+        ("pitch_min", ct.c_double), ("pitch_max", ct.c_double), ("hint", HomingHint),
+    ]
+
+
+WAIT, RELOCK, LOOK, PATROL, STOP = range(5)
+
+
+def boot_plan(lib, handle, now, current=False):
+    out = BootPlan()
+    lib.dv_tracker_boot_recovery_plan(handle, now, current, ct.byref(out))
+    return out
+
+
+def load_tracker(host, baseline=False):
     lib = ct.CDLL(str(host), use_errno=True)
     dptr, fptr, ptr = ct.POINTER(ct.c_double), ct.POINTER(ct.c_float), ct.c_void_p
     signatures = {
@@ -193,6 +238,24 @@ def lib(host):
         "dv_stm32_send_gb01": (ct.c_int, ptr, ct.POINTER(ct.c_uint8)),
         "dv_stm32_close": (None, ptr),
     }
+    if not baseline:
+        signatures.update({
+            "dv_tracker_wide_camera": (ct.c_int, ptr),
+            "dv_tracker_homing_start": (ct.c_uint64, ptr, ct.c_uint64),
+            "dv_tracker_homing_camera_ready": (None, ptr, ct.c_uint64, ct.c_uint64),
+            "dv_tracker_homing_complete_epoch": (None, ptr, ct.c_uint64, ct.c_uint64),
+            "dv_tracker_homing_observe_attitude_ex": (
+                None, ptr, ct.c_uint64, ct.c_uint64, ct.c_int, ct.c_bool,
+                ct.c_double, ct.c_double, ct.c_bool),
+            "dv_tracker_boot_recovery_plan": (
+                None, ptr, ct.c_uint64, ct.c_bool, ct.POINTER(BootPlan)),
+            "dv_tracker_patrol_begin": (None, ptr, ct.c_uint64, ct.c_uint64),
+            "dv_tracker_patrol_finished": (None, ptr, ct.c_uint64),
+            "dv_tracker_homing_complete": (None, ptr, ct.c_uint64),
+            "dv_tracker_homing_observe_attitude": (None, ptr, ct.c_uint64, ct.c_double,
+                                                    ct.c_double, ct.c_bool),
+            "dv_tracker_get_homing_hint": (ct.c_bool, ptr, ct.POINTER(HomingHint)),
+        })
     for name, (returns, *args) in signatures.items():
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = returns, args
@@ -254,11 +317,14 @@ def profile(tmp_path, skull):
 def tracker(lib, calibration):
     alive = []
 
-    def create(verified=True, profile=None, live_rmse_limit_px=0):
+    def create(verified=True, profile=None, live_rmse_limit_px=0, *, booted=True):
         handle = lib.fixture_create(os.fsencode(calibration.path),
                                     os.fsencode(profile) if profile else b"", verified,
                                     live_rmse_limit_px)
         assert handle
+        if booted:
+            lib.dv_tracker_homing_start(handle, 1)
+            lib.dv_tracker_homing_complete(handle, 2)
         alive.append(handle)
         return handle
 
@@ -279,7 +345,7 @@ def step_uv(lib, handle, calibration, uv, i, *, occlusion=0, full_det=False,
     ts = 1_000_000 + 32_000*i
     dims = (ct.c_int * 4)(*calibration.dims[0], *calibration.dims[1])
     clocks = (ct.c_uint64 * 3)(*(times if times is not None else (ts, ts + 10, ts + 100)))
-    stats, packet = (ct.c_double * 27)(), PACKET()
+    stats, packet = (ct.c_double * 28)(), PACKET()
     display, profile = np.empty((2, 25, 2)), ct.create_string_buffer(256)
     lib.fixture_step(handle, uv.ctypes.data_as(ct.POINTER(ct.c_double)), dims, clocks,
                      i, occlusion, full_det, sum(1 << point for point in missing),
@@ -759,3 +825,281 @@ def test_uart_writes_exact_gb01(lib, tracker, calibration, points, tmp_path, tra
         for fd in (reader, slave):
             if fd is not None:
                 os.close(fd)
+
+
+def search_hints(lib, handle, ts):
+    hints = (ct.c_float * 2)()
+    force = lib.fixture_hints(handle, ts, hints)
+    return force, list(hints)
+
+
+@pytest.mark.parametrize("wide", [0, 1, -1])
+def test_recovery_optics(lib, tracker, calibration, points, wide):
+    if wide < 0:
+        calibration.dist = (np.zeros(5), np.zeros(5))
+        calibration.K[1][:2] = calibration.K[0][:2] * 1.5
+    else:
+        calibration.K[1-wide][:2, :2] *= 1.45
+    calibration.write_calibration()
+    handle = tracker()
+    assert lib.dv_tracker_wide_camera(handle) == wide
+    for i in range(5):
+        stats, _ = sample(lib, handle, calibration, points, i, full_det=True)
+    assert stats[0] == 2
+    moved = points + [12, 0, 0]
+    lost = 4 if wide == 1 else 1
+    stats, packet = sample(lib, handle, calibration, moved, 5, occlusion=lost, full_det=True)
+    assert stats[1] and packet[20] == 2 and stats[27] == 0
+    force, hints = search_hints(lib, handle, 1_161_000)
+    assert force == 3
+    if wide < 0:
+        assert hints == [-1, -1]
+        return
+    assert hints[wide] == -1
+    # A lateral translation in the wide optical plane preserves its Z.
+    delta = np.array([12., 0, 0])
+    if wide:
+        delta = delta @ calibration.R
+    sample(lib, handle, calibration, points + delta, 6, occlusion=lost, full_det=True)
+    _, hints = search_hints(lib, handle, 1_193_000)
+    expected = calibration.project(points + delta, 1-wide) - calibration.project(points, 1-wide)
+    assert hints[1-wide] == pytest.approx(608 + expected[0, 0], abs=0.001)
+    uv = np.stack([calibration.project(points, j) for j in range(2)])
+    uv[wide, 0, 0] = 1
+    step_uv(lib, handle, calibration, uv, 7, occlusion=lost, full_det=True)
+    assert search_hints(lib, handle, 1_225_000) == (3, [-1, -1])
+
+
+@pytest.mark.parametrize("offset,source,reference,valid,event,reason", [
+    (25_000, 2, True, True, 0, 0), (-25_000, 2, True, True, 0, 0),
+    (25_001, 2, True, True, 0, 9), (-25_001, 2, True, True, 0, 9),
+    (0, 1, True, True, 0, 6), (0, 2, False, True, 0, 7),
+    (0, 2, True, False, 0, 8), (0, 2, True, True, 5, 3),
+    (0, 2, True, True, 6, 3), (0, 2, True, True, 7, 5),
+])
+def test_homing_session(lib, tracker, calibration, points, offset, source, reference,
+                        valid, event, reason):
+    wide = 1 if event in (5, 7) else 0
+    calibration.K[1-wide][:2, :2] *= 1.45
+    calibration.write_calibration()
+    handle = tracker(booted=False)
+    uv = np.stack([calibration.project(points, j) for j in range(2)])
+    epoch = lib.dv_tracker_homing_start(handle, 900_000)
+    lib.dv_tracker_homing_camera_ready(handle, epoch, 1_000_000)
+    for i in range(2):
+        ts = 1_000_000 + i*32_000
+        lib.dv_tracker_homing_observe_attitude_ex(
+            handle, epoch, ts + offset, source, reference, 3, 20, valid)
+        stats, packet, *_ = step_uv(lib, handle, calibration, uv, i, full_det=True,
+                                    times=(ts, ts, ts+26_000), occlusion=event if i else 0)
+        assert stats[:2] == [0, 1] and packet[20] == 2 and not stats[27]
+        if not i:
+            assert not boot_plan(lib, handle, ts+26_000).valid
+    lib.dv_tracker_homing_complete_epoch(handle, epoch, 1_060_000)
+    plan = boot_plan(lib, handle, 1_060_000)
+    assert plan.reason == reason and plan.valid == (reason == 0)
+    assert lib.dv_tracker_get_homing_hint(handle, None) == plan.valid
+    assert lib.dv_tracker_homing_start(handle, 1_061_000) == epoch + 1
+    assert not lib.dv_tracker_get_homing_hint(handle, None)
+    lib.dv_tracker_homing_complete_epoch(handle, epoch, 1_062_000)
+    assert boot_plan(lib, handle, 1_063_000).plan == WAIT
+
+
+@pytest.mark.parametrize("scenario", [
+    "early_seen", "cam_late", "missing_home_complete", "remembered_walked_away",
+])
+def test_synthetic_boot_replay(lib, tracker, calibration, points, scenario):
+    calibration.K[1][:2, :2] *= 1.45
+    calibration.write_calibration()
+    handle = tracker(verified=False, booted=False)
+    uv = np.stack([calibration.project(points, j) for j in range(2)])
+
+    def frame(i, event=0):
+        ts = 1_000_000 + i*32_000
+        lib.dv_tracker_homing_observe_attitude_ex(handle, epoch, ts, 2, True, 0, 20, True)
+        stats, packet, *_ = step_uv(lib, handle, calibration, uv, i,
+                                    full_det=True, occlusion=event)
+        assert stats[1] and packet[20] == 2
+        return stats[0]
+
+    epoch = lib.dv_tracker_homing_start(handle, 980_000)
+    assert sample(lib, handle, calibration, points, -1, full_det=True)[0][:2] == [0, 1]
+    late = scenario == "cam_late"
+    for i in range(4):
+        if i == (3 if late else 0):
+            lib.dv_tracker_homing_camera_ready(handle, epoch, 1_000_000 + i*32_000)
+        assert frame(i, 3 if i == 3 else 0) == 0
+    if scenario == "missing_home_complete":
+        for i in range(160, 168):
+            assert frame(i) == 0
+            assert boot_plan(lib, handle, 1_000_100 + i*32_000, True).plan == WAIT
+        return
+
+    lib.dv_tracker_homing_complete_epoch(handle, epoch, 1_110_000)
+    assert frame(4, 3) == 0
+    plan = boot_plan(lib, handle, 1_128_100)
+    assert (plan.epoch, plan.start, plan.complete) == (epoch, 980_000, 1_110_000)
+    assert plan.ready == (1_096_000 if late else 1_000_000)
+    if late:
+        assert plan.plan == PATROL and plan.trips == 1 and not plan.valid and not plan.saved
+        lib.dv_tracker_patrol_begin(handle, epoch, 1_130_000)
+        lib.dv_tracker_patrol_finished(handle, epoch)
+        assert boot_plan(lib, handle, 1_150_000).plan == STOP
+        return
+
+    assert plan.plan == LOOK and plan.saved and plan.valid and not plan.trips
+    hint = plan.hint
+    assert (hint.camera, hint.attitude, hint.epoch) == (1_064_000, 1_064_000, epoch)
+    assert -140 <= hint.base_yaw <= 140 and 1 <= hint.base_pitch <= 60
+    assert hint.base_yaw != 0
+    assert boot_plan(lib, handle, hint.camera + hint.ttl + 1).plan == PATROL
+    if scenario == "early_seen":
+        for i in range(5, 10):
+            assert frame(i) == (2 if i == 9 else 1)
+            assert boot_plan(lib, handle, 1_000_100 + i*32_000, True).plan == RELOCK
+        return
+
+    assert frame(5, 5) == 0
+    assert boot_plan(lib, handle, 1_160_100, True).plan != RELOCK
+    start = 1_161_000
+    lib.dv_tracker_patrol_begin(handle, epoch, start)
+    plan = boot_plan(lib, handle, start)
+    assert plan.plan == PATROL and plan.trips == 1 and not plan.saved
+    assert (plan.yaw_min, plan.yaw_max, plan.pitch_min, plan.pitch_max) == (-140, 140, 1, 60)
+    for i in range(6, 16):
+        assert frame(i, 3 if i % 2 else 5) == 0
+    lib.dv_tracker_patrol_begin(handle, epoch, start+500_000)
+    assert boot_plan(lib, handle, start+plan.timeout-1).timeout == 1
+    assert boot_plan(lib, handle, start+plan.timeout).plan == STOP
+    assert boot_plan(lib, handle, start+2*plan.timeout).plan == STOP
+    for i in range(320, 326):
+        assert frame(i) == 0
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("duplicate", 4), ("aged", 4), ("legacy", 6), ("reused", 6),
+    ("yaw", 10), ("pitch", 10), ("epoch", 13),
+])
+def test_boot_invalidates_saved_direction(lib, tracker, calibration, points, fault, reason):
+    calibration.K[1][:2, :2] *= 1.45
+    calibration.write_calibration()
+    handle = tracker(booted=False)
+    epoch = lib.dv_tracker_homing_start(handle, 900_000)
+    lib.dv_tracker_homing_camera_ready(handle, epoch, 1_000_000)
+    uv = np.stack([calibration.project(points, j) for j in range(2)])
+    for i in range(2):
+        ts = 1_000_000 + i*32_000
+        lib.dv_tracker_homing_observe_attitude_ex(handle, epoch, ts, 2, True, 0, 20, True)
+        sample(lib, handle, calibration, points, i, full_det=True)
+    assert boot_plan(lib, handle, ts+100).valid
+    capture = ts if fault == "duplicate" else ts+16_000
+    if fault == "legacy":
+        lib.dv_tracker_homing_observe_attitude(handle, capture, 0, 20, True)
+    elif fault != "reused":
+        lib.dv_tracker_homing_observe_attitude_ex(
+            handle, epoch + (fault == "epoch"), ts+16_000, 2, True,
+            -150 if fault == "yaw" else 0, 75 if fault == "pitch" else 20, True)
+    now = ts + (100_000 if fault == "aged" else 17_000)
+    step_uv(lib, handle, calibration, uv, 2, full_det=True, times=(capture, capture, now))
+    plan = boot_plan(lib, handle, now)
+    assert not plan.valid and plan.reason == reason
+
+
+def test_recovery_consecutive_fresh_pair(lib, tracker, calibration, points):
+    handle = tracker(verified=False)
+    uv = np.stack([calibration.project(points, j) for j in range(2)])
+    lib.dv_tracker_homing_start(handle, 900_000)
+    lib.dv_tracker_homing_complete(handle, 1_000_000)
+    for timestamps in [(999_999, 1_000_000), (1_000_001, 999_999)]:
+        result = step_uv(lib, handle, calibration, uv, 0, times=(*timestamps, max(timestamps)+100))
+        assert result[0][:2] == [0, 1]
+    for i, event in enumerate([6, 0, 0, 7, 0, 0, 7, 0], start=1):
+        stats, _ = sample(lib, handle, calibration, points, i, occlusion=event, full_det=True)
+        assert stats[0] == (0 if event else 1)
+        force, hints = search_hints(lib, handle, 1_000_100 + i*32_000)
+        assert force == (3 if event else 0)
+        assert hints == ([-1, -1] if event else [600 + 2*i]*2)
+    stats, *_ = step_uv(lib, handle, calibration, uv, 9, full_det=True,
+                        times=(1_256_000, 1_260_000, 1_260_100))
+    assert stats[0] != 2 and int(stats[2]) & (1 << 5)
+    for i in range(10, 15):
+        stats, _ = sample(lib, handle, calibration, points, i, full_det=True)
+        assert stats[0] == (2 if i == 14 else 1)
+
+
+@pytest.fixture(scope="module")
+def baseline_tracker(build_dir):
+    # Build the actual pinned sources with the same harness. No checkout or network.
+    revision = "49ed8846a3464d8e4b432172deb9a540935ce2d9"
+    if subprocess.run(["git", "cat-file", "-e", revision], cwd=ROOT).returncode:
+        pytest.skip("offline A/B requires the pinned baseline commit")
+    root = build_dir / "baseline"
+    root.mkdir()
+    archive = subprocess.check_output(["git", "archive", revision, "edge"], cwd=ROOT)
+    subprocess.run(["tar", "-xf", "-", "-C", root], input=archive, check=True)
+    return load_tracker(compile_core(["clang", "-DBASELINE"], build_dir, "before.so", root),
+                        baseline=True)
+
+
+@pytest.mark.parametrize("scenario", ["tele", "both", "multiple", "prehome"])
+def test_synthetic_replay_ab(lib, baseline_tracker, calibration, points, scenario):
+    """Count false lock transitions and latency from first eligible capture (32 ms period)."""
+    calibration.K[1][:2, :2] *= 1.45
+    calibration.write_calibration()
+    uv = np.stack([calibration.project(points, cam) for cam in range(2)])
+    # Both libraries receive identical UVs, timestamps, face flags and events.
+    # The old ABI cannot represent ambiguity or the home-complete event.
+    events = []
+    if scenario == "prehome":
+        for i in range(5):
+            ts = 960_000 + i*8_000
+            events.append((0, (ts, ts+10, 1_000_000 + i*1_000), "reject"))
+        first = 1_000_000
+    else:
+        events.extend((0, None, "warmup") for _ in range(5))
+        if scenario == "multiple":
+            events.append((3, None, "loss"))  # enter SEARCHING before ambiguous candidates
+        event = {"tele": 1, "both": 3, "multiple": 5}[scenario]
+        events.extend((event, None, "reject") for _ in range(6 if event != 1 else 2))
+        first = 1_000_000 + len(events)*32_000
+    for i in range(5):
+        ts = first + i*32_000
+        events.append((0, (ts, ts+10, ts+5_000), "eligible"))
+
+    for before, api in [(True, baseline_tracker), (False, lib)]:
+        handle = api.fixture_create(os.fsencode(calibration.path), b"", True, 0)
+        assert handle
+        try:
+            if not before:
+                api.dv_tracker_homing_start(handle, 900_000)
+                api.dv_tracker_homing_complete(handle, 1_000_000)
+            false_locks, invalid_lock, latency = 0, False, None
+            for i, (event, times, phase) in enumerate(events):
+                stats, packet, *_ = step_uv(api, handle, calibration, uv, i, full_det=True,
+                                            times=times, occlusion=event)
+                locked = stats[0] == 2
+                if phase == "warmup" and i == 4:
+                    assert locked
+                if phase == "loss":
+                    assert not locked and stats[1]
+                if phase == "reject":
+                    false_locks += int(locked and not invalid_lock)
+                    invalid_lock = locked
+                    if not before:
+                        assert not locked and stats[1] and packet[20] == 2
+                        if scenario in ("multiple", "prehome"):
+                            assert stats[0] == 0 and not stats[27]
+                    if i == 5 and scenario in ("both", "tele"):
+                        force, hints = search_hints(api, handle, 1_277_999)
+                        assert force == 3
+                        assert hints == ([-1, -1] if before else
+                                         [608, 608] if scenario == "both" else [-1, 608])
+                        assert search_hints(api, handle, 1_278_000) == (3, [-1, -1])
+                if phase == "eligible" and locked and latency is None:
+                    latency = ((times[0]-first)//32_000 + 1, (times[0]-first)//1000)
+            unsafe = before and scenario in ("multiple", "prehome")
+            assert false_locks == int(unsafe)
+            assert latency == ((1, 0) if unsafe else (5, 128))
+            print(scenario, "synthetic", "before" if before else "after", false_locks, latency)
+        finally:
+            api.dv_tracker_destroy(handle)

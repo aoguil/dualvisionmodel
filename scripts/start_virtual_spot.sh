@@ -384,6 +384,8 @@ if [ "$READONLY" -eq 0 ]; then
   UART_ARGS="--follow-uart ${UART_DEV} --aa55-v12"
 fi
 
+mkdir -p /tmp/dualvision_trial
+chmod 700 /tmp/dualvision_trial
 chmod +x /tmp/dualvisiond_vspot
 # shellcheck disable=SC2086
 nohup /tmp/dualvisiond_vspot \
@@ -395,6 +397,7 @@ nohup /tmp/dualvisiond_vspot \
   --cam1-exp "$EFF_CAM1_EXP" \
   --cam1-gain "$EFF_CAM1_GAIN" \
   --calib "$CALIB_BOARD" \
+  --trial-dir /tmp/dualvision_trial \
   ${UART_ARGS} \
   --port "$BOARD_PORT" \
   >/tmp/dualvisiond_vspot.log 2>&1 </dev/null &

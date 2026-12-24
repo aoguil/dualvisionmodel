@@ -416,6 +416,20 @@ bool dv_vspot_follow_start(dv_vspot_follower_t *f, int target_idx, dv_vspot_foll
     if (!f->active) {
         f->active = true;
         f->has_prev_cmd = false;
+        f->lost_since_us = 0u;
+        f->last_triangulated_us = 0u;
+        f->patrol_start_us = 0u;
+        f->patrol_last_us = 0u;
+        f->patrol_catch_until_us = 0u;
+        f->patrol_accum_yaw_deg = 0.0;
+        f->patrol_turns = 0;
+        f->patrol_dir = 1;
+        f->has_exit_hint = false;
+        f->last_seen_us = 0u;
+        f->exit_vel_yaw_dps = 0.0;
+        f->exit_vel_pitch_dps = 0.0;
+        f->last_err_yaw_deg = 0.0;
+        f->last_err_pitch_deg = 0.0;
         f->status.active = true;
         snprintf(f->status.state, sizeof(f->status.state), "STARTING");
         f->status.zero_light_enforced = true;
@@ -431,6 +445,20 @@ void dv_vspot_follow_stop(dv_vspot_follower_t *f, aa55_link *aa, dv_vspot_follow
     pthread_mutex_lock(&f->mu);
     f->active = false;
     f->has_prev_cmd = false;
+    f->lost_since_us = 0u;
+    f->last_triangulated_us = 0u;
+    f->patrol_start_us = 0u;
+    f->patrol_last_us = 0u;
+    f->patrol_catch_until_us = 0u;
+    f->patrol_accum_yaw_deg = 0.0;
+    f->patrol_turns = 0;
+    f->patrol_dir = 1;
+    f->has_exit_hint = false;
+    f->last_seen_us = 0u;
+    f->exit_vel_yaw_dps = 0.0;
+    f->exit_vel_pitch_dps = 0.0;
+    f->last_err_yaw_deg = 0.0;
+    f->last_err_pitch_deg = 0.0;
     f->status.active = false;
     snprintf(f->status.state, sizeof(f->status.state), "IDLE");
     f->status.zero_light_enforced = true;
@@ -725,6 +753,53 @@ void dv_vspot_follow_step(dv_vspot_follower_t *f,
         return;
     }
 
+    /* STM32 v1.3 boot-homing gate: observe only (Ctl=0) until homing_state == DONE (2).
+     * Prevents queueing motor motion commands into STM32's BootCal_DeferCtrl buffer. */
+    if (snap->aa55.v13_homing_valid && snap->aa55.homing_state != 2u) {
+        const bool failed = (snap->aa55.homing_state == 3u);
+        snprintf(f->status.state, sizeof(f->status.state), "%s",
+                 failed ? "HOMING_FAILED" : "HOMING");
+        if (failed) {
+            snprintf(f->status.last_error, sizeof(f->status.last_error),
+                     "STM32 homing_state=FAILED (epoch=%u)",
+                     (unsigned)snap->aa55.home_epoch);
+        } else {
+            f->status.last_error[0] = '\0';
+        }
+        f->status.has_err = false;
+        f->status.has_cmd = false;
+        snprintf(f->status.target_source, sizeof(f->status.target_source), "none");
+        if (diag) {
+            dv_vspot_pitch_diag_rec_t dr;
+            memset(&dr, 0, sizeof(dr));
+            dr.stereo_pair_id = snap->stereo_pair_id;
+            dr.status_seq = snap->seq;
+            dr.target_idx = f->target_idx;
+            dr.p6_raw_source = snap->nir25.points[NIR25_P6_NOSE_TIP].source;
+            snprintf(dr.p6_source, sizeof(dr.p6_source), "%s",
+                     raw_point_source_str(dr.p6_raw_source, false));
+            snprintf(dr.target_source, sizeof(dr.target_source), "none");
+            snprintf(dr.cam0_ts_source, sizeof(dr.cam0_ts_source), "%s",
+                     ts_source_str(snap->cam0_ts.ts_source));
+            snprintf(dr.cam1_ts_source, sizeof(dr.cam1_ts_source), "%s",
+                     ts_source_str(snap->cam1_ts.ts_source));
+            dr.cam0_ts_replaced = snap->cam0_ts.ts_replaced;
+            dr.cam1_ts_replaced = snap->cam1_ts.ts_replaced;
+            dr.cam0_ts_us = snap->cam0_ts.normalized_ts_us;
+            dr.cam1_ts_us = snap->cam1_ts.normalized_ts_us;
+            dr.eval_ts_us = now_us;
+            dr.base_act_pitch_deg = snap->aa55.act_pitch_deg;
+            dr.base_act_rx_ts_us = snap->aa55.status_ts_us;
+            snprintf(dr.follow_state, sizeof(dr.follow_state), "%s", f->status.state);
+            snprintf(dr.not_sent_reason, sizeof(dr.not_sent_reason), "%s",
+                     failed ? "stm32_homing_failed" : "stm32_homing");
+            (void)pitch_diag_record_calc(diag, &dr);
+        }
+        send_zero_light_release(aa);
+        pthread_mutex_unlock(&f->mu);
+        return;
+    }
+
     const int target_idx = f->target_idx;
     bool has_target = false;
     double target_mm[3] = {0.0, 0.0, 0.0};
@@ -806,16 +881,269 @@ void dv_vspot_follow_step(dv_vspot_follower_t *f,
         &step
     );
 
-    /* Fix B: Do not update Pitch target from mono_depth_hold / template_filled / unaligned frames.
-     * Hold the previous valid Pitch command so transient stereo dropouts during motion cannot
-     * inject depth-lagged +1.2 deg jumps or sign flips. */
+    /* Fix B (deadlock-free): Suppress mono_depth_hold Pitch updates ONLY during transient
+     * stereo dropouts (<150 ms since last triangulated frame) or small steady-state errors
+     * (<0.8 deg). Once stereo has been absent >=150 ms and |err_pitch| >= 0.8 deg, allow
+     * smooth wide-guided Pitch updates (capped at +/-4.0 deg/step on time-aligned base_pitch)
+     * regardless of single-frame cam0 flickers, so Pitch can never deadlock. */
     const bool pitch_source_triangulated =
         has_target && !used_mono_fallback && (tgt_raw_src == NIR25_SOURCE_TRIANGULATED);
-    if (!pitch_source_triangulated || !pitch_ts_aligned) {
+    if (pitch_source_triangulated && pitch_ts_aligned) {
+        f->last_triangulated_us = now_us;
+    } else if (used_mono_fallback && pitch_ts_aligned && step.has_err) {
+        bool stereo_recently_active =
+            (f->last_triangulated_us > 0u) && (now_us >= f->last_triangulated_us) &&
+            ((now_us - f->last_triangulated_us) < UINT64_C(150000));
+        if (!stereo_recently_active && fabs(step.err_pitch_deg) >= 0.8) {
+            double delta = step.cmd_pitch_deg - base_pitch_deg;
+            if (delta > 4.0) delta = 4.0;
+            if (delta < -4.0) delta = -4.0;
+            double rescue_p = base_pitch_deg + delta;
+            if (rescue_p < f->cfg.pitch_min_deg) rescue_p = f->cfg.pitch_min_deg;
+            if (rescue_p > f->cfg.pitch_max_deg) rescue_p = f->cfg.pitch_max_deg;
+            step.cmd_pitch_deg = round(rescue_p * 100.0) / 100.0;
+        } else {
+            double hold_pitch = f->has_prev_cmd ? f->prev_cmd_pitch_deg : base_pitch_deg;
+            if (hold_pitch < f->cfg.pitch_min_deg) hold_pitch = f->cfg.pitch_min_deg;
+            if (hold_pitch > f->cfg.pitch_max_deg) hold_pitch = f->cfg.pitch_max_deg;
+            step.cmd_pitch_deg = round(hold_pitch * 100.0) / 100.0;
+        }
+    } else {
         double hold_pitch = f->has_prev_cmd ? f->prev_cmd_pitch_deg : base_pitch_deg;
         if (hold_pitch < f->cfg.pitch_min_deg) hold_pitch = f->cfg.pitch_min_deg;
         if (hold_pitch > f->cfg.pitch_max_deg) hold_pitch = f->cfg.pitch_max_deg;
         step.cmd_pitch_deg = round(hold_pitch * 100.0) / 100.0;
+    }
+
+    /* Lost-target recovery state machine:
+     *   0..1.0s lost  -> HOLDING (ride out blinks/brief occlusions without jerking)
+     *   1.0..11.0s    -> PATROL  (2-layer serpentine scan: low Pitch=16 deg / high Pitch=40 deg
+     *                             across Yaw [-45,+45] at 28 deg/s, starting on nearest layer
+     *                             and flipping layer at each Yaw turnaround; steers toward
+     *                             wide cam0 face if visible)
+     *   >= 10s patrol -> auto-stop to IDLE and release motor (Ctl=0, RED=0, IR=0). */
+    const uint64_t kHoldBeforePatrolUs = UINT64_C(3500000);
+    const uint64_t kExitHintMaxAgeUs = UINT64_C(5500000);
+    const uint64_t kPatrolSafetyMaxUs = UINT64_C(60000000); /* 60s safety backstop only */
+    const double kPatrolYawLimitDeg = 140.0;
+    const double kPatrolRoundTripMinDeg = 540.0; /* ~1 full [-140,+140] round trip */
+    const double kPatrolPitchLowDeg = 16.0;
+    const double kPatrolPitchHighDeg = 40.0;
+    const double kPatrolPitchMidDeg = 28.0;
+    const double kPatrolYawDps = 20.0;
+    const double kPatrolPitchDps = 20.0;
+
+    if (has_target) {
+        f->lost_since_us = 0u;
+        f->patrol_start_us = 0u;
+        f->patrol_last_us = 0u;
+        f->patrol_catch_until_us = 0u;
+        f->patrol_accum_yaw_deg = 0.0;
+        f->patrol_turns = 0;
+        if (step.has_err && isfinite(step.err_yaw_deg) && isfinite(step.err_pitch_deg)) {
+            double wy = snap->aa55.act_yaw_deg + step.err_yaw_deg;
+            double wp = base_pitch_deg + step.err_pitch_deg;
+            if (f->has_exit_hint && now_us > f->last_seen_us &&
+                (now_us - f->last_seen_us) <= UINT64_C(400000)) {
+                double dt = (double)(now_us - f->last_seen_us) * 1e-6;
+                if (dt >= 0.005) {
+                    double vy = (wy - f->last_world_yaw_deg) / dt;
+                    double vp = (wp - f->last_world_pitch_deg) / dt;
+                    if (vy > 180.0) vy = 180.0;
+                    if (vy < -180.0) vy = -180.0;
+                    if (vp > 180.0) vp = 180.0;
+                    if (vp < -180.0) vp = -180.0;
+                    f->exit_vel_yaw_dps = 0.55 * f->exit_vel_yaw_dps + 0.45 * vy;
+                    f->exit_vel_pitch_dps = 0.55 * f->exit_vel_pitch_dps + 0.45 * vp;
+                }
+            } else {
+                f->exit_vel_yaw_dps = 0.0;
+                f->exit_vel_pitch_dps = 0.0;
+            }
+            f->has_exit_hint = true;
+            f->last_seen_us = now_us;
+            f->last_world_yaw_deg = wy;
+            f->last_world_pitch_deg = wp;
+            f->last_err_yaw_deg = step.err_yaw_deg;
+            f->last_err_pitch_deg = step.err_pitch_deg;
+        }
+    } else {
+        if (f->lost_since_us == 0u || now_us < f->lost_since_us) {
+            f->lost_since_us = now_us;
+        }
+        int exit_yaw_dir = 0;
+        int exit_pitch_dir = 0;
+        if (f->has_exit_hint && now_us >= f->last_seen_us &&
+            (now_us - f->last_seen_us) <= kExitHintMaxAgeUs) {
+            if (f->exit_vel_yaw_dps <= -8.0 || f->last_err_yaw_deg <= -3.0) {
+                exit_yaw_dir = -1;
+            } else if (f->exit_vel_yaw_dps >= 8.0 || f->last_err_yaw_deg >= 3.0) {
+                exit_yaw_dir = 1;
+            }
+            if (f->exit_vel_pitch_dps >= 8.0 || f->last_err_pitch_deg >= 3.0) {
+                exit_pitch_dir = 1;
+            } else if (f->exit_vel_pitch_dps <= -8.0 || f->last_err_pitch_deg <= -3.0) {
+                exit_pitch_dir = -1;
+            }
+        }
+        uint64_t lost_elapsed = now_us - f->lost_since_us;
+        if (lost_elapsed >= kHoldBeforePatrolUs) {
+            if (f->patrol_start_us == 0u || now_us < f->patrol_start_us) {
+                f->patrol_start_us = now_us;
+                f->patrol_last_us = now_us;
+                f->patrol_catch_until_us = 0u;
+                f->patrol_accum_yaw_deg = 0.0;
+                f->patrol_turns = 0;
+                f->patrol_yaw_deg = f->has_prev_cmd ? f->prev_cmd_yaw_deg : snap->aa55.act_yaw_deg;
+                f->patrol_pitch_deg = f->has_prev_cmd ? f->prev_cmd_pitch_deg : snap->aa55.act_pitch_deg;
+                if (exit_pitch_dir > 0) {
+                    f->patrol_target_pitch_deg = kPatrolPitchHighDeg;
+                } else if (exit_pitch_dir < 0) {
+                    f->patrol_target_pitch_deg = kPatrolPitchLowDeg;
+                } else {
+                    f->patrol_target_pitch_deg =
+                        (f->patrol_pitch_deg >= kPatrolPitchMidDeg) ? kPatrolPitchHighDeg : kPatrolPitchLowDeg;
+                }
+                if (exit_yaw_dir != 0) {
+                    f->patrol_dir = exit_yaw_dir;
+                } else {
+                    f->patrol_dir = (f->patrol_yaw_deg > 5.0) ? -1 : 1;
+                }
+            }
+            if ((now_us - f->patrol_start_us) >= kPatrolSafetyMaxUs) {
+                f->active = false;
+                f->has_prev_cmd = false;
+                f->lost_since_us = 0u;
+                f->patrol_start_us = 0u;
+                f->patrol_last_us = 0u;
+                f->patrol_accum_yaw_deg = 0.0;
+                f->patrol_turns = 0;
+                f->status.active = false;
+                snprintf(f->status.state, sizeof(f->status.state), "IDLE");
+                f->status.zero_light_enforced = true;
+                f->status.has_err = false;
+                f->status.has_cmd = false;
+                snprintf(f->status.target_source, sizeof(f->status.target_source), "none");
+                snprintf(f->status.last_error, sizeof(f->status.last_error),
+                         "patrol_roundtrip_done");
+                send_zero_light_release(aa);
+                pthread_mutex_unlock(&f->mu);
+                return;
+            }
+            double dt = (now_us > f->patrol_last_us)
+                            ? ((double)(now_us - f->patrol_last_us) * 1e-6)
+                            : 0.0;
+            if (dt > 0.1) dt = 0.1;
+            f->patrol_last_us = now_us;
+
+            bool caught_single_cam = false;
+            double catch_xy[2] = {0.0, 0.0};
+            if (calib && snap->cam0_face_ok) {
+                int idx = (target_idx >= 0 && target_idx < (int)NIR25_POINT_COUNT) ? target_idx : 6;
+                double u = snap->cam0_uv[idx][0], v = snap->cam0_uv[idx][1];
+                if (!(u > 1.0 || v > 1.0)) { u = snap->cam0_uv[6][0]; v = snap->cam0_uv[6][1]; }
+                if ((u > 1.0 || v > 1.0) && undistort_cam0(calib, u, v, catch_xy)) {
+                    caught_single_cam = true;
+                }
+            } else if (calib && snap->cam1_face_ok && calib->K1[0] > 1.0 && calib->K1[4] > 1.0) {
+                int idx = (target_idx >= 0 && target_idx < (int)NIR25_POINT_COUNT) ? target_idx : 6;
+                double u = snap->cam1_uv[idx][0], v = snap->cam1_uv[idx][1];
+                if (!(u > 1.0 || v > 1.0)) { u = snap->cam1_uv[6][0]; v = snap->cam1_uv[6][1]; }
+                if (u > 1.0 || v > 1.0) {
+                    catch_xy[0] = (u - calib->K1[2]) / calib->K1[0];
+                    catch_xy[1] = (v - calib->K1[5]) / calib->K1[4];
+                    caught_single_cam = true;
+                }
+            }
+
+            if (caught_single_cam) {
+                /* Brake patrol sweep immediately and center the single-camera face so stereo
+                 * can lock; keep a 1.2s stabilization window if motion blur drops 1-2 frames. */
+                f->patrol_catch_until_us = now_us + UINT64_C(1200000);
+                double hint_y = snap->aa55.act_yaw_deg +
+                                (double)f->cfg.yaw_sign_right * (atan(catch_xy[0]) * (180.0 / M_PI));
+                double hint_p = snap->aa55.act_pitch_deg +
+                                (double)f->cfg.pitch_sign_up * (atan(-catch_xy[1]) * (180.0 / M_PI));
+                if (hint_y < f->cfg.yaw_min_deg) hint_y = f->cfg.yaw_min_deg;
+                if (hint_y > f->cfg.yaw_max_deg) hint_y = f->cfg.yaw_max_deg;
+                if (hint_p < f->cfg.pitch_min_deg) hint_p = f->cfg.pitch_min_deg;
+                if (hint_p > f->cfg.pitch_max_deg) hint_p = f->cfg.pitch_max_deg;
+                double dy = hint_y - f->patrol_yaw_deg;
+                double dp = hint_p - f->patrol_pitch_deg;
+                double max_dy = 50.0 * dt;
+                double max_dp = 35.0 * dt;
+                if (dy > max_dy) dy = max_dy;
+                if (dy < -max_dy) dy = -max_dy;
+                if (dp > max_dp) dp = max_dp;
+                if (dp < -max_dp) dp = -max_dp;
+                f->patrol_yaw_deg += dy;
+                f->patrol_pitch_deg += dp;
+                tgt_src = "patrol_catch";
+            } else if (f->patrol_catch_until_us > 0u && now_us < f->patrol_catch_until_us) {
+                /* Hold steady briefly after single-cam glimpse so blur clears and stereo locks. */
+                tgt_src = "patrol_catch_hold";
+            } else {
+                /* 2-layer serpentine sweep: settle Pitch to active layer (16 or 40 deg),
+                 * sweep Yaw across [-45, +45], and flip Pitch layer at each turnaround. */
+                double dp = f->patrol_target_pitch_deg - f->patrol_pitch_deg;
+                double max_dp = kPatrolPitchDps * dt;
+                if (dp > max_dp) dp = max_dp;
+                if (dp < -max_dp) dp = -max_dp;
+                f->patrol_pitch_deg += dp;
+
+                double prev_y = f->patrol_yaw_deg;
+                f->patrol_yaw_deg += (double)f->patrol_dir * kPatrolYawDps * dt;
+                bool hit_end = false;
+                if (f->patrol_dir > 0 && f->patrol_yaw_deg >= kPatrolYawLimitDeg) {
+                    f->patrol_yaw_deg = kPatrolYawLimitDeg;
+                    f->patrol_dir = -1;
+                    hit_end = true;
+                } else if (f->patrol_dir < 0 && f->patrol_yaw_deg <= -kPatrolYawLimitDeg) {
+                    f->patrol_yaw_deg = -kPatrolYawLimitDeg;
+                    f->patrol_dir = 1;
+                    hit_end = true;
+                }
+                f->patrol_accum_yaw_deg += fabs(f->patrol_yaw_deg - prev_y);
+                if (hit_end) {
+                    f->patrol_turns++;
+                    if (f->patrol_turns >= 2 && f->patrol_accum_yaw_deg >= kPatrolRoundTripMinDeg) {
+                        f->active = false;
+                        f->has_prev_cmd = false;
+                        f->lost_since_us = 0u;
+                        f->patrol_start_us = 0u;
+                        f->patrol_last_us = 0u;
+                        f->patrol_accum_yaw_deg = 0.0;
+                        f->patrol_turns = 0;
+                        f->status.active = false;
+                        snprintf(f->status.state, sizeof(f->status.state), "IDLE");
+                        f->status.zero_light_enforced = true;
+                        f->status.has_err = false;
+                        f->status.has_cmd = false;
+                        snprintf(f->status.target_source, sizeof(f->status.target_source), "none");
+                        snprintf(f->status.last_error, sizeof(f->status.last_error),
+                                 "patrol_roundtrip_done");
+                        send_zero_light_release(aa);
+                        pthread_mutex_unlock(&f->mu);
+                        return;
+                    }
+                    f->patrol_target_pitch_deg =
+                        (f->patrol_target_pitch_deg >= kPatrolPitchMidDeg)
+                            ? kPatrolPitchLowDeg
+                            : kPatrolPitchHighDeg;
+                }
+                tgt_src = (f->patrol_target_pitch_deg >= kPatrolPitchMidDeg)
+                              ? "patrol_high"
+                              : "patrol_low";
+            }
+            if (f->patrol_yaw_deg < f->cfg.yaw_min_deg) f->patrol_yaw_deg = f->cfg.yaw_min_deg;
+            if (f->patrol_yaw_deg > f->cfg.yaw_max_deg) f->patrol_yaw_deg = f->cfg.yaw_max_deg;
+            if (f->patrol_pitch_deg < f->cfg.pitch_min_deg) f->patrol_pitch_deg = f->cfg.pitch_min_deg;
+            if (f->patrol_pitch_deg > f->cfg.pitch_max_deg) f->patrol_pitch_deg = f->cfg.pitch_max_deg;
+            snprintf(step.state, sizeof(step.state), "PATROL");
+            step.cmd_yaw_deg = round(f->patrol_yaw_deg * 100.0) / 100.0;
+            step.cmd_pitch_deg = round(f->patrol_pitch_deg * 100.0) / 100.0;
+            step.has_err = false;
+        }
     }
 
     f->has_prev_cmd = true;

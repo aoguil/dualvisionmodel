@@ -285,13 +285,17 @@ int main(void) {
     assert(st.zero_light_enforced == true);
 
     /* Drop stereo 3D -> mono_depth_hold fallback using cam0_uv + recent stereo Z:
-     * Pitch MUST hold previous triangulated command (25.71) instead of jumping on mono depth. */
+     * Transient dropout (<150 ms) holds previous triangulated Pitch (25.71);
+     * sustained telephoto loss (>=150 ms) rescues Pitch smoothly (capped at +/-4 deg/step). */
     snap.nir25.points[6].source = NIR25_SOURCE_MISSING;
     snap.cam0_uv[6][1] = 400.0; /* Huge artificial vertical shift in mono UV */
-    dv_vspot_follow_step(&f, &snap, &cal, 1500000u, fake_aa);
+    dv_vspot_follow_step(&f, &snap, &cal, 1050000u, fake_aa);
     assert(g_calls == 2);
     assert(g_last.red_on == false && g_last.ir_on == false && g_last.red_ma == 0 && g_last.ir_ma == 0);
     assert(fabs(g_last.pitch_deg - 25.71) < 0.05);
+    dv_vspot_follow_step(&f, &snap, &cal, 1500000u, fake_aa);
+    assert(g_calls == 3);
+    assert(fabs(g_last.pitch_deg - 24.0) < 0.05); /* 20.0 + min(+4.0, err) */
     dv_vspot_follow_get_status(&f, &st);
     assert(strcmp(st.target_source, "mono_depth_hold") == 0);
 
@@ -304,12 +308,72 @@ int main(void) {
     g_lookup_pitch = 18.0;
     g_lookup_ts = 1980000u;
     dv_vspot_follow_step(&f, &snap, &cal, 2000000u, fake_aa);
-    assert(g_calls == 3);
+    assert(g_calls == 4);
     assert(fabs(g_last.pitch_deg - 23.71) < 0.05);
 
-    /* Stop immediately releases motor with zero light */
+    /* Lost target: 0..3.5s stays HOLDING, then enters PATROL */
+    snap.nir25.points[6].source = NIR25_SOURCE_MISSING;
+    snap.cam0_face_ok = false;
+    dv_vspot_follow_step(&f, &snap, &cal, 3000000u, fake_aa);
+    dv_vspot_follow_get_status(&f, &st);
+    assert(strcmp(st.state, "HOLDING") == 0);
+    dv_vspot_follow_step(&f, &snap, &cal, 6000000u, fake_aa); /* +3.0s still HOLDING */
+    dv_vspot_follow_get_status(&f, &st);
+    assert(strcmp(st.state, "HOLDING") == 0);
+
+    /* At +3.5s lost -> PATROL starts (since last_err_pitch was +5.71 > +3 deg, exit hint
+     * selects high layer 40 deg and +1 right sweep); step 0.1s later -> Yaw sweeps right
+     * and Pitch moves toward 40 deg. */
+    dv_vspot_follow_step(&f, &snap, &cal, 6500000u, fake_aa);
+    dv_vspot_follow_get_status(&f, &st);
+    assert(strcmp(st.state, "PATROL") == 0);
+    double yaw_p0 = g_last.yaw_deg;
+    double pitch_p0 = g_last.pitch_deg;
+    dv_vspot_follow_step(&f, &snap, &cal, 6600000u, fake_aa);
+    assert(g_last.yaw_deg > yaw_p0 + 1.0);
+    assert(fabs(g_last.pitch_deg - 40.0) < fabs(pitch_p0 - 40.0));
+    assert(g_last.red_on == false && g_last.ir_on == false && g_last.red_ma == 0 && g_last.ir_ma == 0);
+
+    /* Face reappears to the LEFT (-50 mm) and LOW (+50 mm below ray origin) -> exit left/low */
+    snap.nir25.points[6].source = NIR25_SOURCE_TRIANGULATED;
+    snap.nir25.points[6].xyz_cam0_mm[0] = -22.5; /* -50 mm left of 27.5 */
+    snap.nir25.points[6].xyz_cam0_mm[1] = 53.1;  /* -50 mm below 3.1 */
+    snap.cam0_face_ok = true;
+    dv_vspot_follow_step(&f, &snap, &cal, 6700000u, fake_aa);
+    dv_vspot_follow_get_status(&f, &st);
+    assert(strcmp(st.state, "TRACKING") == 0);
+
+    /* Lost again -> 3.5s hold -> PATROL sweeps LEFT (-1) and LOW layer (16 deg) */
+    snap.nir25.points[6].source = NIR25_SOURCE_MISSING;
+    snap.cam0_face_ok = false;
+    dv_vspot_follow_step(&f, &snap, &cal, 7000000u, fake_aa);  /* lost_since = 7.0s */
+    dv_vspot_follow_step(&f, &snap, &cal, 10500000u, fake_aa); /* +3.5s -> PATROL */
+    dv_vspot_follow_get_status(&f, &st);
+    assert(strcmp(st.state, "PATROL") == 0);
+    double yaw_l0 = g_last.yaw_deg;
+    dv_vspot_follow_step(&f, &snap, &cal, 10600000u, fake_aa);
+    assert(g_last.yaw_deg < yaw_l0 - 1.0);
+    assert(strcmp(st.target_source, "patrol_low") == 0);
+    /* Must NOT stop at 10s; keeps sweeping until 1 full [-140,+140] round trip finishes */
+    uint64_t t_pat = 10600000u;
+    for (int k = 0; k < 420; ++k) {
+        t_pat += 100000u; /* +0.1s per step (max 42s at 20 deg/s) */
+        dv_vspot_follow_step(&f, &snap, &cal, t_pat, fake_aa);
+        dv_vspot_follow_get_status(&f, &st);
+        if (k == 100) {
+            /* At +10s of patrol, still actively patrolling (no premature 10s cutoff) */
+            assert(strcmp(st.state, "PATROL") == 0);
+        }
+        if (strcmp(st.state, "IDLE") == 0) break;
+    }
+    assert(st.active == false && strcmp(st.state, "IDLE") == 0);
+    assert(strcmp(st.last_error, "patrol_roundtrip_done") == 0);
+    assert(g_last.active == false && g_last.motor_on == false);
+    assert(g_last.red_on == false && g_last.ir_on == false && g_last.red_ma == 0 && g_last.ir_ma == 0);
+
+    /* Re-start and verify manual stop still releases motor with zero light */
+    assert(dv_vspot_follow_start(&f, 6, NULL));
     dv_vspot_follow_stop(&f, fake_aa, &st);
-    assert(g_calls == 4);
     assert(g_last.active == false && g_last.motor_on == false);
     assert(g_last.red_on == false && g_last.ir_on == false && g_last.red_ma == 0 && g_last.ir_ma == 0);
     assert(st.active == false && strcmp(st.state, "IDLE") == 0);
@@ -1304,5 +1368,297 @@ int main(void) {
     out_tsan = subprocess.run([str(tsan_bin)], check=True, capture_output=True, text=True, timeout=10)
     assert out_tsan.stdout.strip() == "OK"
 
+
+def test_aa55_v13_status_len16_and_homing_gate(tmp_path: Path) -> None:
+    """Verify STM32 v1.3 CMD 0x81 LEN=16 parsing, legacy_flags isolation, and homing_state gate."""
+    harness_c = tmp_path / "v13_harness.c"
+    harness_bin = tmp_path / "v13_harness"
+    harness_c.write_text(
+        r"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
+#include <pty.h>
+#endif
+#include "dualvisiond/aa55_follow.h"
+#include "dualvisiond/virtual_spot.h"
+
+static uint8_t crc8(const uint8_t *d, size_t n) {
+    uint8_t c = 0;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= d[i];
+        for (int b = 0; b < 8; ++b) c = (c & 0x80u) ? (uint8_t)((c << 1) ^ 0x07u) : (uint8_t)(c << 1);
+    }
+    return c;
+}
+
+static uint64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+typedef struct {
+    int master_fd;
+    pthread_mutex_t mu;
+    bool stop;
+    int16_t yaw_x10;
+    int16_t pitch_x10;
+    uint8_t homing_state;
+    uint8_t flags;
+    uint8_t epoch;
+    uint32_t ts_ms;
+    uint8_t last_rx_ctl;
+    int16_t last_rx_yaw_x10;
+    int rx_count;
+} v13_peer_t;
+
+static void *peer_fn(void *arg) {
+    v13_peer_t *p = (v13_peer_t *)arg;
+    uint8_t rx[256];
+    size_t used = 0;
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        bool stop = p->stop;
+        pthread_mutex_unlock(&p->mu);
+        if (stop) break;
+
+        ssize_t n = read(p->master_fd, rx + used, sizeof(rx) - used);
+        if (n > 0) {
+            used += (size_t)n;
+            while (used >= 4) {
+                if (rx[0] == 0xAAu && rx[1] == 0x55u && rx[2] == 0x01u && (rx[3] == 7u || rx[3] == 11u)) {
+                    size_t flen = 5u + rx[3];
+                    if (used < flen) break;
+                    if (crc8(rx, flen - 1u) == rx[flen - 1u]) {
+                        int16_t rx_yaw = (int16_t)(rx[8] | (rx[9] << 8));
+                        uint8_t rx_ctl = rx[10];
+                        pthread_mutex_lock(&p->mu);
+                        p->last_rx_ctl = rx_ctl;
+                        p->last_rx_yaw_x10 = rx_yaw;
+                        p->rx_count++;
+                        int16_t yx = p->yaw_x10;
+                        int16_t px = p->pitch_x10;
+                        uint8_t hs = p->homing_state;
+                        uint8_t fl = p->flags;
+                        uint8_t ep = p->epoch;
+                        uint32_t ts = p->ts_ms;
+                        pthread_mutex_unlock(&p->mu);
+
+                        uint8_t rep[21];
+                        memset(rep, 0, sizeof(rep));
+                        rep[0] = 0xAAu; rep[1] = 0x55u; rep[2] = 0x81u; rep[3] = 16u;
+                        rep[4] = (uint8_t)((uint16_t)yx & 0xFFu);
+                        rep[5] = (uint8_t)(((uint16_t)yx >> 8) & 0xFFu);
+                        rep[6] = (uint8_t)((uint16_t)px & 0xFFu);
+                        rep[7] = (uint8_t)(((uint16_t)px >> 8) & 0xFFu);
+                        rep[8] = 0u;
+                        rep[9] = (uint8_t)(fl & 0x03u); /* legacy_flags in RED_mA high byte */
+                        rep[10] = 0u; rep[11] = 0u;     /* IR_mA = 0 */
+                        rep[12] = hs;
+                        rep[13] = fl;
+                        rep[14] = ep;
+                        rep[15] = 0u;
+                        rep[16] = (uint8_t)(ts & 0xFFu);
+                        rep[17] = (uint8_t)((ts >> 8) & 0xFFu);
+                        rep[18] = (uint8_t)((ts >> 16) & 0xFFu);
+                        rep[19] = (uint8_t)((ts >> 24) & 0xFFu);
+                        rep[20] = crc8(rep, 20u);
+                        ssize_t w = write(p->master_fd, rep, sizeof(rep));
+                        (void)w;
+                        memmove(rx, rx + flen, used - flen);
+                        used -= flen;
+                        continue;
+                    }
+                }
+                memmove(rx, rx + 1, used - 1);
+                used--;
+            }
+        } else {
+            sleep_ms(2);
+        }
+    }
+    return NULL;
+}
+
+static dv_status_snapshot_t make_snap(uint64_t pair_id, const dv_aa55_telemetry_t *tele) {
+    dv_status_snapshot_t s;
+    memset(&s, 0, sizeof(s));
+    s.seq = pair_id;
+    s.stereo_pair_id = pair_id;
+    s.aa55 = *tele;
+    s.cam0_ts.normalized_ts_us = mono_us();
+    s.cam1_ts.normalized_ts_us = s.cam0_ts.normalized_ts_us;
+    /* Target P6 shifted +5 deg right in X at Z=600mm */
+    s.nir25.points[NIR25_P6_NOSE_TIP].source = NIR25_SOURCE_TRIANGULATED;
+    s.nir25.points[NIR25_P6_NOSE_TIP].xyz_cam0_mm[0] = 27.5 + 600.0 * tan(5.0 * 3.141592653589793 / 180.0);
+    s.nir25.points[NIR25_P6_NOSE_TIP].xyz_cam0_mm[1] = 3.1;
+    s.nir25.points[NIR25_P6_NOSE_TIP].xyz_cam0_mm[2] = 600.0;
+    return s;
+}
+
+int main(void) {
+    int mfd = -1, sfd = -1;
+    char sname[128] = {0};
+    assert(openpty(&mfd, &sfd, sname, NULL, NULL) == 0);
+    fcntl(mfd, F_SETFL, fcntl(mfd, F_GETFL, 0) | O_NONBLOCK);
+    close(sfd);
+
+    v13_peer_t peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.master_fd = mfd;
+    peer.yaw_x10 = -950;   /* -95.0 deg */
+    peer.pitch_x10 = 652;  /* +65.2 deg during Pitch B-sweep */
+    peer.homing_state = 1; /* HOMING */
+    peer.flags = 0x06;     /* PITCH_SOFT | FRAME_REF */
+    peer.epoch = 3;
+    peer.ts_ms = 123456u;
+    pthread_mutex_init(&peer.mu, NULL);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, peer_fn, &peer) == 0);
+
+    aa55_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.v12 = true;
+    opts.voa_telemetry_history = true;
+    aa55_link *aa = aa55_start_configured(sname, NULL, opts);
+    assert(aa != NULL);
+
+    dv_aa55_telemetry_t tele;
+    bool ok = false;
+    for (int i = 0; i < 60; ++i) {
+        aa55_get_telemetry(aa, &tele);
+        if (tele.link_ok && tele.v13_homing_valid) { ok = true; break; }
+        sleep_ms(10);
+    }
+    assert(ok);
+    assert(tele.homing_state == 1u);
+    assert(tele.status_flags == 0x06u);
+    assert(tele.frame_ref_established == true);
+    assert(tele.home_epoch == 3u);
+    assert(tele.encoder_sample_ts_ms == 123456u);
+    assert(tele.act_red_ma == 0u); /* legacy_flags in payload[5] must NOT pollute act_red_ma */
+    assert(tele.act_ir_ma == 0u);
+    assert(fabs(tele.act_yaw_deg - (-95.0)) < 0.05);
+    assert(fabs(tele.act_pitch_deg - 65.2) < 0.05);
+    assert(tele.rx_history_count > 0);
+    assert(tele.rx_history[tele.rx_history_count - 1].has_encoder_sample_ts == true);
+    assert(tele.rx_history[tele.rx_history_count - 1].encoder_sample_ts_us == 123456000ULL);
+
+    dv_vspot_follower_t follower;
+    dv_vspot_follow_init(&follower, NULL);
+    assert(dv_vspot_follow_start(&follower, NIR25_P6_NOSE_TIP, NULL));
+
+    /* Phase 1: homing_state=1 -> must hold HOMING and keep Ctl=0 */
+    dv_status_snapshot_t s1 = make_snap(1u, &tele);
+    dv_vspot_follow_step(&follower, &s1, NULL, mono_us(), aa);
+    dv_vspot_follow_status_t st;
+    dv_vspot_follow_get_status(&follower, &st);
+    assert(strcmp(st.state, "HOMING") == 0);
+    sleep_ms(60);
+    pthread_mutex_lock(&peer.mu);
+    assert((peer.last_rx_ctl & 0x01u) == 0u);
+    /* Phase 2: transition STM32 to DONE (2) at Yaw=+115.0 deg, Pitch=30.0 deg */
+    peer.homing_state = 2u;
+    peer.yaw_x10 = 1150;
+    peer.pitch_x10 = 300;
+    peer.ts_ms = 123556u;
+    pthread_mutex_unlock(&peer.mu);
+
+    bool done_seen = false;
+    for (int i = 0; i < 60; ++i) {
+        aa55_get_telemetry(aa, &tele);
+        if (tele.homing_state == 2u && fabs(tele.act_yaw_deg - 115.0) < 0.05) {
+            done_seen = true;
+            break;
+        }
+        sleep_ms(10);
+    }
+    assert(done_seen);
+
+    dv_status_snapshot_t s2 = make_snap(2u, &tele);
+    dv_vspot_follow_step(&follower, &s2, NULL, mono_us(), aa);
+    dv_vspot_follow_get_status(&follower, &st);
+    assert(strcmp(st.state, "TRACKING") == 0);
+    assert(st.cmd_yaw_deg > 115.0 && st.cmd_yaw_deg <= 140.0);
+    sleep_ms(60);
+    pthread_mutex_lock(&peer.mu);
+    assert((peer.last_rx_ctl & 0x01u) == 0x01u);
+    assert(peer.last_rx_yaw_x10 > 1150);
+    /* Phase 3: homing_state=3 (FAILED) -> must enter HOMING_FAILED and release motor */
+    peer.homing_state = 3u;
+    peer.flags = 0x00u;
+    pthread_mutex_unlock(&peer.mu);
+
+    bool fail_seen = false;
+    for (int i = 0; i < 60; ++i) {
+        aa55_get_telemetry(aa, &tele);
+        if (tele.homing_state == 3u) { fail_seen = true; break; }
+        sleep_ms(10);
+    }
+    assert(fail_seen);
+    assert(tele.frame_ref_established == false);
+
+    dv_status_snapshot_t s3 = make_snap(3u, &tele);
+    dv_vspot_follow_step(&follower, &s3, NULL, mono_us(), aa);
+    dv_vspot_follow_get_status(&follower, &st);
+    assert(strcmp(st.state, "HOMING_FAILED") == 0);
+    sleep_ms(60);
+    pthread_mutex_lock(&peer.mu);
+    assert((peer.last_rx_ctl & 0x01u) == 0u);
+    peer.stop = true;
+    pthread_mutex_unlock(&peer.mu);
+
+    dv_vspot_follow_destroy(&follower, aa);
+    aa55_stop(aa);
+    pthread_join(th, NULL);
+    pthread_mutex_destroy(&peer.mu);
+    close(mfd);
+    printf("OK\n");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        [
+            "clang",
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(REPO_ROOT / "edge"),
+            "-pthread",
+            str(harness_c),
+            str(REPO_ROOT / "edge" / "dualvisiond" / "aa55_follow.c"),
+            str(REPO_ROOT / "edge" / "dualvisiond" / "virtual_spot.c"),
+            str(REPO_ROOT / "edge" / "dualvisiond" / "voa_shadow.c"),
+            "-lm",
+            "-o",
+            str(harness_bin),
+        ],
+        check=True,
+    )
+    out = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True, timeout=10)
+    assert out.stdout.strip() == "OK"
 
 

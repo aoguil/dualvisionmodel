@@ -48,6 +48,25 @@ typedef struct {
     uint64_t ts, interval_us, last_detect;
 } view_hint_t;
 
+#define DV_SEARCH_TTL_US UINT64_C(150000)
+#define DV_ATTITUDE_SKEW_US UINT64_C(25000)
+
+typedef struct {
+    uint64_t ts;
+    dv_roi_box_t roi[2];
+    vec3 eye_cam0;
+} search_seed_t;
+
+typedef struct {
+    enum dv_home_phase phase;
+    enum dv_hint_reject_reason reason, sample_error;
+    uint64_t epoch, start, ready, complete, sample_ts, last_wide, patrol_start;
+    double yaw, pitch;
+    dv_roi_box_t previous;
+    bool stereo_single, stopped, patrol_found;
+    dv_homing_hint_t hint;
+} homing_t;
+
 struct dv_tracker {
     dv_tracker_cfg_t cfg;
     nir25_session_t session;
@@ -58,6 +77,13 @@ struct dv_tracker {
     uint64_t seq, previous_ts;
     double fps;
     view_hint_t hints[2];
+    int wide;
+    bool recovering;
+    uint64_t capture_us[2];
+    search_seed_t seed;
+    uint64_t search_ts;
+    dv_roi_box_t search[2];
+    homing_t home;
     dv_one_euro_t display_obs_uv[2][NIR25_POINT_COUNT];
     dv_one_euro_t display_out_uv[2][NIR25_POINT_COUNT];
     uint8_t miss_streak[2];
@@ -415,6 +441,10 @@ static void reset_tracking(dv_tracker_t *t)
     t->good_frames = 0;
     t->observed = 0;
     memset(t->hints, 0, sizeof(t->hints));
+    memset(t->search, 0, sizeof(t->search));
+    t->search_ts = 0;
+    t->seed = (search_seed_t){0};
+    t->recovering = true;
     reset_pose(t);
     reset_motion(t);
     /* The display cascade intentionally survives a jump/loss here: a
@@ -477,6 +507,212 @@ static double positive_or(double value, double fallback)
     return isfinite(value) && value > 0 ? value : fallback;
 }
 
+static bool camera_ray(const nir25_calibration_t *c, unsigned cam, double u, double v,
+                       vec3 *ray)
+{
+    const nir25_observation_2d_t obs = {.u_px = u, .v_px = v};
+    return nir25_undistort(cam ? c->K1 : c->K0, cam ? c->dist1 : c->dist0, &obs, ray);
+}
+
+static int wide_camera(const nir25_calibration_t *c)
+{
+    double fov[2][2];
+    for (unsigned j = 0; j < 2; ++j) {
+        const double *k = j ? c->K1 : c->K0;
+        double w = j ? c->w1 : c->w0, h = j ? c->h1 : c->h0;
+        vec3 left, right, top, bottom;
+        if (!(k[2] > 0 && k[2] < w && k[5] > 0 && k[5] < h) ||
+            !camera_ray(c, j, 0, k[5], &left) || !camera_ray(c, j, w, k[5], &right) ||
+            !camera_ray(c, j, k[2], 0, &top) || !camera_ray(c, j, k[2], h, &bottom))
+            return -1;
+        fov[j][0] = atan2(length(cross(left, right)), dot(left, right));
+        fov[j][1] = atan2(length(cross(top, bottom)), dot(top, bottom));
+    }
+    for (int j = 0; j < 2; ++j)
+        if (fov[j][0] - fov[1-j][0] > 2*DV_PI/180 &&
+            fov[j][1] - fov[1-j][1] > 2*DV_PI/180)
+            return j;
+    return -1;
+}
+
+int dv_tracker_wide_camera(const dv_tracker_t *t)
+{
+    return t ? t->wide : -1;
+}
+
+uint64_t dv_tracker_homing_start(dv_tracker_t *t, uint64_t start)
+{
+    if (!t || t->home.epoch == UINT64_MAX || start < t->home.start || start < t->home.complete)
+        return 0;
+    reset_tracking(t);
+    reset_display(t);
+    t->home = (homing_t){.phase = DV_HOME_PHASE_OBSERVING, .start = start,
+        .epoch = t->home.epoch + 1, .reason = DV_HINT_NO_CAMERA,
+        .sample_error = DV_HINT_UNSYNCED};
+    return t->home.epoch;
+}
+
+void dv_tracker_homing_camera_ready(dv_tracker_t *t, uint64_t epoch, uint64_t ts)
+{
+    if (t && t->home.epoch == epoch && t->home.phase != DV_HOME_PHASE_NONE &&
+        !t->home.ready && ts && ts >= t->home.start && t->wide >= 0) {
+        t->home.ready = ts;
+        t->home.reason = DV_HINT_NO_FACE;
+    }
+}
+
+static void reject_hint(homing_t *h, enum dv_hint_reject_reason reason)
+{
+    h->hint = (dv_homing_hint_t){0};
+    h->reason = reason;
+    h->previous.valid = false;
+}
+
+void dv_tracker_homing_observe_attitude_ex(dv_tracker_t *t, uint64_t epoch, uint64_t ts,
+    enum dv_attitude_ts_source source, bool reference, double yaw, double pitch, bool valid)
+{
+    if (!t || t->home.phase == DV_HOME_PHASE_NONE)
+        return;
+    homing_t *h = &t->home;
+    h->sample_error = epoch != h->epoch ? DV_HINT_WRONG_EPOCH :
+        source != DV_ATT_TS_ENCODER_SYNCED ? DV_HINT_UNSYNCED :
+        !reference ? DV_HINT_NO_REFERENCE :
+        !valid || !ts || ts < h->start || ts <= h->sample_ts ||
+        !isfinite(yaw) || !isfinite(pitch) ? DV_HINT_BAD_ATTITUDE : DV_HINT_OK;
+    if (h->sample_error) {
+        if (h->phase == DV_HOME_PHASE_OBSERVING)
+            reject_hint(h, h->sample_error);
+        return;
+    }
+    h->sample_ts = ts;
+    h->yaw = yaw;
+    h->pitch = pitch;
+}
+
+void dv_tracker_homing_observe_attitude(dv_tracker_t *t, uint64_t ts,
+                                        double yaw, double pitch, bool valid)
+{
+    if (t)
+        dv_tracker_homing_observe_attitude_ex(t, t->home.epoch, ts,
+            DV_ATT_TS_UART_RX_ONLY, false, yaw, pitch, valid);
+}
+
+static enum dv_hint_reject_reason hint_status(const homing_t *h, uint64_t now)
+{
+    const dv_homing_hint_t *v = &h->hint;
+    if (h->reason)
+        return h->reason;
+    if (!h->epoch || v->home_epoch != h->epoch)
+        return DV_HINT_WRONG_EPOCH;
+    if (now < v->camera_ts_us || now < v->attitude_ts_us ||
+        now - v->camera_ts_us > v->hint_ttl_us)
+        return DV_HINT_EXPIRED;
+    return DV_HINT_OK;
+}
+
+bool dv_tracker_get_homing_hint(const dv_tracker_t *t, dv_homing_hint_t *hint)
+{
+    if (hint)
+        *hint = (dv_homing_hint_t){0};
+    if (!t || hint_status(&t->home, t->previous_ts > t->home.complete ?
+                          t->previous_ts : t->home.complete))
+        return false;
+    if (hint)
+        *hint = t->home.hint;
+    return true;
+}
+
+void dv_tracker_homing_complete_epoch(dv_tracker_t *t, uint64_t epoch, uint64_t ts)
+{
+    if (!t || t->home.phase != DV_HOME_PHASE_OBSERVING || epoch != t->home.epoch ||
+        ts < t->home.start || ts < t->home.last_wide || ts < t->home.sample_ts)
+        return;
+    t->home.phase = DV_HOME_PHASE_COMPLETE;
+    t->home.complete = ts;
+    reset_tracking(t);
+    reset_display(t);
+}
+
+void dv_tracker_homing_complete(dv_tracker_t *t, uint64_t ts)
+{
+    if (t)
+        dv_tracker_homing_complete_epoch(t, t->home.epoch, ts);
+}
+
+void dv_tracker_patrol_begin(dv_tracker_t *t, uint64_t epoch, uint64_t ts)
+{
+    if (t && t->home.phase == DV_HOME_PHASE_COMPLETE && epoch == t->home.epoch &&
+        ts && ts >= t->home.complete && !t->home.patrol_start) {
+        t->home.patrol_start = ts;
+        if (!t->home.reason)
+            reject_hint(&t->home, DV_HINT_CONSUMED);
+    }
+}
+
+void dv_tracker_patrol_finished(dv_tracker_t *t, uint64_t epoch)
+{
+    if (t && epoch == t->home.epoch && t->home.patrol_start)
+        t->home.stopped = true;
+}
+
+static bool patrol_stopped(const homing_t *h, uint64_t now)
+{
+    return h->stopped || (h->patrol_start && now >= h->patrol_start &&
+                          now - h->patrol_start >= DV_PATROL_TIMEOUT_US);
+}
+
+static bool matched_sample(uint64_t a, uint64_t b)
+{
+    return (a > b ? a-b : b-a) <= DV_ATTITUDE_SKEW_US;
+}
+
+void dv_tracker_boot_recovery_plan(const dv_tracker_t *t, uint64_t now, bool current,
+                                   dv_boot_recovery_plan_t *out)
+{
+    if (!out)
+        return;
+    *out = (dv_boot_recovery_plan_t){.plan = DV_BOOT_PLAN_WAIT_HOME_COMPLETE,
+        .yaw_min_deg = -140, .yaw_max_deg = 140, .pitch_min_deg = 1, .pitch_max_deg = 60};
+    if (!t)
+        return;
+    const homing_t *h = &t->home;
+    out->phase = h->phase;
+    out->home_epoch = h->epoch;
+    out->home_start_ts_us = h->start;
+    out->cam_ready_ts_us = h->ready;
+    out->home_complete_ts_us = h->complete;
+    out->hint_reject_reason = hint_status(h, now);
+    out->hint_valid = out->hint_reject_reason == DV_HINT_OK;
+    if (out->hint_valid)
+        out->hint = h->hint;
+    if (h->phase != DV_HOME_PHASE_COMPLETE || now < h->complete)
+        return;
+    uint64_t elapsed = h->patrol_start && now >= h->patrol_start ? now-h->patrol_start : 0;
+    if (!h->patrol_found && patrol_stopped(h, now)) {
+        out->plan = DV_BOOT_PLAN_STOP;
+        return;
+    }
+    bool ready = current && h->stereo_single && !h->sample_error &&
+                 h->sample_ts >= h->complete && h->sample_ts <= now;
+    for (unsigned j = 0; j < 2; ++j) {
+        uint64_t ts = t->capture_us[j];
+        ready &= now >= ts && now-ts <= t->cfg.max_frame_age_ms*1000 &&
+                 matched_sample(ts, h->sample_ts);
+    }
+    if (ready) {
+        out->plan = DV_BOOT_PLAN_RELOCK_CURRENT;
+    } else if (h->patrol_found) {
+        out->plan = DV_BOOT_PLAN_STOP;
+    } else if (out->hint_valid) {
+        out->plan = DV_BOOT_PLAN_LOOK_AT_HINT;
+        out->saved_sweep = true;
+    } else {
+        out->plan = DV_BOOT_PLAN_BOUNDED_PATROL;
+        out->patrol_round_trips = 1;
+        out->patrol_timeout_us = DV_PATROL_TIMEOUT_US - elapsed;
+    }
+}
+
 dv_tracker_t *dv_tracker_create(const dv_tracker_cfg_t *cfg)
 {
     nir25_calibration_t calibration;
@@ -485,6 +721,7 @@ dv_tracker_t *dv_tracker_create(const dv_tracker_cfg_t *cfg)
     dv_tracker_t *t = calloc(1, sizeof(*t));
     if (!t)
         return NULL;
+    t->wide = wide_camera(&calibration);
     t->cfg = *cfg;
     t->cfg.min_confidence = positive_or(cfg->min_confidence, 0.35);
     t->cfg.max_pair_skew_ms = fmin(positive_or(cfg->max_pair_skew_ms, 25), DV_MAX_GAP_US / 1000.0);
@@ -548,6 +785,104 @@ static bool roi_valid(dv_roi_box_t box)
            isfinite(box.size) && box.size > 0 && isfinite(box.angle_rad);
 }
 
+static bool continuous_roi(dv_roi_box_t a, dv_roi_box_t b)
+{
+    return roi_valid(a) && roi_valid(b) && fmax(a.size, b.size) <= 1.5*fmin(a.size, b.size) &&
+           hypot(a.cx-b.cx, a.cy-b.cy) <= 0.5*fmin(a.size, b.size);
+}
+
+static void observe_wide(dv_tracker_t *t, const dv_view_landmarks_t *v,
+                         uint64_t now, bool ambiguous, bool reversed)
+{
+    homing_t *h = &t->home;
+    uint64_t ts = v->timestamp_us, previous = h->last_wide;
+    if (ts > previous && ts <= now)
+        h->last_wide = ts;
+    if (!h->ready || ts < h->ready)
+        return reject_hint(h, DV_HINT_NO_CAMERA);
+    if (reversed || ts <= previous || ts > now || now-ts > t->cfg.max_frame_age_ms*1000)
+        return reject_hint(h, DV_HINT_STALE_FRAME);
+    if (ambiguous || v->face_evidence == DV_FACE_MESH)
+        return reject_hint(h, DV_HINT_AMBIGUOUS);
+    if (!v->face_ok && v->face_evidence == DV_FACE_NONE) {
+        /* Empty sweep frames break continuity but do not erase an earlier sighting. */
+        h->previous.valid = false;
+        if (!h->hint.home_epoch)
+            h->reason = DV_HINT_NO_FACE;
+        return;
+    }
+    if (!v->face_ok || v->face_evidence != DV_FACE_SINGLE)
+        return reject_hint(h, DV_HINT_NO_FACE);
+    if (h->sample_error)
+        return reject_hint(h, h->sample_error);
+    if (!matched_sample(ts, h->sample_ts) || h->sample_ts > now)
+        return reject_hint(h, DV_HINT_SKEW);
+    const nir25_calibration_t *c = &t->session.calibration;
+    dv_roi_box_t box = v->next_roi_hint;
+    vec3 ray;
+    if (!roi_valid(box) || (uint32_t)v->image_w != (t->wide ? c->w1 : c->w0) ||
+        (uint32_t)v->image_h != (t->wide ? c->h1 : c->h0) ||
+        box.cx < 0 || box.cy < 0 || box.cx >= v->image_w || box.cy >= v->image_h ||
+        !camera_ray(c, t->wide, box.cx, box.cy, &ray))
+        return reject_hint(h, DV_HINT_DISCONTINUOUS);
+    /* Camera axes right/down/forward. Rotate about local right before base yaw. */
+    double p = h->pitch * DV_PI/180;
+    double forward = cos(p)*ray.z + sin(p)*ray.y;
+    double up = sin(p)*ray.z - cos(p)*ray.y;
+    double yaw = h->yaw + atan2(ray.x, forward)*180/DV_PI;
+    double pitch = atan2(up, hypot(ray.x, forward))*180/DV_PI;
+    if (!(yaw >= -140 && yaw <= 140 && pitch >= 1 && pitch <= 60))
+        return reject_hint(h, DV_HINT_LIMIT);
+    if (ts-previous > t->cfg.max_frame_age_ms*1000 || !continuous_roi(h->previous, box)) {
+        reject_hint(h, DV_HINT_DISCONTINUOUS);
+    } else {
+        h->reason = DV_HINT_OK;
+        h->hint = (dv_homing_hint_t){ts, h->sample_ts, yaw, pitch, h->epoch,
+                                     DV_HOME_HINT_TTL_US, yaw, pitch};
+    }
+    h->previous = box;
+}
+
+static bool recent_search(uint64_t ts, uint64_t now)
+{
+    return ts && now >= ts && now - ts < DV_SEARCH_TTL_US;
+}
+
+/* Search-only optical depth. No inferred point enters the stereo observations. */
+static void loss_hints(dv_tracker_t *t, const dv_view_landmarks_t *views[2])
+{
+    const search_seed_t *s = &t->seed;
+    t->search_ts = s->ts;
+    if (!views[0]->face_ok && !views[1]->face_ok) {
+        memcpy(t->search, s->roi, sizeof(t->search));
+        return;
+    }
+    if (t->wide < 0 || !views[t->wide]->face_ok)
+        return;
+    unsigned w = (unsigned)t->wide, tele = 1-w;
+    const dv_view_landmarks_t *v = views[w];
+    const nir25_calibration_t *c = &t->session.calibration;
+    double u = v->pts25_uv[0][0], y = v->pts25_uv[0][1], before[2], after[2];
+    vec3 ray, translation = vec(c->T_mm);
+    double z = w ? add(transform(c->R, s->eye_cam0), translation).z : s->eye_cam0.z;
+    if (!(z > 0 && u >= 0 && u < v->image_w && y >= 0 && y < v->image_h &&
+          v->pts25_conf[0] >= t->cfg.min_confidence && v->pts25_glare[0] > 0) ||
+        !camera_ray(c, w, u, y, &ray))
+        return;
+    vec3 p = mul(ray, z);
+    if (w)
+        p = transform_transpose(c->R, sub(p, translation));
+    if (!nir25_project(c, tele, s->eye_cam0, before) || !nir25_project(c, tele, p, after))
+        return;
+    dv_roi_box_t box = s->roi[tele];
+    box.cx += (float)(after[0] - before[0]);
+    box.cy += (float)(after[1] - before[1]);
+    int width = views[tele]->image_w, height = views[tele]->image_h;
+    if (roi_valid(box) && after[0] >= 0 && after[0] < width && after[1] >= 0 &&
+        after[1] < height && box.cx >= 0 && box.cx < width && box.cy >= 0 && box.cy < height)
+        t->search[tele] = box;
+}
+
 static void update_hint(view_hint_t *h, const dv_view_landmarks_t *view, uint64_t now)
 {
     const dv_roi_box_t box = view->next_roi_hint;
@@ -608,6 +943,21 @@ void dv_tracker_next_hints(const dv_tracker_t *t, uint64_t now,
                            dv_roi_box_t *cam0_hint, bool *cam0_force_det,
                            dv_roi_box_t *cam1_hint, bool *cam1_force_det)
 {
+    if (t->recovering) {
+        bool recent = recent_search(t->search_ts, now);
+        dv_roi_box_t h0 = recent ? t->search[0] : (dv_roi_box_t){0};
+        dv_roi_box_t h1 = recent ? t->search[1] : (dv_roi_box_t){0};
+        bool fast_confirm = (t->good_frames >= 1u) && roi_valid(h0) && roi_valid(h1);
+        if (cam0_hint)
+            *cam0_hint = h0;
+        if (cam1_hint)
+            *cam1_hint = h1;
+        if (cam0_force_det)
+            *cam0_force_det = !fast_confirm;
+        if (cam1_force_det)
+            *cam1_force_det = !fast_confirm;
+        return;
+    }
     next_hint(t, &t->hints[0], now, cam0_hint, cam0_force_det);
     next_hint(t, &t->hints[1], now, cam1_hint, cam1_force_det);
 }
@@ -986,7 +1336,8 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
     out->seq = ++t->seq;
     out->timestamp_us = now;
     out->sync_delta_ms = sync_delta_ms;
-    bool stale = t->previous_ts && (now <= t->previous_ts || now - t->previous_ts > DV_MAX_GAP_US);
+    bool reversed = t->previous_ts && now <= t->previous_ts;
+    bool stale = reversed || (t->previous_ts && now - t->previous_ts > DV_MAX_GAP_US);
     if (stale) {
         reset_tracking(t);
         reset_display(t);
@@ -1058,6 +1409,34 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
     memcpy(out->cam0_obs_conf, out->cam0_conf, sizeof(out->cam0_obs_conf));
     memcpy(out->cam1_obs_uv, out->cam1_uv, sizeof(out->cam1_obs_uv));
     memcpy(out->cam1_obs_conf, out->cam1_conf, sizeof(out->cam1_obs_conf));
+    const dv_view_landmarks_t *views[2] = {cam0, cam1};
+    bool faces = live[0] && live[1];
+    bool blocked = (t->home.phase == DV_HOME_PHASE_OBSERVING) ||
+                   (t->home.phase == DV_HOME_PHASE_COMPLETE &&
+                    !t->home.patrol_found && patrol_stopped(&t->home, now));
+    bool advancing = !reversed;
+    bool ambiguous = false;
+    uint64_t oldest = cam0->timestamp_us < cam1->timestamp_us ? cam0->timestamp_us : cam1->timestamp_us;
+    for (unsigned j = 0; j < 2; ++j) {
+        const dv_view_landmarks_t *v = views[j];
+        uint64_t capture = v->timestamp_us;
+        if (capture <= t->capture_us[j])
+            advancing = false;
+        else if (capture <= now)
+            t->capture_us[j] = capture;
+        ambiguous |= v->face_evidence == DV_FACE_MULTIPLE;
+        blocked |= capture < t->home.complete ||
+                   (v->face_ok && v->face_evidence == DV_FACE_NONE) ||
+                   (t->recovering && t->good_frames == 0u && v->face_evidence == DV_FACE_MESH);
+        if (t->recovering && faces)
+            blocked |= !roi_valid(v->next_roi_hint) ||
+                       (t->good_frames && !continuous_roi(t->search[j], v->next_roi_hint));
+    }
+    blocked |= ambiguous;
+    if (blocked) {
+        memset(in.cam0.points, 0, sizeof(in.cam0.points));
+        memset(in.cam1.points, 0, sizeof(in.cam1.points));
+    }
     nir25_gate_input_t *g = &in.gate;
     g->eval_timestamp_us = now;
     g->max_pair_skew_us = (uint64_t)(t->cfg.max_pair_skew_ms*1000);
@@ -1086,10 +1465,64 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
                      in.cam1.height_px != t->session.calibration.h1;
     double ts = now*1e-6;
     bool bad_time = (r->safety.cutoff_reasons & NIR25_CUTOFF_INVALID_TIMESTAMP) != 0;
-    bool faces = cam0->face_ok && cam1->face_ok;
-    tracking_state(t, r, faces, bad_geometry, bad_time, ts);
+    if (!advancing) {
+        bad_time = true;
+        r->safety.cutoff_laser = true;
+        r->safety.cutoff_reasons |= NIR25_CUTOFF_INVALID_TIMESTAMP;
+    }
+    if (t->home.phase == DV_HOME_PHASE_OBSERVING && t->wide >= 0) {
+        observe_wide(t, views[t->wide], now, ambiguous, reversed);
+        /* Never reuse one encoder sample to establish a two-frame streak. */
+        t->home.sample_error = DV_HINT_UNSYNCED;
+    }
+    t->home.stereo_single = !blocked && !bad_time && !bad_geometry && faces &&
+        cam0->face_evidence == DV_FACE_SINGLE && cam1->face_evidence == DV_FACE_SINGLE &&
+        now >= oldest && now-oldest <= g->max_frame_age_us &&
+        cam0->timestamp_us <= now && cam1->timestamp_us <= now &&
+        cam0->timestamp_us-oldest <= g->max_pair_skew_us &&
+        cam1->timestamp_us-oldest <= g->max_pair_skew_us;
+    if (blocked) {
+        reset_tracking(t);
+        r->safety.cutoff_laser = true;
+        r->safety.cutoff_reasons |= NIR25_CUTOFF_INVALID_INPUT;
+    } else {
+        search_seed_t previous = t->seed;
+        tracking_state(t, r, faces, bad_geometry, bad_time, ts);
+        memset(t->search, 0, sizeof(t->search));
+        if (!faces) {
+            t->recovering = true;
+            if (!bad_geometry && !bad_time && recent_search(previous.ts, now)) {
+                t->seed = previous; /* first loss resets the ordinary tracking filters */
+                loss_hints(t, views);
+            } else {
+                t->seed = (search_seed_t){0};
+            }
+        } else if (t->good_frames) {
+            if (t->track_state == DV_STATE_ACQUIRING && t->recovering) {
+                /* Fresh bilateral candidates guide the next full scan. Keeping
+                 * cam1 valid also avoids the optional follow crop override. */
+                t->search_ts = oldest;
+                for (unsigned j = 0; j < 2; ++j)
+                    t->search[j] = views[j]->next_roi_hint;
+            } else if (t->track_state == DV_STATE_LOCKED) {
+                t->recovering = false;
+                /* A successful patrol hands off to ordinary tracking permanently. */
+                if (t->home.patrol_start)
+                    t->home.patrol_found = true;
+                t->seed = (search_seed_t){.ts = oldest,
+                    .roi = {cam0->next_roi_hint, cam1->next_roi_hint},
+                    .eye_cam0 = vec(r->points[0].xyz_cam0_mm)};
+            }
+        } else if (t->track_state == DV_STATE_SOFT_3D) {
+            /* Real human faces using the generic skull template legitimately track
+             * in SOFT_3D (reproj_rmse > 4 px, laser stays cut off). Clear recovering
+             * so ROI-skip (30 fps / ~48 ms age) resumes instead of stalling at 23 fps. */
+            t->recovering = false;
+        }
+    }
+    faces = faces && !blocked;
     bool geometry_ok = faces && !bad_geometry && t->track_state != DV_STATE_JUMP_REJECT;
-    if (!bad_geometry && t->track_state != DV_STATE_JUMP_REJECT) {
+    if (!blocked && !bad_geometry && t->track_state != DV_STATE_JUMP_REJECT) {
         update_hint(&t->hints[0], cam0, now);
         update_hint(&t->hints[1], cam1, now);
         if (geometry_ok)
@@ -1128,7 +1561,6 @@ void dv_tracker_step(dv_tracker_t *t, const dv_view_landmarks_t *cam0,
             out->cam1_src[i] = t->last_disp_conf[1][i] > 0 ?
                                DV_DISPLAY_HELD : DV_DISPLAY_MISSING;
     }
-    uint64_t oldest = cam0->timestamp_us < cam1->timestamp_us ? cam0->timestamp_us : cam1->timestamp_us;
     double age = now >= oldest ? (now - oldest)*1e-6 : 0;
     out->gimbal_flags = gimbal_update(t, r, ts, age, g->head_speed_mm_s) ?
                         GB01_FLAG_LASER_ENABLE : GB01_FLAG_HOLD;

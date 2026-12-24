@@ -54,8 +54,8 @@ class FollowConfig:
     deadband_enter_deg: float = 0.25
     deadband_exit_deg: float = 0.45
     max_step_deg: float = 10.0
-    yaw_min_deg: float = -80.0
-    yaw_max_deg: float = 80.0
+    yaw_min_deg: float = -140.0
+    yaw_max_deg: float = 140.0
     pitch_min_deg: float = 1.0
     pitch_max_deg: float = 60.0
     min_valid_z_mm: float = 200.0

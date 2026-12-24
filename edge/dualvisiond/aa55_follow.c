@@ -109,7 +109,7 @@ static bool dark_ready(const aa55_link *l, uint64_t now) {
     const dv_aa55_telemetry_t *t=&l->tele;
     return l->options.web_dark && !l->quit && !t->dark_fault && l->dark_samples>=10 &&
            t->link_ok && now-l->status_ts<=70000 && t->current_valid &&
-           !t->act_red_ma && !t->act_ir_ma && fabs(t->act_yaw_deg)<=80 &&
+           !t->act_red_ma && !t->act_ir_ma && fabs(t->act_yaw_deg)<=140 &&
            t->act_pitch_deg>=1 && t->act_pitch_deg<=60 &&
            l->vision.ts && now-l->vision.ts<=180000 && !l->assisted;
 }
@@ -254,9 +254,14 @@ static uint16_t get16(const uint8_t *p) {
     return (uint16_t)(p[0] | (p[1]<<8));
 }
 
+static uint32_t get32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 /* Automatic follow on the updated STM32. Feedback includes travel beyond command limits. */
-#define FOLLOW_YAW_DEG 80.0
-#define FEEDBACK_YAW_DEG 90.0
+#define FOLLOW_YAW_DEG 140.0
+#define FEEDBACK_YAW_DEG 150.0
 static double follow_yaw(double y) {
     return y > FOLLOW_YAW_DEG ? FOLLOW_YAW_DEG :
            y < -FOLLOW_YAW_DEG ? -FOLLOW_YAW_DEG : y;
@@ -356,8 +361,8 @@ void aa55_set_manual(aa55_link *l, const aa55_manual_cmd_t *cmd) {
         aa55_manual_cmd_t m = *cmd;
         if (!isfinite(m.yaw_deg)) m.yaw_deg = 0.0;
         if (!isfinite(m.pitch_deg)) m.pitch_deg = 0.0;
-        if (m.yaw_deg < -80.0) m.yaw_deg = -80.0;
-        if (m.yaw_deg > 80.0) m.yaw_deg = 80.0;
+        if (m.yaw_deg < -140.0) m.yaw_deg = -140.0;
+        if (m.yaw_deg > 140.0) m.yaw_deg = 140.0;
         if (m.pitch_deg < 1.0) m.pitch_deg = 1.0;
         if (m.pitch_deg > 60.0) m.pitch_deg = 60.0;
         if (m.red_ma < 0) m.red_ma = 0;
@@ -463,7 +468,7 @@ static int receive(aa55_link *l,sample *out) {
     pthread_mutex_lock(&l->mu);
     dv_aa55_telemetry_t *t=&l->tele;
     while(l->used>=4) {
-        bool status=buf[2]==129 && (buf[3]==4 || buf[3]==8);
+        bool status=buf[2]==129 && (buf[3]==4 || buf[3]==8 || buf[3]==16);
         bool battery=buf[2]==130 && buf[3]==4;
         size_t len=5u+buf[3],skip=1;
         if(buf[0]==170 && buf[1]==85 && (status||battery)) {
@@ -480,13 +485,30 @@ static int receive(aa55_link *l,sample *out) {
                     t->batt_valid=buf[6]<=100;
                     l->batt_ts=mono();
                 } else if (out && !l->queued && !result) {
+                    const uint8_t plen = buf[3];
                     double y=angle(buf+4),p=angle(buf+6);
                     t->rx_status_frames++;
                     t->act_yaw_deg=y;
                     t->act_pitch_deg=p;
-                    t->current_valid=buf[3]==8;
-                    t->act_red_ma=t->current_valid ? get16(buf+8) : 0;
+                    t->current_valid=(plen==8 || plen==16);
+                    /* v1.3 (LEN=16) deleted RED channel and uses payload[5] (buf[9]) for legacy flags. */
+                    t->act_red_ma=(plen==8) ? get16(buf+8) : 0;
                     t->act_ir_ma=t->current_valid ? get16(buf+10) : 0;
+                    if (plen == 16) {
+                        t->v13_homing_valid = true;
+                        t->homing_state = buf[12];
+                        t->status_flags = buf[13];
+                        t->frame_ref_established = (buf[13] & 0x04u) != 0u;
+                        t->home_epoch = buf[14];
+                        t->encoder_sample_ts_ms = get32(buf + 16);
+                    } else {
+                        t->v13_homing_valid = false;
+                        t->homing_state = 0u;
+                        t->status_flags = (plen == 8) ? buf[9] : 0u;
+                        t->frame_ref_established = false;
+                        t->home_epoch = 0u;
+                        t->encoder_sample_ts_ms = 0u;
+                    }
                     if(l->options.web_dark) {
                         if(t->act_red_ma || t->act_ir_ma) t->dark_fault=true;
                         if(!t->current_valid || t->dark_fault || fabs(y)>80 || p<1 || p>42)
@@ -495,7 +517,7 @@ static int receive(aa55_link *l,sample *out) {
                     }
                     bool manual_ok = l->manual.active && mono() < l->manual_expire_us;
                     double y_lim = FEEDBACK_YAW_DEG;
-                    double p_lim = 65.0;
+                    double p_lim = 70.0;
                     (void)manual_ok;
                     if (fabs(y) > y_lim || fabs(p) > p_lim) result = -1;
                     else {
@@ -510,8 +532,8 @@ static int receive(aa55_link *l,sample *out) {
                         if (l->options.voa_telemetry_history) {
                             l->rx_ring[l->rx_ring_head] = (dv_aa55_rx_sample_t){
                                 .rx_ts_us = out->ts,
-                                .has_encoder_sample_ts = false,
-                                .encoder_sample_ts_us = 0u,
+                                .has_encoder_sample_ts = (plen == 16),
+                                .encoder_sample_ts_us = (plen == 16) ? ((uint64_t)t->encoder_sample_ts_ms * 1000u) : 0u,
                                 .rx_seq = t->rx_status_frames,
                                 .act_yaw_deg = y,
                                 .act_pitch_deg = p,

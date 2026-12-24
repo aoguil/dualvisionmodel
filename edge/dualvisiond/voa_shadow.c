@@ -671,8 +671,8 @@ void dv_voa_mac_baseline_cfg_default(dv_voa_mac_baseline_cfg_t *cfg) {
     cfg->deadband_enter_deg = 0.25;
     cfg->deadband_exit_deg = 0.45;
     cfg->max_step_deg = 10.0;
-    cfg->yaw_min_deg = -80.0;
-    cfg->yaw_max_deg = 80.0;
+    cfg->yaw_min_deg = -140.0;
+    cfg->yaw_max_deg = 140.0;
     cfg->pitch_min_deg = 1.0;
     cfg->pitch_max_deg = 60.0;
     cfg->min_valid_z_mm = 200.0;

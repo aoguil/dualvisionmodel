@@ -792,38 +792,66 @@ static int detect_full(detector_t *ctx, const image_t *im, const dv_roi_box_t *h
     timing->det_ms += now_ms() - ready;
     if (rc != 0 || count < 0)
         return -1;
-    if (!count)
+    if (count == 0) {
+        out->face_evidence = DV_FACE_NONE;
         return 0;
+    }
     int chosen = -1;
+    bool ambiguous = false;
     if (stabilize) {
-        /* Stick with the face nearest the tracker hint. The highest-score box
-         * in the wide view can belong to a background person, so a lock must
-         * never follow score alone. No hint match means fail closed: the
-         * tracker drops the stale hint and reacquires on a later frame. */
+        /* Stick with the face nearest the tracker hint. A uniquely matched face
+         * inside the hint gate is unambiguous even if a distant background object
+         * or person appears elsewhere in the wide 4K view; >=2 faces inside the
+         * hint gate is genuinely ambiguous. */
         double limit = 1.2 * (double)hint->size;
         double best = INFINITY;
+        int hint_matches = 0;
         for (int i = 0; i < count; ++i) {
             double cx = ((double)faces[i].x1 + faces[i].x2) * 0.5;
             double cy = ((double)faces[i].y1 + faces[i].y2) * 0.5;
             double distance = hypot(cx - hint->cx, cy - hint->cy);
-            if (distance <= limit && distance < best) {
-                best = distance;
-                chosen = i;
+            if (distance <= limit) {
+                ++hint_matches;
+                if (distance < best) {
+                    best = distance;
+                    chosen = i;
+                }
             }
         }
+        ambiguous = (hint_matches >= 2) || (hint_matches == 0 && count > 1);
     } else {
-        /* Acquisition fallback: largest foreground face by area * score. */
-        double best = -1;
+        /* Unguided acquisition/recovery: find the largest foreground candidate,
+         * and flag DV_FACE_MULTIPLE only when >=2 competing foreground faces
+         * (high confidence and comparable area) are present so weak/tiny 4K
+         * background false positives do not freeze single-person tracking. */
+        double best = -1.0;
+        double best_area = 0.0;
         for (int i = 0; i < count; ++i) {
             double w = (double)faces[i].x2 - faces[i].x1;
             double h = (double)faces[i].y2 - faces[i].y1;
-            double weight = w > 0 && h > 0 ? w * h * faces[i].score : 0;
+            double area = (w > 0.0 && h > 0.0) ? (w * h) : 0.0;
+            double weight = area * (double)faces[i].score;
+            if (area > best_area)
+                best_area = area;
             if (weight > best) {
                 best = weight;
                 chosen = i;
             }
         }
+        float compete_thresh = fmaxf(ctx->cfg.det_score_thresh, 0.55f);
+        int competing = 0;
+        for (int i = 0; i < count; ++i) {
+            double w = (double)faces[i].x2 - faces[i].x1;
+            double h = (double)faces[i].y2 - faces[i].y1;
+            double area = (w > 0.0 && h > 0.0) ? (w * h) : 0.0;
+            if (faces[i].score >= compete_thresh && best_area > 0.0 &&
+                area >= 0.20 * best_area) {
+                ++competing;
+            }
+        }
+        ambiguous = (competing >= 2);
     }
+    out->face_evidence = ambiguous ? DV_FACE_MULTIPLE : DV_FACE_SINGLE;
     if (chosen < 0)
         return 0;
     const dv_face_box_t *face = &faces[chosen];
@@ -854,6 +882,8 @@ static int detect(detector_t *ctx, const image_t *im, const dv_roi_box_t *hint, 
     int rc = MESH_LOST;
     if (!force && valid_roi(&roi))
         rc = detect_mesh(ctx, im, &roi, -1, true, out, &elapsed);
+    if (rc == 0 && out->face_ok)
+        out->face_evidence = DV_FACE_MESH;
     if (rc == MESH_LOST)
         rc = detect_full(ctx, im, &roi, out, &elapsed);
     elapsed.total_ms = now_ms() - start;

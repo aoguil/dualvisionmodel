@@ -86,7 +86,7 @@ static void distortion(const double d[5], double x, double y, double *rad,
     *dy = d[2]*(r2 + 2*y*y) + 2*d[3]*x*y;
 }
 
-static bool undistort(const double k[9], const double d[5],
+bool nir25_undistort(const double k[9], const double d[5],
                       const nir25_observation_2d_t *o, vec3 *ray)
 {
     double yd = (o->v_px - k[5])/k[4];
@@ -229,7 +229,7 @@ bool nir25_triangulate(const nir25_session_t *s, const nir25_frame_input_t *in,
         if (w < in->gate.min_confidence ||
             o->u_px < 0 || o->u_px >= views[j]->width_px ||
             o->v_px < 0 || o->v_px >= views[j]->height_px ||
-            !undistort(k[j], d[j], o, &rays[j]))
+            !nir25_undistort(k[j], d[j], o, &rays[j]))
             return false;
         weights[j] = sqrt(w);
     }

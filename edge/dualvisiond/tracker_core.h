@@ -75,6 +75,65 @@ void dv_tracker_set_target(dv_tracker_t *t, uint8_t target_id);
 bool dv_tracker_load_skull_json(dv_tracker_t *t, const char *json_path, const char *profile_name);
 void dv_tracker_clear_personal_skull(dv_tracker_t *t);
 
+/* Serialized with step(). All times are monotonic microseconds. Completion
+ * must be explicit. The matched attitude is advisory, never an actuator command. */
+enum dv_home_phase { DV_HOME_PHASE_NONE, DV_HOME_PHASE_OBSERVING, DV_HOME_PHASE_COMPLETE };
+enum dv_attitude_ts_source {
+    DV_ATT_TS_NONE = 0, DV_ATT_TS_UART_RX_ONLY = 1, DV_ATT_TS_ENCODER_SYNCED = 2
+};
+enum dv_hint_reject_reason {
+    DV_HINT_OK, DV_HINT_NO_CAMERA, DV_HINT_NO_FACE, DV_HINT_AMBIGUOUS,
+    DV_HINT_STALE_FRAME, DV_HINT_DISCONTINUOUS, DV_HINT_UNSYNCED,
+    DV_HINT_NO_REFERENCE, DV_HINT_BAD_ATTITUDE, DV_HINT_SKEW, DV_HINT_LIMIT,
+    DV_HINT_EXPIRED, DV_HINT_CONSUMED, DV_HINT_WRONG_EPOCH
+};
+enum dv_boot_plan {
+    DV_BOOT_PLAN_WAIT_HOME_COMPLETE, DV_BOOT_PLAN_RELOCK_CURRENT,
+    DV_BOOT_PLAN_LOOK_AT_HINT, DV_BOOT_PLAN_BOUNDED_PATROL, DV_BOOT_PLAN_STOP
+};
+#define DV_HOME_HINT_TTL_US UINT64_C(5000000)
+#define DV_PATROL_TIMEOUT_US UINT64_C(10000000)
+
+typedef struct dv_homing_hint {
+    uint64_t camera_ts_us, attitude_ts_us;
+    double yaw_deg, pitch_deg; /* legacy aliases of base coordinates */
+    uint64_t home_epoch, hint_ttl_us;
+    double base_yaw_deg, base_pitch_deg;
+} dv_homing_hint_t;
+
+typedef struct dv_boot_recovery_plan {
+    enum dv_boot_plan plan;
+    enum dv_home_phase phase;
+    enum dv_hint_reject_reason hint_reject_reason;
+    bool hint_valid, saved_sweep;
+    unsigned patrol_round_trips;
+    uint64_t home_epoch, home_start_ts_us, cam_ready_ts_us, home_complete_ts_us;
+    uint64_t patrol_timeout_us;
+    double yaw_min_deg, yaw_max_deg, pitch_min_deg, pitch_max_deg;
+    dv_homing_hint_t hint;
+} dv_boot_recovery_plan_t;
+
+/* Start returns the session token. Report first wide capture before its step.
+ * Supply the matched sample before each step. Angles describe the wide optical
+ * axis in fixed base coordinates (positive right/up, zero roll). */
+uint64_t dv_tracker_homing_start(dv_tracker_t *t, uint64_t start_ts_us);
+void dv_tracker_homing_camera_ready(dv_tracker_t *t, uint64_t epoch, uint64_t ts_us);
+void dv_tracker_homing_observe_attitude_ex(dv_tracker_t *t, uint64_t epoch, uint64_t ts_us,
+    enum dv_attitude_ts_source source, bool frame_ref_established,
+    double yaw_deg, double pitch_deg, bool valid);
+void dv_tracker_homing_complete_epoch(dv_tracker_t *t, uint64_t epoch, uint64_t ts_us);
+/* A miss at the hint and a no-hint search both explicitly begin the single
+ * patrol. Report its end after one round trip. Inspection never starts motion. */
+void dv_tracker_patrol_begin(dv_tracker_t *t, uint64_t epoch, uint64_t ts_us);
+void dv_tracker_patrol_finished(dv_tracker_t *t, uint64_t epoch);
+void dv_tracker_boot_recovery_plan(const dv_tracker_t *t, uint64_t now_us,
+                                   bool current_view_has_target, dv_boot_recovery_plan_t *out);
+void dv_tracker_homing_observe_attitude(dv_tracker_t *t, uint64_t attitude_ts_us,
+                                        double yaw_deg, double pitch_deg, bool attitude_valid);
+void dv_tracker_homing_complete(dv_tracker_t *t, uint64_t home_complete_ts_us);
+bool dv_tracker_get_homing_hint(const dv_tracker_t *t, dv_homing_hint_t *hint);
+int dv_tracker_wide_camera(const dv_tracker_t *t); /* -1 when inconclusive */
+
 /* Returns current ROI hints & whether full detector should run on cam0/cam1 this frame */
 void dv_tracker_next_hints(const dv_tracker_t *t,
                            uint64_t now_us,

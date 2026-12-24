@@ -894,11 +894,19 @@ static void dv_format_vspot_state_json(const dv_status_snapshot_t *s,
     }
 
     dv_sb_append_fmt(sb,
-        ",\"aa55\":{\"link_ok\":%s,\"act_yaw_deg\":%.2f,\"act_pitch_deg\":%.2f,\"status_ts_us\":%" PRIu64 "}",
+        ",\"aa55\":{\"link_ok\":%s,\"act_yaw_deg\":%.2f,\"act_pitch_deg\":%.2f,\"status_ts_us\":%" PRIu64
+        ",\"v13_homing_valid\":%s,\"homing_state\":%u,\"status_flags\":%u"
+        ",\"frame_ref_established\":%s,\"home_epoch\":%u,\"encoder_sample_ts_ms\":%" PRIu32 "}",
         dv_bool_str(s->aa55.link_ok),
         isfinite(s->aa55.act_yaw_deg) ? s->aa55.act_yaw_deg : 0.0,
         isfinite(s->aa55.act_pitch_deg) ? s->aa55.act_pitch_deg : 0.0,
-        s->aa55.status_ts_us);
+        s->aa55.status_ts_us,
+        dv_bool_str(s->aa55.v13_homing_valid),
+        (unsigned)s->aa55.homing_state,
+        (unsigned)s->aa55.status_flags,
+        dv_bool_str(s->aa55.frame_ref_established),
+        (unsigned)s->aa55.home_epoch,
+        s->aa55.encoder_sample_ts_ms);
 
     dv_sb_append_fmt(sb, ",\"virtual_spot\":{\"ok\":%s,\"status\":", dv_bool_str(ev->ok));
     dv_sb_append_json_str(sb, ev->status[0] ? ev->status : "NO_SURFACE");
@@ -1150,14 +1158,18 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
         "\"act_yaw_deg\":%.1f,\"act_pitch_deg\":%.1f,\"cmd_red_ma\":%u,\"cmd_ir_ma\":%u,"
         "\"act_red_ma\":%u,\"act_ir_ma\":%u,\"current_valid\":%s,\"batt_valid\":%s,\"vbatt_mv\":%u,\"soc_pct\":%u,"
         "\"status_ts_us\":%" PRIu64 ",\"tx_frames\":%" PRIu32 ",\"rx_status_frames\":%" PRIu32 ",\"rx_batt_frames\":%" PRIu32
-        ",\"rx_crc_errors\":%" PRIu32 ",\"tx_timeouts\":%" PRIu32 ",\"safety_mask\":%" PRIu32 "}",
+        ",\"rx_crc_errors\":%" PRIu32 ",\"tx_timeouts\":%" PRIu32 ",\"safety_mask\":%" PRIu32
+        ",\"v13_homing_valid\":%s,\"homing_state\":%u,\"status_flags\":%u"
+        ",\"frame_ref_established\":%s,\"home_epoch\":%u,\"encoder_sample_ts_ms\":%" PRIu32 "}",
         dv_bool_str(u->enabled), dv_bool_str(u->link_ok), dv_bool_str(u->armed),
         dv_bool_str(u->motor_on), dv_bool_str(u->web_dark), dv_bool_str(u->dark_ready),
         dv_bool_str(u->dark_fault), u->control_epoch, dv_bool_str(u->v12_ima_mode), u->last_ctl,
         u->cmd_yaw_deg, u->cmd_pitch_deg, u->act_yaw_deg, u->act_pitch_deg,
         u->cmd_red_ma, u->cmd_ir_ma, u->act_red_ma, u->act_ir_ma, dv_bool_str(u->current_valid), dv_bool_str(u->batt_valid),
         u->vbatt_mv, u->soc_pct, u->status_ts_us, u->tx_frames, u->rx_status_frames, u->rx_batt_frames,
-        u->rx_crc_errors, u->tx_timeouts, u->safety_mask);
+        u->rx_crc_errors, u->tx_timeouts, u->safety_mask,
+        dv_bool_str(u->v13_homing_valid), (unsigned)u->homing_state, (unsigned)u->status_flags,
+        dv_bool_str(u->frame_ref_established), (unsigned)u->home_epoch, u->encoder_sample_ts_ms);
 
     dv_sb_append_fmt(sb, ",\"profile\":{\"active\":%s,\"name\":",
                      dv_bool_str(s->personal_template_active));

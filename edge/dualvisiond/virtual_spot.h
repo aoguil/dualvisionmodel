@@ -142,6 +142,25 @@ typedef struct dv_vspot_follower {
     bool has_prev_cmd;
     double prev_cmd_yaw_deg;
     double prev_cmd_pitch_deg;
+    uint64_t lost_since_us;
+    uint64_t last_triangulated_us;
+    uint64_t patrol_start_us;
+    uint64_t patrol_last_us;
+    uint64_t patrol_catch_until_us;
+    double patrol_yaw_deg;
+    double patrol_pitch_deg;
+    double patrol_target_pitch_deg;
+    double patrol_accum_yaw_deg;
+    int patrol_turns;
+    int patrol_dir;
+    bool has_exit_hint;
+    uint64_t last_seen_us;
+    double last_world_yaw_deg;
+    double last_world_pitch_deg;
+    double exit_vel_yaw_dps;
+    double exit_vel_pitch_dps;
+    double last_err_yaw_deg;
+    double last_err_pitch_deg;
     dv_vspot_follow_status_t status;
     dv_vspot_pitch_diag_t *pitch_diag; /* Opt-in, default NULL (disabled) */
 } dv_vspot_follower_t;
