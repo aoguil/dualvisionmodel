@@ -58,6 +58,7 @@ typedef struct dv_v4l2_dev {
 struct dv_stereo_cam {
     dv_v4l2_dev_t cam0;
     dv_v4l2_dev_t cam1;
+    dv_cam_cfg_t cam_cfg[2];
     double max_sync_ms;
     uint64_t pair_seq;
     dv_stereo_stats_t stats;
@@ -667,6 +668,8 @@ dv_stereo_cam_t *dv_stereo_open(const dv_cam_cfg_t *cam0_cfg,
         dv_stereo_close(cam);
         return NULL;
     }
+    if (cam0_cfg) cam->cam_cfg[0] = *cam0_cfg;
+    if (cam1_cfg) cam->cam_cfg[1] = *cam1_cfg;
     return cam;
 }
 
@@ -790,6 +793,42 @@ void dv_stereo_get_stats(const dv_stereo_cam_t *cam, dv_stereo_stats_t *out_stat
     *out_stats = cam->stats;
 }
 
+bool dv_stereo_set_exposure(dv_stereo_cam_t *cam, int cam_idx, int exposure, int gain,
+                            int *out_exp, int *out_gain) {
+    if (!cam || (cam_idx != 0 && cam_idx != 1)) {
+        return false;
+    }
+    dv_cam_cfg_t *cfg = &cam->cam_cfg[cam_idx];
+    if (cfg->subdev[0] == '\0') {
+        return false;
+    }
+    int sfd = open(cfg->subdev, O_RDWR);
+    if (sfd < 0) {
+        fprintf(stderr, "[v4l2_stereo] warn: open subdev(%s) failed: %s\n",
+                cfg->subdev, strerror(errno));
+        return false;
+    }
+    if (exposure > 0) {
+        int clamped_exp = exposure;
+        if (clamped_exp < 4) clamped_exp = 4;
+        if (clamped_exp > 4000) clamped_exp = 4000;
+        dv_apply_one_subdev_ctrl(sfd, V4L2_CID_EXPOSURE, (int32_t)clamped_exp,
+                                 "exposure", cfg->subdev);
+        cfg->exposure = clamped_exp;
+    }
+    if (gain >= 0) {
+        int clamped_gain = gain;
+        if (clamped_gain > 4096) clamped_gain = 4096;
+        dv_apply_one_subdev_ctrl(sfd, V4L2_CID_ANALOGUE_GAIN, (int32_t)clamped_gain,
+                                 "analogue_gain", cfg->subdev);
+        cfg->gain = clamped_gain;
+    }
+    close(sfd);
+    if (out_exp) *out_exp = cfg->exposure;
+    if (out_gain) *out_gain = cfg->gain;
+    return true;
+}
+
 void dv_stereo_close(dv_stereo_cam_t *cam) {
     if (!cam) {
         return;
@@ -837,6 +876,15 @@ void dv_stereo_get_stats(const dv_stereo_cam_t *cam, dv_stereo_stats_t *out_stat
         return;
     }
     *out_stats = cam->stats;
+}
+
+bool dv_stereo_set_exposure(dv_stereo_cam_t *cam, int cam_idx, int exposure, int gain,
+                            int *out_exp, int *out_gain) {
+    (void)cam;
+    (void)cam_idx;
+    if (out_exp) *out_exp = exposure;
+    if (out_gain) *out_gain = gain;
+    return false;
 }
 
 void dv_stereo_close(dv_stereo_cam_t *cam) {

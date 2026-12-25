@@ -89,6 +89,15 @@ static void dv_on_http_aa55_light(const dv_aa55_light_req_t *req, void *user_ctx
     aa55_set_light_manual(follow, &cmd);
 }
 
+static bool dv_on_http_cam_exposure(int cam_idx, int exposure, int gain,
+                                    int *out_exp, int *out_gain, void *user_ctx) {
+    dv_stereo_cam_t *cam = (dv_stereo_cam_t *)user_ctx;
+    if (!cam) {
+        return false;
+    }
+    return dv_stereo_set_exposure(cam, cam_idx, exposure, gain, out_exp, out_gain);
+}
+
 typedef struct dv_vspot_cb_ctx {
     dv_vspot_follower_t *follower;
     aa55_link *aa;
@@ -1072,8 +1081,15 @@ int main(int argc, char **argv) {
         tcaps.flip_180[1] = cam1_cfg.flip_180;
         tcaps.bayer_phase[0] = (cam0_cfg.bayer_phase >= 0) ? cam0_cfg.bayer_phase : DV_BAYER_BG10;
         tcaps.bayer_phase[1] = (cam1_cfg.bayer_phase >= 0) ? cam1_cfg.bayer_phase : DV_BAYER_RG10;
+        tcaps.cam_exp[0] = cam0_cfg.exposure;
+        tcaps.cam_exp[1] = cam1_cfg.exposure;
+        tcaps.cam_gain[0] = cam0_cfg.gain;
+        tcaps.cam_gain[1] = cam1_cfg.gain;
         tcaps.stream_gen = dv_now_us() | UINT64_C(1);
         dv_http_trial_set_caps(http, &tcaps);
+    }
+    if (http && stereo) {
+        dv_http_set_cam_exposure(http, dv_on_http_cam_exposure, stereo);
     }
     if (head_log_path) {
         if (!have_dvsc_cal || !det_ops->uses_v2_fp16 || !det_ops->uses_v2_fp16(det_ctx)) {
@@ -1734,6 +1750,7 @@ cleanup:
         dv_http_set_follow_control(http, NULL, NULL);
         dv_http_set_aa55_manual(http, NULL, NULL);
         dv_http_set_aa55_light(http, NULL, NULL);
+        dv_http_set_cam_exposure(http, NULL, NULL);
         dv_http_set_vspot_follow(http, NULL, NULL);
     }
     dv_vspot_follow_destroy(&vspot_follower, follow);

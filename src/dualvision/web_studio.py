@@ -58,6 +58,11 @@ from .exporter import export_head_model
 from .flame_head import EDGE_ANCHOR_NAMES, load_head_basis
 from .formal_calib_html import render_formal_calib_html
 from .formal_calib_studio import FormalCalibError, FormalCalibStudio
+from .optical_axis_studio import (
+    OpticalAxisError,
+    OpticalAxisStudio,
+    render_optical_axis_html,
+)
 from .virtual_spot_follow import VirtualSpotFollower
 from .virtual_spot_html import (
     compute_live_virtual_spot_state,
@@ -819,6 +824,11 @@ class StudioSession:
             outputs_root=self.outputs_dir,
             prod_calib_json=self.calib_path,
             prod_calib_dvsc=self.calib_bin_path,
+            daemon_url=daemon_url,
+        )
+        self.optical_axis = OpticalAxisStudio(
+            sessions_root=self.captures_dir / "optical_axis_sessions",
+            calib_path=self.calib_path,
             daemon_url=daemon_url,
         )
         self.virtual_spot_follower = VirtualSpotFollower(
@@ -3895,6 +3905,7 @@ def create_studio_server(
     studio_html_bytes = _STUDIO_HTML_TEMPLATE.encode("utf-8")
     head_trial_html_bytes = HEAD_TRIAL_HTML_TEMPLATE.encode("utf-8")
     formal_calib_html_bytes = render_formal_calib_html().encode("utf-8")
+    optical_axis_html_bytes = render_optical_axis_html().encode("utf-8")
     virtual_spot_html_bytes = render_virtual_spot_html().encode("utf-8")
     voa_preview_html_bytes = render_voa_preview_html().encode("utf-8")
 
@@ -3943,6 +3954,47 @@ def create_studio_server(
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(formal_calib_html_bytes)
+                return
+            if path_part in ("/optical-axis", "/optical-axis/"):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(optical_axis_html_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(optical_axis_html_bytes)
+                return
+            if path_part.startswith("/api/optical-axis/"):
+                try:
+                    sub = path_part[len("/api/optical-axis/"):]
+                    parts = [p for p in sub.split("/") if p]
+                    if sub == "info":
+                        self._send_json(session.optical_axis.get_info())
+                        return
+                    if len(parts) == 2 and parts[0] == "sessions":
+                        self._send_json(session.optical_axis.get_session(parts[1]))
+                        return
+                    if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "export":
+                        self._send_json(session.optical_axis.export_session(parts[1]))
+                        return
+                    if (
+                        len(parts) == 5
+                        and parts[0] == "sessions"
+                        and parts[2] == "stations"
+                        and parts[4] == "overlay.png"
+                    ):
+                        png_b = session.optical_axis.get_overlay_png(parts[1], parts[3])
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "image/png")
+                        self.send_header("Content-Length", str(len(png_b)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(png_b)
+                        return
+                    self._send_json({"ok": False, "error": f"Unknown optical-axis route: {path_part}"}, status=404)
+                except OpticalAxisError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=exc.status_code)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=500)
                 return
             if path_part in ("/voa-preview", "/voa-preview/"):
                 self.send_response(HTTPStatus.OK)
@@ -4531,6 +4583,42 @@ def create_studio_server(
                                 session.virtual_spot_follower.set_target(int(body.get("target_idx", 6)))
                             )
                             return
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                if route.startswith("/api/optical-axis/"):
+                    try:
+                        sub = route[len("/api/optical-axis/"):]
+                        parts = [p for p in sub.split("/") if p]
+                        if sub == "sessions":
+                            self._send_json(session.optical_axis.create_session(body))
+                            return
+                        if len(parts) == 3 and parts[0] == "sessions":
+                            sid, action = parts[1], parts[2]
+                            if action == "config":
+                                self._send_json(session.optical_axis.update_config(sid, body))
+                                return
+                            if action == "stations":
+                                self._send_json(session.optical_axis.add_station_from_payload(sid, body))
+                                return
+                            if action == "board-capture-off":
+                                self._send_json(session.optical_axis.board_capture_off(sid, body))
+                                return
+                            if action == "board-capture-on":
+                                self._send_json(session.optical_axis.board_capture_on_auto_exposure(sid, body))
+                                return
+                            if action == "delete-station":
+                                self._send_json(session.optical_axis.delete_station(sid, str(body.get("station_id", ""))))
+                                return
+                            if action == "synthetic-replay":
+                                self._send_json(session.optical_axis.populate_synthetic_replay(sid, body))
+                                return
+                            if action == "solve":
+                                self._send_json(session.optical_axis.solve_session(sid))
+                                return
+                        self._send_json({"ok": False, "error": f"Unknown optical-axis POST route: {route}"}, status=404)
+                    except OpticalAxisError as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=exc.status_code)
                     except Exception as exc:
                         self._send_json({"ok": False, "error": str(exc)}, status=400)
                     return
@@ -5347,6 +5435,7 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <div class="hdr-right">
     <a class="btn-ghost" id="btn-formal-calib" href="/formal-calib" style="text-decoration:none; border-color:var(--mint); color:var(--mint);">正式双目标定</a>
+    <a class="btn-ghost" id="btn-optical-axis" href="/optical-axis" style="text-decoration:none; border-color:var(--cyan); color:var(--cyan);">光轴标定</a>
     <a class="btn-ghost" id="btn-head-trial" href="/head-trial" style="text-decoration:none;">头模试录</a>
     <button class="btn-ghost" id="btn-eng-toggle">工程师工具</button>
   </div>

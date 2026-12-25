@@ -262,6 +262,8 @@ struct dv_http_server {
     void *aa55_manual_ctx;
     dv_aa55_light_fn aa55_light_cb;
     void *aa55_light_ctx;
+    dv_cam_exposure_fn cam_exposure_cb;
+    void *cam_exposure_ctx;
     dv_vspot_follow_action_fn vspot_follow_cb;
     void *vspot_follow_ctx;
     pthread_cond_t vspot_cb_cv;
@@ -1979,16 +1981,16 @@ static void *dv_trial_snap_writer_main(void *arg) {
                 "\"cams\":["
                 "{\"cam\":0,\"seq\":%" PRIu32 ",\"timestamp_us\":%" PRIu64 ","
                 "\"width\":%d,\"height\":%d,\"stride\":%d,\"bayer_phase\":\"%s\","
-                "\"flip_180\":%d,\"data_bytes\":%zu},"
+                "\"flip_180\":%d,\"exposure\":%d,\"gain\":%d,\"data_bytes\":%zu},"
                 "{\"cam\":1,\"seq\":%" PRIu32 ",\"timestamp_us\":%" PRIu64 ","
                 "\"width\":%d,\"height\":%d,\"stride\":%d,\"bayer_phase\":\"%s\","
-                "\"flip_180\":%d,\"data_bytes\":%zu}]}\n",
+                "\"flip_180\":%d,\"exposure\":%d,\"gain\":%d,\"data_bytes\":%zu}]}\n",
                 snap_id, pair_seq, caps.stream_gen, crc_str,
                 isfinite(sync_delta_ms) ? sync_delta_ms : 0.0,
                 cam_seq[0], cam_ts[0], width[0], height[0], stride[0],
-                dv_bayer_phase_str(bayer[0]), flip[0], raw_len[0],
+                dv_bayer_phase_str(bayer[0]), flip[0], caps.cam_exp[0], caps.cam_gain[0], raw_len[0],
                 cam_seq[1], cam_ts[1], width[1], height[1], stride[1],
-                dv_bayer_phase_str(bayer[1]), flip[1], raw_len[1]);
+                dv_bayer_phase_str(bayer[1]), flip[1], caps.cam_exp[1], caps.cam_gain[1], raw_len[1]);
             if (mn <= 0 || (size_t)mn >= sizeof(manifest) ||
                 !dv_trial_write_file_atomic(p_manifest, manifest, (size_t)mn)) {
                 ok = false;
@@ -2641,6 +2643,50 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                                       (lreq.active && lreq.ir_on && lreq.ir_ma > 0) ? lreq.ir_ma : 0);
                     send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
                                                resp, (size_t)rn, 0, use_ka);
+                }
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/camera/exposure") == 0) {
+            if (srv->cfg.voa_preview_enabled) {
+                const char *err = "{\"ok\":false,\"error\":\"read-only voa preview mode: camera exposure control forbidden\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                const char *body = req + hdr_len;
+                double dv = 0.0;
+                int cam_idx = -1, req_exp = -1, req_gain = -1;
+                if (dv_json_get_double(body, "cam", &dv)) cam_idx = (int)lround(dv);
+                if (dv_json_get_double(body, "exposure", &dv)) req_exp = (int)lround(dv);
+                if (dv_json_get_double(body, "gain", &dv)) req_gain = (int)lround(dv);
+                if (cam_idx != 0 && cam_idx != 1) {
+                    const char *err = "{\"ok\":false,\"error\":\"invalid cam (expected 0 or 1)\"}";
+                    send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                               NULL, err, strlen(err), 0, use_ka);
+                } else {
+                    pthread_mutex_lock(srv->mu);
+                    dv_cam_exposure_fn ccb = srv->cam_exposure_cb;
+                    void *cctx = srv->cam_exposure_ctx;
+                    pthread_mutex_unlock(srv->mu);
+                    int out_exp = req_exp, out_gain = req_gain;
+                    if (!ccb) {
+                        const char *err = "{\"ok\":false,\"error\":\"camera exposure control unavailable\"}";
+                        send_rc = dv_send_response(srv, cfd, 503, "Service Unavailable", "application/json",
+                                                   NULL, err, strlen(err), 0, use_ka);
+                    } else if (!ccb(cam_idx, req_exp, req_gain, &out_exp, &out_gain, cctx)) {
+                        const char *err = "{\"ok\":false,\"error\":\"failed to apply subdev exposure/gain\"}";
+                        send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                                   NULL, err, strlen(err), 0, use_ka);
+                    } else {
+                        pthread_mutex_lock(&srv->trial_mu);
+                        srv->trial_caps.cam_exp[cam_idx] = out_exp;
+                        srv->trial_caps.cam_gain[cam_idx] = out_gain;
+                        pthread_mutex_unlock(&srv->trial_mu);
+                        char resp[128];
+                        int rn = snprintf(resp, sizeof(resp),
+                                          "{\"ok\":true,\"cam\":%d,\"exposure\":%d,\"gain\":%d}",
+                                          cam_idx, out_exp, out_gain);
+                        send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
+                                                   resp, (size_t)rn, 0, use_ka);
+                    }
                 }
             }
         } else if ((is_get || is_head) &&
@@ -4048,6 +4094,16 @@ void dv_http_set_aa55_light(dv_http_server_t *srv, dv_aa55_light_fn cb, void *us
     pthread_mutex_lock(srv->mu);
     srv->aa55_light_cb = cb;
     srv->aa55_light_ctx = user_ctx;
+    pthread_mutex_unlock(srv->mu);
+}
+
+void dv_http_set_cam_exposure(dv_http_server_t *srv, dv_cam_exposure_fn cb, void *user_ctx) {
+    if (!srv || !srv->mu) {
+        return;
+    }
+    pthread_mutex_lock(srv->mu);
+    srv->cam_exposure_cb = cb;
+    srv->cam_exposure_ctx = user_ctx;
     pthread_mutex_unlock(srv->mu);
 }
 
