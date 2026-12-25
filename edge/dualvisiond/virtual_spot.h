@@ -239,13 +239,34 @@ static inline const char *dv_vspot_landmark_label(int idx) {
     return kLabels[idx];
 }
 
-/* Pure board-side evaluation of v56 CAD-proxy virtual optical spot on the 25-pt surface. */
+typedef struct dv_vspot_optical_axis {
+    bool calibrated;
+    double ray_origin_cam0_mm[3];
+    double ray_dir_cam0[3];
+    double stereo_baseline_mm;
+    char calib_id[32];
+    char session_id[64];
+    char verdict[24];
+    char source[24]; /* "calibrated" | "cad_proxy_v56" */
+} dv_vspot_optical_axis_t;
+
+void dv_vspot_optical_axis_default(dv_vspot_optical_axis_t *out);
+void dv_vspot_get_optical_axis(dv_vspot_optical_axis_t *out);
+void dv_vspot_set_optical_axis(const dv_vspot_optical_axis_t *axis);
+bool dv_vspot_load_optical_axis_json(const char *path,
+                                     const nir25_calibration_t *calib,
+                                     dv_vspot_optical_axis_t *out,
+                                     char *err_buf,
+                                     size_t err_cap);
+
+/* Pure board-side evaluation of virtual optical spot (calibrated or v56 CAD-proxy) on 25-pt surface. */
 void dv_vspot_eval(const dv_status_snapshot_t *snap,
                    const nir25_calibration_t *calib,
                    dv_vspot_eval_result_t *out);
 
 /* Thread-safe lifecycle & control for board-side zero-light virtual spot follower. */
 void dv_vspot_follow_init(dv_vspot_follower_t *f, const dv_voa_mac_baseline_cfg_t *cfg_opt);
+void dv_vspot_follow_apply_optical_axis(dv_vspot_follower_t *f, const dv_vspot_optical_axis_t *axis);
 void dv_vspot_follow_destroy(dv_vspot_follower_t *f, aa55_link *aa);
 
 bool dv_vspot_follow_start(dv_vspot_follower_t *f, int target_idx, dv_vspot_follow_status_t *out);

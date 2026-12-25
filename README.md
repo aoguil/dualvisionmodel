@@ -2,6 +2,44 @@
 
 Heterogeneous stereo 3D head modeling on Rockchip **RV1126B** (`m00_f_sc530ai 3-0032` + `m01_f_gc2093 4-0037`) producing metric 468-landmark personalized head models and dense `.ply` meshes drop-in compatible with `/Users/aog/Desktop/facetracking/NIR_facetracking`.
 
+## 快速启动：日常一键全启动（RV1126B + Mac Web Studio）
+
+### 1. 新 MacBook 首次安装环境
+```bash
+git clone https://github.com/aoguil/dualvisionmodel.git
+cd dualvisionmodel
+uv sync --locked --group dev
+```
+确认能免密 SSH 连上板子（默认 IP `192.168.10.103`，密钥 `~/.ssh/rv1126b_ed25519`）。
+
+### 2. 日常一键全启动（板端 `dualvisiond` + Mac Web Studio 一起拉起）
+RV1126B 上电后，在项目根目录执行：
+```bash
+./scripts/start_virtual_spot.sh --no-build --open
+```
+> 若改了 C 代码需要重新交叉编译板端程序，去掉 `--no-build` 即可。
+
+脚本会自动完成：
+- 安全停掉板端 `rkipc` 并下发/启动 `dualvisiond`（含实测光轴 `captures/optical_axis.json`、UART 电机/灯光、IR-CUT GPIO 控制）；
+- 同时在本机拉起 Mac Web Studio（`http://127.0.0.1:8765/`）并自动弹出浏览器；
+- 用完按 `Ctrl+C` 会自动清理并恢复板端状态。
+
+### 3. 板子已经在跑，只想单独启动 Mac Web Studio
+```bash
+.venv/bin/python scripts/run_dualvision.py studio \
+  --host 127.0.0.1 --port 8765 \
+  --daemon-url http://192.168.10.103:8765 \
+  --calib captures/stereo.json
+```
+
+### 4. 统一网页入口（总目录 + 顶部导航栏互通）
+- **总目录**：`http://127.0.0.1:8765/` 或 `http://192.168.10.103:8765/`（两个入口打开页面完全一致）
+  - **🎯 虚拟光点 & 人脸追随**：`/virtual-spot`（需 Mac Web Studio）
+  - **🕹️ 手动控电机 / 灯 / IR-CUT**：`http://192.168.10.103:8765/manual`（板端直出，脱离 Mac 也能直接用）
+  - **📐 双目相机标定**：`/formal-calib`（需 Mac Web Studio）
+  - **🔦 近红外光轴标定**：`/optical-axis`（需 Mac Web Studio）
+  - **🛠️ 开发者 / 进阶**：顶部导航栏下拉菜单收纳历史工程页（`/legacy-studio`、`/head-trial`、`/voa-preview`、`/motion`）
+
 ## Architecture Overview
 
 - **Hybrid Edge-Capture + Host-Modeling Split**:

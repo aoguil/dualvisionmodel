@@ -154,6 +154,171 @@ static void cam0_to_base_v56(const double p_c0[3], double act_yaw_deg, double ac
     out_base[2] = -sy * rx0 + cy * rx2;
 }
 
+static pthread_mutex_t g_vspot_axis_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_vspot_axis_inited = false;
+static dv_vspot_optical_axis_t g_vspot_axis;
+
+void dv_vspot_optical_axis_default(dv_vspot_optical_axis_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->calibrated = false;
+    out->ray_origin_cam0_mm[0] = 27.5;
+    out->ray_origin_cam0_mm[1] = 3.1;
+    out->ray_origin_cam0_mm[2] = -2.4;
+    out->ray_dir_cam0[0] = 0.0;
+    out->ray_dir_cam0[1] = 0.0;
+    out->ray_dir_cam0[2] = 1.0;
+    snprintf(out->source, sizeof(out->source), "cad_proxy_v56");
+}
+
+void dv_vspot_get_optical_axis(dv_vspot_optical_axis_t *out) {
+    if (!out) return;
+    pthread_mutex_lock(&g_vspot_axis_mu);
+    if (!g_vspot_axis_inited) {
+        dv_vspot_optical_axis_default(&g_vspot_axis);
+        g_vspot_axis_inited = true;
+    }
+    *out = g_vspot_axis;
+    pthread_mutex_unlock(&g_vspot_axis_mu);
+}
+
+void dv_vspot_set_optical_axis(const dv_vspot_optical_axis_t *axis) {
+    pthread_mutex_lock(&g_vspot_axis_mu);
+    if (!axis) {
+        dv_vspot_optical_axis_default(&g_vspot_axis);
+    } else {
+        g_vspot_axis = *axis;
+        double n = norm3(g_vspot_axis.ray_dir_cam0);
+        if (isfinite(n) && n > 1e-6) {
+            g_vspot_axis.ray_dir_cam0[0] /= n;
+            g_vspot_axis.ray_dir_cam0[1] /= n;
+            g_vspot_axis.ray_dir_cam0[2] /= n;
+        }
+    }
+    g_vspot_axis_inited = true;
+    pthread_mutex_unlock(&g_vspot_axis_mu);
+}
+
+static bool json_find_vec3(const char *json, const char *key, double out[3]) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p = strchr(p + strlen(pat), '[');
+    if (!p) return false;
+    p++;
+    char *end = NULL;
+    for (int i = 0; i < 3; ++i) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        out[i] = strtod(p, &end);
+        if (end == p || !isfinite(out[i])) return false;
+        p = end;
+    }
+    return true;
+}
+
+static bool json_find_double(const char *json, const char *key, double *out) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p || !isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+static bool json_find_string(const char *json, const char *key, char *out, size_t cap) {
+    if (!out || cap == 0u) return false;
+    out[0] = '\0';
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return false;
+    p++;
+    size_t n = 0u;
+    while (*p && *p != '"' && n + 1u < cap) {
+        out[n++] = *p++;
+    }
+    out[n] = '\0';
+    return (*p == '"');
+}
+
+bool dv_vspot_load_optical_axis_json(const char *path,
+                                     const nir25_calibration_t *calib,
+                                     dv_vspot_optical_axis_t *out,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (!path || !path[0] || !out) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid arguments");
+        return false;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "cannot open %s", path);
+        return false;
+    }
+    char buf[8192];
+    size_t nr = fread(buf, 1u, sizeof(buf) - 1u, fp);
+    fclose(fp);
+    buf[nr] = '\0';
+
+    dv_vspot_optical_axis_t oa;
+    dv_vspot_optical_axis_default(&oa);
+    if (!json_find_vec3(buf, "ray_origin_cam0_mm", oa.ray_origin_cam0_mm) &&
+        !json_find_vec3(buf, "point_on_axis_z0_mm", oa.ray_origin_cam0_mm)) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "missing ray_origin_cam0_mm");
+        return false;
+    }
+    if (!json_find_vec3(buf, "ray_dir_cam0", oa.ray_dir_cam0) &&
+        !json_find_vec3(buf, "unit_dir", oa.ray_dir_cam0)) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "missing ray_dir_cam0");
+        return false;
+    }
+    double dn = norm3(oa.ray_dir_cam0);
+    if (!isfinite(dn) || fabs(dn - 1.0) > 0.05 || oa.ray_dir_cam0[2] <= 0.5) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid ray_dir_cam0 (norm=%.4f z=%.4f)", dn, oa.ray_dir_cam0[2]);
+        return false;
+    }
+    oa.ray_dir_cam0[0] /= dn;
+    oa.ray_dir_cam0[1] /= dn;
+    oa.ray_dir_cam0[2] /= dn;
+
+    json_find_string(buf, "calib_id", oa.calib_id, sizeof(oa.calib_id));
+    json_find_string(buf, "session_id", oa.session_id, sizeof(oa.session_id));
+    json_find_string(buf, "verdict", oa.verdict, sizeof(oa.verdict));
+    double file_baseline = 0.0;
+    if (json_find_double(buf, "stereo_baseline_mm", &file_baseline)) {
+        oa.stereo_baseline_mm = file_baseline;
+        if (calib && file_baseline > 0.0) {
+            double act_base = norm3(calib->T_mm);
+            if (isfinite(act_base) && fabs(act_base - file_baseline) > 0.5) {
+                if (err_buf && err_cap > 0u) {
+                    snprintf(err_buf, err_cap,
+                             "stereo baseline mismatch (axis=%.2fmm vs board=%.2fmm)",
+                             file_baseline, act_base);
+                }
+                return false;
+            }
+        }
+    }
+    oa.calibrated = true;
+    snprintf(oa.source, sizeof(oa.source), "calibrated");
+    *out = oa;
+    return true;
+}
+
 void dv_vspot_eval(const dv_status_snapshot_t *snap,
                    const nir25_calibration_t *calib,
                    dv_vspot_eval_result_t *out) {
@@ -163,13 +328,15 @@ void dv_vspot_eval(const dv_status_snapshot_t *snap,
     snprintf(out->status, sizeof(out->status), "NO_SURFACE");
     snprintf(out->mesh_mode, sizeof(out->mesh_mode), "none");
 
-    /* v56 CAD-proxy virtual optical axis in CAM0 frame */
-    out->ray_origin_cam0_mm[0] = 27.5;
-    out->ray_origin_cam0_mm[1] = 3.1;
-    out->ray_origin_cam0_mm[2] = -2.4;
-    out->ray_dir_cam0[0] = 0.0;
-    out->ray_dir_cam0[1] = 0.0;
-    out->ray_dir_cam0[2] = 1.0;
+    /* Active optical axis in CAM0 frame (calibrated if loaded, else v56 CAD-proxy) */
+    dv_vspot_optical_axis_t oa;
+    dv_vspot_get_optical_axis(&oa);
+    out->ray_origin_cam0_mm[0] = oa.ray_origin_cam0_mm[0];
+    out->ray_origin_cam0_mm[1] = oa.ray_origin_cam0_mm[1];
+    out->ray_origin_cam0_mm[2] = oa.ray_origin_cam0_mm[2];
+    out->ray_dir_cam0[0] = oa.ray_dir_cam0[0];
+    out->ray_dir_cam0[1] = oa.ray_dir_cam0[1];
+    out->ray_dir_cam0[2] = oa.ray_dir_cam0[2];
 
     if (!snap) {
         snprintf(out->status, sizeof(out->status), "INVALID_DATA");
@@ -383,6 +550,10 @@ void dv_vspot_follow_init(dv_vspot_follower_t *f, const dv_voa_mac_baseline_cfg_
         f->cfg = *cfg_opt;
     } else {
         dv_voa_mac_baseline_cfg_default(&f->cfg);
+        dv_vspot_optical_axis_t oa;
+        dv_vspot_get_optical_axis(&oa);
+        memcpy(f->cfg.ray_origin_cam0_mm, oa.ray_origin_cam0_mm, sizeof(f->cfg.ray_origin_cam0_mm));
+        memcpy(f->cfg.ray_dir_cam0, oa.ray_dir_cam0, sizeof(f->cfg.ray_dir_cam0));
     }
     f->active = false;
     f->target_idx = 6;
@@ -392,6 +563,14 @@ void dv_vspot_follow_init(dv_vspot_follower_t *f, const dv_voa_mac_baseline_cfg_
     f->status.target_idx = 6;
     f->status.zero_light_enforced = true;
     snprintf(f->status.target_source, sizeof(f->status.target_source), "none");
+}
+
+void dv_vspot_follow_apply_optical_axis(dv_vspot_follower_t *f, const dv_vspot_optical_axis_t *axis) {
+    if (!f || !f->mu_init || !axis) return;
+    pthread_mutex_lock(&f->mu);
+    memcpy(f->cfg.ray_origin_cam0_mm, axis->ray_origin_cam0_mm, sizeof(f->cfg.ray_origin_cam0_mm));
+    memcpy(f->cfg.ray_dir_cam0, axis->ray_dir_cam0, sizeof(f->cfg.ray_dir_cam0));
+    pthread_mutex_unlock(&f->mu);
 }
 
 void dv_vspot_follow_destroy(dv_vspot_follower_t *f, aa55_link *aa) {

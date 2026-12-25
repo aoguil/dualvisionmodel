@@ -42,6 +42,9 @@ typedef struct dv_aa55_light_req {
 
 typedef void (*dv_aa55_light_fn)(const dv_aa55_light_req_t *req, void *user_ctx);
 
+typedef bool (*dv_cam_exposure_fn)(int cam_idx, int exposure, int gain,
+                                   int *out_exp, int *out_gain, void *user_ctx);
+
 typedef bool (*dv_vspot_follow_action_fn)(const char *action, int target_idx,
                                           dv_vspot_follow_status_t *out, void *user_ctx);
 
@@ -59,6 +62,8 @@ typedef struct dv_http_cfg {
     bool voa_preview_sync;            /* Debug/A-B toggle: true = sync encode on vision thread; default false (async) */
     bool voa_headless_diag;           /* Opt-in headless numeric-only VOA diag (zero JPEG encode); default false */
     dv_voa_raw_to_rgb_fn voa_raw_to_rgb_fn; /* Optional RAW->RGB extractor for async worker */
+    bool has_ircut_gpio_cfg;          /* If false, defaults to cam0=(184,185), cam1=(-1,-1) */
+    int ircut_gpio[2][2];             /* [cam_idx][0=pinA, 1=pinB], <0 = unconfigured */
 } dv_http_cfg_t;
 
 typedef struct dv_trial_caps {
@@ -72,6 +77,8 @@ typedef struct dv_trial_caps {
     uint32_t h1;
     int flip_180[2];
     int bayer_phase[2];
+    int cam_exp[2];
+    int cam_gain[2];
     uint64_t stream_gen;
 } dv_trial_caps_t;
 
@@ -150,6 +157,7 @@ void dv_http_trial_on_idle(dv_http_server_t *srv, uint64_t now_us);
  * Pass cb=NULL before destroying the backing aa55_link. */
 void dv_http_set_aa55_manual(dv_http_server_t *srv, dv_aa55_manual_fn cb, void *user_ctx);
 void dv_http_set_aa55_light(dv_http_server_t *srv, dv_aa55_light_fn cb, void *user_ctx);
+void dv_http_set_cam_exposure(dv_http_server_t *srv, dv_cam_exposure_fn cb, void *user_ctx);
 
 /* Thread-safe registration & publishing for 100% board-computed virtual-spot HTTP endpoints.
  * Passing cb=NULL immediately rejects new follow requests and blocks until all already-entered

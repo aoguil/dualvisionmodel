@@ -43,6 +43,8 @@ dv_stereo_cam_t *dv_stereo_open(const dv_cam_cfg_t *cam0_cfg,
 int dv_stereo_poll_pair(dv_stereo_cam_t *cam, int timeout_ms, dv_stereo_pair_t *out_pair);
 
 void dv_stereo_get_stats(const dv_stereo_cam_t *cam, dv_stereo_stats_t *out_stats);
+bool dv_stereo_set_exposure(dv_stereo_cam_t *cam, int cam_idx, int exposure, int gain,
+                            int *out_exp, int *out_gain);
 void dv_stereo_close(dv_stereo_cam_t *cam);
 
 #ifdef __cplusplus

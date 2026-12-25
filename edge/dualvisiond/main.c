@@ -89,6 +89,15 @@ static void dv_on_http_aa55_light(const dv_aa55_light_req_t *req, void *user_ctx
     aa55_set_light_manual(follow, &cmd);
 }
 
+static bool dv_on_http_cam_exposure(int cam_idx, int exposure, int gain,
+                                    int *out_exp, int *out_gain, void *user_ctx) {
+    dv_stereo_cam_t *cam = (dv_stereo_cam_t *)user_ctx;
+    if (!cam) {
+        return false;
+    }
+    return dv_stereo_set_exposure(cam, cam_idx, exposure, gain, out_exp, out_gain);
+}
+
 typedef struct dv_vspot_cb_ctx {
     dv_vspot_follower_t *follower;
     aa55_link *aa;
@@ -435,7 +444,10 @@ static void dv_print_usage(const char *prog) {
         "  --cam1-imx415-bin30   GB12 1920x1080, verify IMX415 timing before cam0\n"
         "  --cam1-i2c-bus N      IMX415 bus (default 4)\n"
         "  --cam1-delay-us N     STREAMON delay 0..33333 us (0, AA55 16000)\n"
+        "  --cam0-ircut-gpios A,B Cam0 IR-cut H-bridge GPIOs (default 184,185)\n"
+        "  --cam1-ircut-gpios A,B Cam1 IR-cut H-bridge GPIOs (default disabled)\n"
         "  --calib PATH          Stereo calibration DVSC (default /userdata/dualvision/stereo.dvsc)\n"
+        "  --optical-axis PATH   Calibrated NIR optical-axis JSON (default /userdata/dualvision/optical_axis.json if present)\n"
         "  --skull PATH          Optional personal skull_template.json\n"
         "  --profile NAME        Profile display name (default default)\n"
         "  --det-model PATH      RetinaFace RKNN path\n"
@@ -675,6 +687,10 @@ int main(int argc, char **argv) {
     uint64_t voa_headless_written = 0u;
     const char *vspot_pitch_diag_path = NULL;
     size_t vspot_pitch_diag_max = 2000u;
+    char optical_axis_path[256];
+    dv_copy_str(optical_axis_path, sizeof(optical_axis_path),
+                "/userdata/dualvision/optical_axis.json");
+    bool explicit_optical_axis = false;
     dv_vspot_pitch_diag_t vspot_pitch_diag;
     memset(&vspot_pitch_diag, 0, sizeof(vspot_pitch_diag));
 
@@ -747,8 +763,23 @@ int main(int argc, char **argv) {
             } else if (strcmp(arg, "--cam1-delay-us") == 0 && dv_parse_int(val, &iv) && iv>=0 && iv<=33333) {
                 custom_delay=true;
                 cam1_cfg.start_delay_us=iv;
+            } else if (strcmp(arg, "--cam0-ircut-gpios") == 0 || strcmp(arg, "--cam1-ircut-gpios") == 0) {
+                int cidx = (arg[5] == '1') ? 1 : 0;
+                int ga = -1, gb = -1;
+                if (sscanf(val, "%d,%d", &ga, &gb) == 2) {
+                    if (!http_cfg.has_ircut_gpio_cfg) {
+                        http_cfg.has_ircut_gpio_cfg = true;
+                        http_cfg.ircut_gpio[0][0] = 184; http_cfg.ircut_gpio[0][1] = 185;
+                        http_cfg.ircut_gpio[1][0] = -1;  http_cfg.ircut_gpio[1][1] = -1;
+                    }
+                    http_cfg.ircut_gpio[cidx][0] = ga;
+                    http_cfg.ircut_gpio[cidx][1] = gb;
+                }
             } else if (strcmp(arg, "--calib") == 0) {
                 dv_copy_str(trk_cfg.calib_dvsc_path, sizeof(trk_cfg.calib_dvsc_path), val);
+            } else if (strcmp(arg, "--optical-axis") == 0) {
+                dv_copy_str(optical_axis_path, sizeof(optical_axis_path), val);
+                explicit_optical_axis = true;
             } else if (strcmp(arg, "--skull") == 0) {
                 dv_copy_str(trk_cfg.skull_json_path, sizeof(trk_cfg.skull_json_path), val);
             } else if (strcmp(arg, "--profile") == 0) {
@@ -1014,6 +1045,29 @@ int main(int argc, char **argv) {
     if (trk_cfg.calib_dvsc_path[0]) {
         have_dvsc_cal = nir25_calibration_load(trk_cfg.calib_dvsc_path, &dvsc_cal);
     }
+    if (optical_axis_path[0] != '\0') {
+        dv_vspot_optical_axis_t oa;
+        char oa_err[192];
+        if (dv_vspot_load_optical_axis_json(optical_axis_path,
+                                            have_dvsc_cal ? &dvsc_cal : NULL,
+                                            &oa, oa_err, sizeof(oa_err))) {
+            dv_vspot_set_optical_axis(&oa);
+            dv_vspot_follow_apply_optical_axis(&vspot_follower, &oa);
+            fprintf(stderr,
+                    "[dualvisiond] optical-axis loaded (%s): origin=[%.2f,%.2f,%.2f]mm "
+                    "dir=[%.5f,%.5f,%.5f] calib_id=%s session=%s verdict=%s\n",
+                    optical_axis_path,
+                    oa.ray_origin_cam0_mm[0], oa.ray_origin_cam0_mm[1], oa.ray_origin_cam0_mm[2],
+                    oa.ray_dir_cam0[0], oa.ray_dir_cam0[1], oa.ray_dir_cam0[2],
+                    oa.calib_id[0] ? oa.calib_id : "n/a",
+                    oa.session_id[0] ? oa.session_id : "n/a",
+                    oa.verdict[0] ? oa.verdict : "n/a");
+        } else if (explicit_optical_axis || access(optical_axis_path, R_OK) == 0) {
+            fprintf(stderr,
+                    "[dualvisiond] warn: optical-axis rejected (%s: %s); keeping v56 CAD proxy\n",
+                    optical_axis_path, oa_err[0] ? oa_err : "invalid");
+        }
+    }
     if (follow_path) {
         const double *t=dvsc_cal.T_mm;
         double baseline=hypot(hypot(t[0],t[1]),t[2]);
@@ -1072,8 +1126,15 @@ int main(int argc, char **argv) {
         tcaps.flip_180[1] = cam1_cfg.flip_180;
         tcaps.bayer_phase[0] = (cam0_cfg.bayer_phase >= 0) ? cam0_cfg.bayer_phase : DV_BAYER_BG10;
         tcaps.bayer_phase[1] = (cam1_cfg.bayer_phase >= 0) ? cam1_cfg.bayer_phase : DV_BAYER_RG10;
+        tcaps.cam_exp[0] = cam0_cfg.exposure;
+        tcaps.cam_exp[1] = cam1_cfg.exposure;
+        tcaps.cam_gain[0] = cam0_cfg.gain;
+        tcaps.cam_gain[1] = cam1_cfg.gain;
         tcaps.stream_gen = dv_now_us() | UINT64_C(1);
         dv_http_trial_set_caps(http, &tcaps);
+    }
+    if (http && stereo) {
+        dv_http_set_cam_exposure(http, dv_on_http_cam_exposure, stereo);
     }
     if (head_log_path) {
         if (!have_dvsc_cal || !det_ops->uses_v2_fp16 || !det_ops->uses_v2_fp16(det_ctx)) {
@@ -1734,6 +1795,7 @@ cleanup:
         dv_http_set_follow_control(http, NULL, NULL);
         dv_http_set_aa55_manual(http, NULL, NULL);
         dv_http_set_aa55_light(http, NULL, NULL);
+        dv_http_set_cam_exposure(http, NULL, NULL);
         dv_http_set_vspot_follow(http, NULL, NULL);
     }
     dv_vspot_follow_destroy(&vspot_follower, follow);
