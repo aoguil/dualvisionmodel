@@ -2,6 +2,7 @@
 
 #include "http_server.h"
 #include "thin_ui.h"
+#include "portal_ui.h"
 #include "motion_ui.h"
 #include "dv_jpeg.h"
 
@@ -2289,8 +2290,14 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                                        NULL, err, strlen(err), 0, use_ka);
         } else if ((is_get || is_head) &&
                    (strcmp(raw_path, "/") == 0 || strcmp(raw_path, "/index.html") == 0)) {
+            size_t ui_len = strlen(DV_PORTAL_UI_HTML);
+            send_rc = dv_send_response(srv, cfd, 200, "OK", "text/html; charset=utf-8", NULL,
+                                       is_head ? NULL : DV_PORTAL_UI_HTML,
+                                       is_head ? 0 : ui_len, ui_len, use_ka);
+        } else if ((is_get || is_head) &&
+                   (strcmp(raw_path, "/manual") == 0 || strcmp(raw_path, "/manual/") == 0)) {
             size_t ui_len = strlen(DV_THIN_UI_HTML);
-            send_rc = dv_send_response(srv, cfd,200, "OK", "text/html; charset=utf-8", NULL,
+            send_rc = dv_send_response(srv, cfd, 200, "OK", "text/html; charset=utf-8", NULL,
                                        is_head ? NULL : DV_THIN_UI_HTML,
                                        is_head ? 0 : ui_len, ui_len, use_ka);
         } else if ((is_get || is_head) &&

@@ -58,6 +58,7 @@ from .exporter import export_head_model
 from .flame_head import EDGE_ANCHOR_NAMES, load_head_basis
 from .formal_calib_html import render_formal_calib_html
 from .formal_calib_studio import FormalCalibError, FormalCalibStudio
+from .portal_nav import inject_unified_navbar, render_portal_html
 from .optical_axis_studio import (
     OpticalAxisError,
     OpticalAxisStudio,
@@ -3902,12 +3903,14 @@ def create_studio_server(
     port_fallback: bool = True,
 ) -> tuple[ThreadingHTTPServer, str]:
     """Create local HTTP server serving the offline DualVision Web Studio and live camera API."""
-    studio_html_bytes = _STUDIO_HTML_TEMPLATE.encode("utf-8")
-    head_trial_html_bytes = HEAD_TRIAL_HTML_TEMPLATE.encode("utf-8")
-    formal_calib_html_bytes = render_formal_calib_html().encode("utf-8")
-    optical_axis_html_bytes = render_optical_axis_html().encode("utf-8")
-    virtual_spot_html_bytes = render_virtual_spot_html().encode("utf-8")
-    voa_preview_html_bytes = render_voa_preview_html().encode("utf-8")
+    board_url = session.formal_calib.daemon_url or "http://192.168.10.103:8765"
+    portal_html_bytes = render_portal_html(board_url=board_url).encode("utf-8")
+    studio_html_bytes = inject_unified_navbar(_STUDIO_HTML_TEMPLATE, "legacy_studio", board_url=board_url).encode("utf-8")
+    head_trial_html_bytes = inject_unified_navbar(HEAD_TRIAL_HTML_TEMPLATE, "head_trial", board_url=board_url).encode("utf-8")
+    formal_calib_html_bytes = inject_unified_navbar(render_formal_calib_html(), "formal_calib", board_url=board_url).encode("utf-8")
+    optical_axis_html_bytes = inject_unified_navbar(render_optical_axis_html(), "optical_axis", board_url=board_url).encode("utf-8")
+    virtual_spot_html_bytes = inject_unified_navbar(render_virtual_spot_html(), "virtual_spot", board_url=board_url).encode("utf-8")
+    voa_preview_html_bytes = inject_unified_navbar(render_voa_preview_html(), "voa_preview", board_url=board_url).encode("utf-8")
 
     class _StudioHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -3934,10 +3937,25 @@ def create_studio_server(
             if path_part in ("/", "/index.html"):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(portal_html_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(portal_html_bytes)
+                return
+            if path_part in ("/legacy-studio", "/legacy-studio/"):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(studio_html_bytes)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(studio_html_bytes)
+                return
+            if path_part in ("/manual", "/manual/"):
+                target = (session.formal_calib.daemon_url or "http://192.168.10.103:8765").rstrip("/") + "/manual"
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", target)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
                 return
             if path_part in ("/head-trial", "/head-trial/"):
                 self.send_response(HTTPStatus.OK)
