@@ -214,6 +214,7 @@ typedef struct dv_voa_mac_baseline_cfg {
     double min_valid_z_mm;
     double max_valid_z_mm;
     double ray_origin_cam0_mm[3];
+    double ray_dir_cam0[3]; /* Unit vector in CAM0 frame (+Z forward); default (0, 0, 1) */
 } dv_voa_mac_baseline_cfg_t;
 
 typedef struct dv_voa_mac_baseline_out {

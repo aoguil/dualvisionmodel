@@ -445,6 +445,7 @@ static void dv_print_usage(const char *prog) {
         "  --cam1-i2c-bus N      IMX415 bus (default 4)\n"
         "  --cam1-delay-us N     STREAMON delay 0..33333 us (0, AA55 16000)\n"
         "  --calib PATH          Stereo calibration DVSC (default /userdata/dualvision/stereo.dvsc)\n"
+        "  --optical-axis PATH   Calibrated NIR optical-axis JSON (default /userdata/dualvision/optical_axis.json if present)\n"
         "  --skull PATH          Optional personal skull_template.json\n"
         "  --profile NAME        Profile display name (default default)\n"
         "  --det-model PATH      RetinaFace RKNN path\n"
@@ -684,6 +685,10 @@ int main(int argc, char **argv) {
     uint64_t voa_headless_written = 0u;
     const char *vspot_pitch_diag_path = NULL;
     size_t vspot_pitch_diag_max = 2000u;
+    char optical_axis_path[256];
+    dv_copy_str(optical_axis_path, sizeof(optical_axis_path),
+                "/userdata/dualvision/optical_axis.json");
+    bool explicit_optical_axis = false;
     dv_vspot_pitch_diag_t vspot_pitch_diag;
     memset(&vspot_pitch_diag, 0, sizeof(vspot_pitch_diag));
 
@@ -758,6 +763,9 @@ int main(int argc, char **argv) {
                 cam1_cfg.start_delay_us=iv;
             } else if (strcmp(arg, "--calib") == 0) {
                 dv_copy_str(trk_cfg.calib_dvsc_path, sizeof(trk_cfg.calib_dvsc_path), val);
+            } else if (strcmp(arg, "--optical-axis") == 0) {
+                dv_copy_str(optical_axis_path, sizeof(optical_axis_path), val);
+                explicit_optical_axis = true;
             } else if (strcmp(arg, "--skull") == 0) {
                 dv_copy_str(trk_cfg.skull_json_path, sizeof(trk_cfg.skull_json_path), val);
             } else if (strcmp(arg, "--profile") == 0) {
@@ -1022,6 +1030,29 @@ int main(int argc, char **argv) {
 
     if (trk_cfg.calib_dvsc_path[0]) {
         have_dvsc_cal = nir25_calibration_load(trk_cfg.calib_dvsc_path, &dvsc_cal);
+    }
+    if (optical_axis_path[0] != '\0') {
+        dv_vspot_optical_axis_t oa;
+        char oa_err[192];
+        if (dv_vspot_load_optical_axis_json(optical_axis_path,
+                                            have_dvsc_cal ? &dvsc_cal : NULL,
+                                            &oa, oa_err, sizeof(oa_err))) {
+            dv_vspot_set_optical_axis(&oa);
+            dv_vspot_follow_apply_optical_axis(&vspot_follower, &oa);
+            fprintf(stderr,
+                    "[dualvisiond] optical-axis loaded (%s): origin=[%.2f,%.2f,%.2f]mm "
+                    "dir=[%.5f,%.5f,%.5f] calib_id=%s session=%s verdict=%s\n",
+                    optical_axis_path,
+                    oa.ray_origin_cam0_mm[0], oa.ray_origin_cam0_mm[1], oa.ray_origin_cam0_mm[2],
+                    oa.ray_dir_cam0[0], oa.ray_dir_cam0[1], oa.ray_dir_cam0[2],
+                    oa.calib_id[0] ? oa.calib_id : "n/a",
+                    oa.session_id[0] ? oa.session_id : "n/a",
+                    oa.verdict[0] ? oa.verdict : "n/a");
+        } else if (explicit_optical_axis || access(optical_axis_path, R_OK) == 0) {
+            fprintf(stderr,
+                    "[dualvisiond] warn: optical-axis rejected (%s: %s); keeping v56 CAD proxy\n",
+                    optical_axis_path, oa_err[0] ? oa_err : "invalid");
+        }
     }
     if (follow_path) {
         const double *t=dvsc_cal.T_mm;

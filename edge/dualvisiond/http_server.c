@@ -918,9 +918,19 @@ static void dv_format_vspot_state_json(const dv_status_snapshot_t *s,
         (unsigned)s->aa55.home_epoch,
         s->aa55.encoder_sample_ts_ms);
 
+    dv_vspot_optical_axis_t active_oa;
+    dv_vspot_get_optical_axis(&active_oa);
     dv_sb_append_fmt(sb, ",\"virtual_spot\":{\"ok\":%s,\"status\":", dv_bool_str(ev->ok));
     dv_sb_append_json_str(sb, ev->status[0] ? ev->status : "NO_SURFACE");
-    dv_sb_append_str(sb, ",\"approximation_label\":\"v56_cad_proxy_uncalibrated_optics\",\"mesh_mode\":");
+    dv_sb_append_str(sb, ",\"approximation_label\":");
+    dv_sb_append_json_str(sb, active_oa.calibrated ? "calibrated_optical_axis" : "v56_cad_proxy_uncalibrated_optics");
+    dv_sb_append_str(sb, ",\"axis_source\":");
+    dv_sb_append_json_str(sb, active_oa.source[0] ? active_oa.source : "cad_proxy_v56");
+    dv_sb_append_str(sb, ",\"axis_calib_id\":");
+    dv_sb_append_json_str(sb, active_oa.calib_id);
+    dv_sb_append_str(sb, ",\"axis_verdict\":");
+    dv_sb_append_json_str(sb, active_oa.verdict);
+    dv_sb_append_str(sb, ",\"mesh_mode\":");
     dv_sb_append_json_str(sb, ev->mesh_mode[0] ? ev->mesh_mode : "none");
     dv_sb_append_fmt(sb,
         ",\"valid_triangle_count\":%d"
@@ -2456,14 +2466,14 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
             if (srv->vspot_has_eval) {
                 ev_copy = srv->vspot_eval;
             } else {
+                dv_vspot_optical_axis_t active_oa;
+                dv_vspot_get_optical_axis(&active_oa);
                 memset(&ev_copy, 0, sizeof(ev_copy));
                 ev_copy.nearest_landmark_idx = -1;
                 snprintf(ev_copy.status, sizeof(ev_copy.status), "NO_SURFACE");
                 snprintf(ev_copy.mesh_mode, sizeof(ev_copy.mesh_mode), "none");
-                ev_copy.ray_origin_cam0_mm[0] = 27.5;
-                ev_copy.ray_origin_cam0_mm[1] = 3.1;
-                ev_copy.ray_origin_cam0_mm[2] = -2.4;
-                ev_copy.ray_dir_cam0[2] = 1.0;
+                memcpy(ev_copy.ray_origin_cam0_mm, active_oa.ray_origin_cam0_mm, sizeof(ev_copy.ray_origin_cam0_mm));
+                memcpy(ev_copy.ray_dir_cam0, active_oa.ray_dir_cam0, sizeof(ev_copy.ray_dir_cam0));
                 ev_copy.ray_ref_z_mm = 500.0;
             }
             fl_copy = srv->vspot_follow_st;

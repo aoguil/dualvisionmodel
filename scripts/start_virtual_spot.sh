@@ -46,8 +46,10 @@ STUDIO_PORT="${STUDIO_PORT:-8765}"
 MOCK_DAEMON_PORT="${MOCK_DAEMON_PORT:-8766}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/rv1126b_ed25519}"
 CALIB_BOARD="/userdata/dualvision/stereo.dvsc"
+OPTICAL_AXIS_BOARD="/userdata/dualvision/optical_axis.json"
 CALIB_LOCAL_JSON="$REPO_ROOT/captures/stereo.json"
 CALIB_LOCAL_DVSC="$REPO_ROOT/captures/stereo.dvsc"
+OPTICAL_AXIS_LOCAL="$REPO_ROOT/captures/optical_axis.json"
 CAM0_EXP="1200"
 CAM0_GAIN="384"
 CAM1_EXP=""
@@ -318,6 +320,10 @@ esac
 
 echo "[3/4] Uploading dualvisiond to root@${BOARD_HOST}:/tmp/dualvisiond_vspot..."
 scp "${SSH_OPTS[@]}" "$RV_BIN" "root@${BOARD_HOST}:/tmp/dualvisiond_vspot"
+if [ -f "$OPTICAL_AXIS_LOCAL" ]; then
+  echo "  Uploading calibrated optical axis -> root@${BOARD_HOST}:${OPTICAL_AXIS_BOARD}"
+  scp "${SSH_OPTS[@]}" "$OPTICAL_AXIS_LOCAL" "root@${BOARD_HOST}:${OPTICAL_AXIS_BOARD}"
+fi
 
 BOARD_URL="http://${BOARD_HOST}:${BOARD_PORT}"
 echo "[4/4] Starting Mac Web Studio + Board dualvisiond..."
@@ -325,7 +331,7 @@ start_studio_bg "$BOARD_URL"
 
 BOARD_TOUCHED=1
 ssh "${SSH_OPTS[@]}" "root@${BOARD_HOST}" \
-  "BOARD_PORT='${BOARD_PORT}' CALIB_BOARD='${CALIB_BOARD}' READONLY='${READONLY}' UART_DEV='${UART_DEV}' CAM0_EXP='${CAM0_EXP}' CAM0_GAIN='${CAM0_GAIN}' CAM1_EXP='${CAM1_EXP}' CAM1_GAIN='${CAM1_GAIN}' sh -s" <<'REMOTE_START'
+  "BOARD_PORT='${BOARD_PORT}' CALIB_BOARD='${CALIB_BOARD}' OPTICAL_AXIS_BOARD='${OPTICAL_AXIS_BOARD}' READONLY='${READONLY}' UART_DEV='${UART_DEV}' CAM0_EXP='${CAM0_EXP}' CAM0_GAIN='${CAM0_GAIN}' CAM1_EXP='${CAM1_EXP}' CAM1_GAIN='${CAM1_GAIN}' sh -s" <<'REMOTE_START'
 set -eu
 VPSS="/sys/devices/platform/21d20000.vpss/power/runtime_status"
 
@@ -397,6 +403,7 @@ nohup /tmp/dualvisiond_vspot \
   --cam1-exp "$EFF_CAM1_EXP" \
   --cam1-gain "$EFF_CAM1_GAIN" \
   --calib "$CALIB_BOARD" \
+  ${OPTICAL_AXIS_BOARD:+--optical-axis "$OPTICAL_AXIS_BOARD"} \
   --trial-dir /tmp/dualvision_trial \
   ${UART_ARGS} \
   --port "$BOARD_PORT" \

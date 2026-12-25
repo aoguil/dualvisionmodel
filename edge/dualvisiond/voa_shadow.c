@@ -680,6 +680,9 @@ void dv_voa_mac_baseline_cfg_default(dv_voa_mac_baseline_cfg_t *cfg) {
     cfg->ray_origin_cam0_mm[0] = 27.5;
     cfg->ray_origin_cam0_mm[1] = 3.1;
     cfg->ray_origin_cam0_mm[2] = -2.4;
+    cfg->ray_dir_cam0[0] = 0.0;
+    cfg->ray_dir_cam0[1] = 0.0;
+    cfg->ray_dir_cam0[2] = 1.0;
 }
 
 static double mac_axis_step(double err, bool in_deadband, const dv_voa_mac_baseline_cfg_t *cfg, bool *db_out) {
@@ -732,8 +735,14 @@ void dv_voa_mac_baseline_step(
         return;
     }
 
-    double err_right = rad2deg(atan2(px - cfg->ray_origin_cam0_mm[0], dz));
-    double err_up = rad2deg(atan2(-(py - cfg->ray_origin_cam0_mm[1]), dz));
+    double ray_right_deg = 0.0;
+    double ray_up_deg = 0.0;
+    if (finite3(cfg->ray_dir_cam0) && cfg->ray_dir_cam0[2] > 0.1) {
+        ray_right_deg = rad2deg(atan2(cfg->ray_dir_cam0[0], cfg->ray_dir_cam0[2]));
+        ray_up_deg = rad2deg(atan2(-cfg->ray_dir_cam0[1], cfg->ray_dir_cam0[2]));
+    }
+    double err_right = rad2deg(atan2(px - cfg->ray_origin_cam0_mm[0], dz)) - ray_right_deg;
+    double err_up = rad2deg(atan2(-(py - cfg->ray_origin_cam0_mm[1]), dz)) - ray_up_deg;
     double err_yaw = (double)cfg->yaw_sign_right * err_right;
     double err_pitch = (double)cfg->pitch_sign_up * err_up;
 
