@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import cv2
@@ -18,6 +19,7 @@ import pytest
 from dualvision.calibration import save_calibration
 from dualvision.capture import CameraFrame, StereoFramePair
 from dualvision.exporter import export_head_model
+from dualvision.gimbal_control import decode_gb01
 from dualvision.head_model import fit_head_model
 from dualvision.head_multiview import (
     export_multiview_head_bundle,
@@ -25,6 +27,7 @@ from dualvision.head_multiview import (
 )
 from dualvision.head_synthetic import generate_synthetic_multiview_dataset
 from dualvision.landmarks import DualViewLandmarkDetector, ViewLandmarks2D
+from dualvision.personal_skull import DEFAULT_SKULL_TEMPLATE, StereoSkullObservation
 from dualvision.synthetic import SyntheticFrameSource
 from dualvision.triangulation import triangulate_landmarks
 from dualvision.web_studio import StudioSession, create_studio_server
@@ -437,9 +440,12 @@ def test_web_studio_prd_v1_html_and_api_contracts(tmp_path: Path, monkeypatch: p
         demo_dir=tmp_path / "demo_missing",
     )
 
-    # Seed clean synthetic 3D skull observations for /api/profile/enroll
+    # Seed clean synthetic 3D skull observations for /api/profile/enroll (backward-compat 3D-only dict path)
+    anatomical_skull = DEFAULT_SKULL_TEMPLATE * [1.0, -1.0, -1.0] + [0.0, 0.0, 520.0]
     fake_pts = [
-        {"xyz_cam0_mm": [float(i * 4.0), float((i % 5) * 3.0), 500.0 + float(i % 3)], "source": "TRIANGULATED"}
+        {"xyz_cam0_mm": anatomical_skull[i].tolist(), "source": "TRIANGULATED"}
+        if i < 19
+        else {"xyz_cam0_mm": [0.0, 120.0, 520.0], "source": "TRIANGULATED"}
         for i in range(25)
     ]
     fake_obs = [
@@ -543,6 +549,59 @@ def test_web_studio_prd_v1_html_and_api_contracts(tmp_path: Path, monkeypatch: p
             p1 = json.loads(r.read().decode("utf-8"))
         assert p1["enrolled"] is True
         assert p1["subject_id"] == "alice_01"
+        assert p1["method"] == "legacy_3d_median"
+        assert p1["needs_reenroll"] is True
+        assert p1["reenroll_reason"] == "legacy_3d_profile"
+        assert not (session.profiles_dir / "active_profile.json").exists()
+
+        # 5. Stereo 2D-BA enrollment path clears legacy nudge and sets method="stereo_2d_ba"
+        zero3 = np.zeros(3, dtype=np.float64)
+        ba_obs = []
+        for k, yaw in enumerate((-8.0, -2.0, 4.0, 10.0)):
+            R_pose = cv2.Rodrigues(np.deg2rad([0.0, yaw, 0.0]))[0] @ np.diag([1.0, -1.0, -1.0])
+            t_pose = np.array([0.0, -10.0, 560.0])
+            c0 = DEFAULT_SKULL_TEMPLATE @ R_pose.T + t_pose
+            c1 = c0 @ ds.calibration.R.T + ds.calibration.T_mm.reshape(3)
+            p0_uv, _ = cv2.projectPoints(c0, zero3, zero3, ds.calibration.cam0.K, ds.calibration.cam0.dist_coeffs)
+            p1_uv, _ = cv2.projectPoints(c1, zero3, zero3, ds.calibration.cam1.K, ds.calibration.cam1.dist_coeffs)
+            valid15 = np.arange(19) < 15
+            ba_obs.append(
+                StereoSkullObservation(
+                    seq=100 + k,
+                    timestamp=20.0 + k * 0.15,
+                    obs0_px=p0_uv.reshape(19, 2),
+                    obs1_px=p1_uv.reshape(19, 2),
+                    valid_mask=valid15,
+                    conf0=np.where(valid15, 0.95, 0.0),
+                    conf1=np.where(valid15, 0.95, 0.0),
+                    xyz_3d=c0,
+                    triangulated_mask=valid15.copy(),
+                    yaw_deg=yaw,
+                )
+            )
+        monkeypatch.setattr(session, "_collect_enrollment_observations", lambda target_frames=12: ba_obs)
+        req_ba = urllib.request.Request(
+            f"{url}api/profile/enroll",
+            data=json.dumps({"subject_id": "alice_2d", "frames": 4}).encode("utf-8"),
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ba, timeout=5) as r:
+            ba_res = json.loads(r.read().decode("utf-8"))
+        assert ba_res["ok"] is True
+        assert ba_res["method"] == "stereo_2d_ba"
+        assert ba_res["fit_rmse_px"] < 2.0
+        assert ba_res["needs_reenroll"] is False
+        assert ba_res["reenroll_reason"] is None
+
+        # Stale calib_sig triggers calibration_changed nudge
+        tpl_path = session.profiles_dir / "alice_2d" / "skull_template.json"
+        tpl_data = json.loads(tpl_path.read_text(encoding="utf-8"))
+        tpl_data["calib_sig"] = "1700000.0:1700000.0"
+        tpl_path.write_text(json.dumps(tpl_data), encoding="utf-8")
+        with urllib.request.urlopen(f"{url}api/profile/status", timeout=5) as r:
+            p_stale = json.loads(r.read().decode("utf-8"))
+        assert p_stale["needs_reenroll"] is True
+        assert p_stale["reenroll_reason"] == "calibration_changed"
 
         req_clear = urllib.request.Request(f"{url}api/profile/clear", data=b"{}", method="POST")
         with urllib.request.urlopen(req_clear, timeout=5) as r:
@@ -550,6 +609,423 @@ def test_web_studio_prd_v1_html_and_api_contracts(tmp_path: Path, monkeypatch: p
         assert cleared["ok"] is True
         assert cleared["enrolled"] is False
         assert cleared["subject_id"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        session.close()
+
+
+def test_web_studio_fast_follow_and_virtual_gimbal_telemetry(tmp_path: Path) -> None:
+    ds = generate_synthetic_multiview_dataset(seed=63)
+    calib_path = tmp_path / "captures" / "stereo.json"
+    calib_path.parent.mkdir(parents=True, exist_ok=True)
+    save_calibration(ds.calibration, calib_path)
+
+    class _DummyTracker:
+        def __init__(self) -> None:
+            self.pose_decimation = 1
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    session = StudioSession(
+        source_factory=lambda: None,
+        transport_label="ssh:test_gimbal",
+        board_dir=tmp_path / "board",
+        calib_path=calib_path,
+        scans_dir=tmp_path / "scans",
+        outputs_dir=tmp_path / "outputs",
+        board_config_path=tmp_path / "board.json",
+        demo_dir=tmp_path / "demo_missing",
+    )
+    dummy_tracker = _DummyTracker()
+    session._nir25_tracker = dummy_tracker  # type: ignore[assignment]
+
+    server, url = create_studio_server(session, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. HTML contains 极速追随 and details-gimbal, preserves contracts, and passes node --check
+        with urllib.request.urlopen(url, timeout=5) as r:
+            assert r.status == 200
+            html = r.read().decode("utf-8")
+
+        assert "DualVision 实拍双目 3D 扫描工作台" in html
+        assert 'id="page-track"' in html
+        assert not re.search(r'<script[^>]+src=["\']https?://', html, flags=re.I)
+        assert "极速追随" in html
+        assert 'id="details-gimbal"' in html
+        assert "云台联调仿真（Pan/Tilt &amp; 安全余量）" in html
+
+        node = shutil.which("node")
+        if node is not None:
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S)
+            assert len(scripts) == 1
+            js_file = tmp_path / "studio_gimbal.js"
+            js_file.write_text(scripts[0], encoding="utf-8")
+            subprocess.run([node, "--check", str(js_file)], check=True)
+
+        # 2. POST /api/live/nir25/config accepts fast_follow and sets pose_decimation = 4
+        req_ff = urllib.request.Request(
+            f"{url}api/live/nir25/config",
+            data=json.dumps({"smoothing": "fast_follow"}).encode("utf-8"),
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ff, timeout=5) as r:
+            cfg_ff = json.loads(r.read().decode("utf-8"))
+        assert cfg_ff["config"]["smoothing"] == "fast_follow"
+        assert cfg_ff["pose_decimation"] == 4
+        assert cfg_ff["fast_follow_active"] is True
+        assert dummy_tracker.pose_decimation == 4
+
+        # 3. GET /api/live/gimbal returns valid fail-closed parked telemetry with decodable 48-char gb01_hex
+        with urllib.request.urlopen(f"{url}api/live/gimbal", timeout=5) as r:
+            g0 = json.loads(r.read().decode("utf-8"))
+        assert g0["state"] == "PARKED"
+        assert g0["laser_enable"] is False
+        assert g0["hold"] is True
+        assert g0["fast_follow_active"] is True
+        assert g0["pose_decimation"] == 4
+        assert g0["min_eye_clearance_mm"] is None
+        assert isinstance(g0["gb01_hex"], str) and len(g0["gb01_hex"]) == 48
+        decoded0 = decode_gb01(bytes.fromhex(g0["gb01_hex"]))
+        assert decoded0["laser_enable"] is False
+        assert decoded0["hold"] is True
+        assert decoded0["park"] is True
+
+        # 4. Live tracked LOCKED tick -> TRACKING_BLANKED (fail-closed) + valid eye clearance + embedded in /api/live/nir25
+        now_t = time.monotonic()
+        locked_state = {
+            "seq": 10,
+            "tracking_state": "LOCKED",
+            "filter_reset_epoch": 1,
+            "target": {"valid": True, "center_cam0_mm": [30.0, 45.0, 500.0], "normal_cam0": [0.0, 0.0, -1.0]},
+            "safety": {
+                "cutoff_laser": False,
+                "left_eye_center_cam0_mm": [32.0, -25.0, 500.0],
+                "right_eye_center_cam0_mm": [-32.0, -25.0, 500.0],
+                "eye_safe_radius_mm": 35.0,
+            },
+        }
+        with session._live_cond:
+            session._live_telemetry["running"] = True
+            session._nir25_state = locked_state
+            session._nir25_updated = now_t
+        session._step_gimbal(locked_state, now_s=now_t)
+
+        with urllib.request.urlopen(f"{url}api/live/gimbal", timeout=5) as r:
+            g1 = json.loads(r.read().decode("utf-8"))
+        assert g1["state"] == "TRACKING_BLANKED"
+        assert g1["laser_enable"] is False
+        assert g1["hold"] is False
+        assert isinstance(g1["min_eye_clearance_mm"], float)
+        assert len(g1["gb01_hex"]) == 48
+        decoded1 = decode_gb01(bytes.fromhex(g1["gb01_hex"]))
+        assert decoded1["laser_enable"] is False
+
+        with urllib.request.urlopen(f"{url}api/live/nir25", timeout=5) as r:
+            nir_resp = json.loads(r.read().decode("utf-8"))
+        assert "gimbal" in nir_resp
+        assert nir_resp["gimbal"]["state"] == "TRACKING_BLANKED"
+        assert nir_resp["gimbal"]["gb01_hex"] == g1["gb01_hex"]
+
+        # 5. Occlusion freeze -> HOLD_FROZEN with zero velocity
+        occ_state = {**locked_state, "seq": 11, "tracking_state": "OCCLUDED_SAFE_STOP"}
+        with session._live_cond:
+            session._nir25_state = occ_state
+            session._nir25_updated = now_t + 0.02
+        session._step_gimbal(occ_state, now_s=now_t + 0.02)
+        with urllib.request.urlopen(f"{url}api/live/gimbal", timeout=5) as r:
+            g2 = json.loads(r.read().decode("utf-8"))
+        assert g2["state"] == "HOLD_FROZEN"
+        assert g2["laser_enable"] is False
+        assert g2["hold"] is True
+        assert g2["pan_vel_deg_s"] == 0.0
+        assert g2["tilt_vel_deg_s"] == 0.0
+
+        # 6. Switching smoothing back adjusts pose_decimation (fast -> 2, balanced -> 1)
+        for mode, expected_dec in (("fast", 2), ("balanced", 1), ("smooth", 1)):
+            req_m = urllib.request.Request(
+                f"{url}api/live/nir25/config",
+                data=json.dumps({"smoothing": mode}).encode("utf-8"),
+                method="POST",
+            )
+            with urllib.request.urlopen(req_m, timeout=5) as r:
+                res_m = json.loads(r.read().decode("utf-8"))
+            assert res_m["pose_decimation"] == expected_dec
+            assert res_m["fast_follow_active"] is False
+            assert dummy_tracker.pose_decimation == expected_dec
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        session.close()
+
+
+def _make_synthetic_skull_obs(
+    calib,
+    *,
+    seq: int,
+    yaw_deg: float,
+    pitch_deg: float = 0.0,
+    ts: float = 10.0,
+) -> StereoSkullObservation:
+    zero3 = np.zeros(3, dtype=np.float64)
+    r_mat = (
+        cv2.Rodrigues(np.deg2rad([pitch_deg, yaw_deg, 0.0]))[0]
+        @ np.diag([1.0, -1.0, -1.0])
+    )
+    t_vec = np.array([0.0, -10.0, 560.0], dtype=np.float64)
+    c0 = DEFAULT_SKULL_TEMPLATE @ r_mat.T + t_vec
+    c1 = c0 @ calib.R.T + calib.T_mm.reshape(3)
+    p0_uv, _ = cv2.projectPoints(c0, zero3, zero3, calib.cam0.K, calib.cam0.dist_coeffs)
+    p1_uv, _ = cv2.projectPoints(c1, zero3, zero3, calib.cam1.K, calib.cam1.dist_coeffs)
+    valid15 = np.arange(19) < 15
+    if abs(yaw_deg) >= 20.0:
+        # Side profile exposes only the near-side ear (tragus + upper helix); the far ear stays occluded.
+        near = 15 if c0[15, 2] < c0[17, 2] else 17
+        valid15 = valid15.copy()
+        valid15[[near, near + 1]] = True
+    return StereoSkullObservation(
+        seq=seq,
+        timestamp=ts,
+        obs0_px=p0_uv.reshape(19, 2),
+        obs1_px=p1_uv.reshape(19, 2),
+        valid_mask=valid15,
+        conf0=np.where(valid15, 0.95, 0.0),
+        conf1=np.where(valid15, 0.95, 0.0),
+        xyz_3d=c0,
+        triangulated_mask=valid15.copy(),
+        yaw_deg=yaw_deg,
+    )
+
+
+def test_web_studio_v2_multiview_enroll_faceid_select_and_hud(tmp_path: Path) -> None:
+    ds = generate_synthetic_multiview_dataset(seed=77)
+    calib_path = tmp_path / "captures" / "stereo.json"
+    calib_path.parent.mkdir(parents=True, exist_ok=True)
+    save_calibration(ds.calibration, calib_path)
+
+    class _DummyFaceIdTracker:
+        def __init__(self) -> None:
+            self.pose_decimation = 1
+            self.faceid_auto_calls: list[bool] = []
+            self.reloaded_templates: list[Path | None] = []
+
+        def set_faceid_auto(self, enabled: bool) -> None:
+            self.faceid_auto_calls.append(bool(enabled))
+
+        def reload_template(self, path: Path | None) -> None:
+            self.reloaded_templates.append(path)
+
+        def close(self) -> None:
+            return None
+
+    session = StudioSession(
+        source_factory=lambda: None,
+        transport_label="ssh:test_v2",
+        board_dir=tmp_path / "board",
+        calib_path=calib_path,
+        scans_dir=tmp_path / "scans",
+        outputs_dir=tmp_path / "outputs",
+        board_config_path=tmp_path / "board.json",
+        demo_dir=tmp_path / "demo_missing",
+    )
+    dummy_tracker = _DummyFaceIdTracker()
+    session._nir25_tracker = dummy_tracker  # type: ignore[assignment]
+
+    def _post(url_str: str, payload: dict) -> dict:
+        req = urllib.request.Request(
+            url_str,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _get(url_str: str) -> dict:
+        with urllib.request.urlopen(url_str, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    server, url = create_studio_server(session, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. HTML V2 UI & HUD contracts + node --check
+        with urllib.request.urlopen(url, timeout=5) as r:
+            assert r.status == 200
+            html = r.read().decode("utf-8")
+
+        for token in (
+            "DualVision 实拍双目 3D 扫描工作台",
+            'id="page-track"',
+            'id="profile-wizard-view"',
+            'id="chk-faceid-auto"',
+            'id="faceid-hud-badge"',
+            'id="profile-user-switcher"',
+            'id="hud-pose-badge"',
+            'id="hud-track-mode"',
+            'id="btn-enroll-early-finish"',
+            'id="btn-enroll-cancel"',
+            'id="enroll-hint"',
+            "一键记住我的脸",
+            "仅用当前已采集视角提前生成",
+            "正面 0°",
+            "左侧脸 +45°",
+            "右侧脸 -45°",
+            "微抬头",
+            "微低头",
+            "自动刷脸认人：开启",
+            "全脸 3D 锁头",
+            "侧脸半脸 3D 锁头 · 安全球已扩大裕量",
+            "刷脸已识别：",
+            "检测到新面孔 · 已切回通用安全锁（可新建档案）",
+            "/api/profile/enroll/start",
+            "/api/profile/enroll/status",
+            "/api/profile/enroll/finish",
+            "/api/profile/enroll/cancel",
+            "/api/profile/faceid",
+            "/api/profile/select",
+        ):
+            assert token in html, f"Missing V2 Studio token: {token}"
+        assert not re.search(r'<script[^>]+src=["\']https?://', html, flags=re.I)
+
+        node = shutil.which("node")
+        if node is not None:
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S)
+            assert len(scripts) == 1
+            js_file = tmp_path / "studio_v2.js"
+            js_file.write_text(scripts[0], encoding="utf-8")
+            subprocess.run([node, "--check", str(js_file)], check=True)
+
+        # 2. Invalid subject_id rejected on /api/profile/enroll/start
+        with pytest.raises(urllib.error.HTTPError) as exc_bad:
+            _post(f"{url}api/profile/enroll/start", {"subject_id": "../escape"})
+        assert exc_bad.value.code == 400
+
+        # 3. Start multi-view enrollment -> verify bins & initial status
+        st_start = _post(f"{url}api/profile/enroll/start", {"subject_id": "me_01", "timeout_s": 30.0})
+        assert st_start["ok"] is True
+        assert st_start["status"] == "collecting"
+        assert st_start["subject_id"] == "me_01"
+        assert st_start["bins_filled"] == 0
+        assert st_start["can_finish_early"] is False
+        assert st_start["bins"]["front"]["target"] == 3
+        assert st_start["bins"]["left"]["target"] == 3
+        assert st_start["bins"]["right"]["target"] == 3
+        assert st_start["bins"]["up"]["target"] == 2
+        assert st_start["bins"]["down"]["target"] == 2
+
+        # Finish before core 3 bins filled must fail with 400
+        with pytest.raises(urllib.error.HTTPError) as exc_early:
+            _post(f"{url}api/profile/enroll/finish", {})
+        assert exc_early.value.code == 400
+
+        # 4. Ingest frames with 120ms debounce check across front/left/right bins
+        t0 = time.monotonic()
+        obs_fast1 = _make_synthetic_skull_obs(ds.calibration, seq=1, yaw_deg=0.0, ts=1.0)
+        obs_fast2 = _make_synthetic_skull_obs(ds.calibration, seq=2, yaw_deg=2.0, ts=1.05)
+        assert session.ingest_enrollment_observation(obs_fast1, yaw_deg=0.0, pitch_deg=0.0, now_s=t0) is True
+        # < 120 ms apart must be rejected
+        assert session.ingest_enrollment_observation(obs_fast2, yaw_deg=2.0, pitch_deg=0.0, now_s=t0 + 0.05) is False
+
+        seq_id = 10
+        cur_t = t0 + 0.20
+        dummy_bgr = np.zeros((120, 160, 3), dtype=np.uint8)
+        for yaw in (1.0, -2.0, 35.0, 40.0, 42.0, -35.0, -40.0, -42.0):
+            obs = _make_synthetic_skull_obs(ds.calibration, seq=seq_id, yaw_deg=yaw, ts=cur_t)
+            assert session.ingest_enrollment_observation(
+                obs, cam0_bgr=dummy_bgr, yaw_deg=yaw, pitch_deg=0.0, now_s=cur_t
+            ) is True
+            seq_id += 1
+            cur_t += 0.15
+
+        st_mid = _get(f"{url}api/profile/enroll/status")
+        assert st_mid["active"] is True
+        assert st_mid["bins_filled"] == 3
+        assert st_mid["can_finish_early"] is True
+        assert st_mid["auto_ready"] is False
+        assert st_mid["bins"]["front"]["filled"] is True
+        assert st_mid["bins"]["left"]["filled"] is True
+        assert st_mid["bins"]["right"]["filled"] is True
+        assert isinstance(st_mid["next_hint"], str) and len(st_mid["next_hint"]) > 0
+
+        # 5. Early finish with core 3 bins filled
+        gen_before = session._nir25_generation
+        fin = _post(f"{url}api/profile/enroll/finish", {"session_id": st_start["session_id"]})
+        assert fin["ok"] is True
+        assert fin["enrolled"] is True
+        assert fin["subject_id"] == "me_01"
+        assert fin["bins_filled"] == 3
+        assert fin["fit_rmse_px"] < 2.0
+        assert fin["max_yaw_deg"] >= 35.0
+        assert "已建档：me_01" in fin["summary_text"]
+        assert "视角 3/5" in fin["summary_text"]
+        assert fin["needs_reenroll"] is False
+        assert session._nir25_generation > gen_before
+
+        # Additive GET /api/profile/status fields
+        p_st = _get(f"{url}api/profile/status")
+        assert p_st["enrolled"] is True
+        assert p_st["bins_filled"] == 3
+        assert p_st["max_yaw_deg"] >= 35.0
+        assert p_st["side_anchors_calibrated"] is True
+        assert p_st["auto_recognize"] is True
+        assert isinstance(p_st["faceid"], dict)
+        assert isinstance(p_st["enroll_session"], dict)
+        assert p_st["enroll_session"]["active"] is False
+
+        # 6. Start + Cancel wizard cleanly
+        st_c = _post(f"{url}api/profile/enroll/start", {"subject_id": "temp_cancel"})
+        assert st_c["active"] is True
+        res_cancel = _post(f"{url}api/profile/enroll/cancel", {})
+        assert res_cancel["ok"] is True
+        assert res_cancel["active"] is False
+        assert res_cancel["status"] == "cancelled"
+        assert _get(f"{url}api/profile/enroll/status")["active"] is False
+
+        # 7. FaceID auto-recognize toggle propagates to tracker
+        f_off = _post(f"{url}api/profile/faceid", {"auto_recognize": False})
+        assert f_off["ok"] is True
+        assert f_off["auto_recognize"] is False
+        assert dummy_tracker.faceid_auto_calls[-1] is False
+
+        f_on = _post(f"{url}api/profile/faceid", {"auto_recognize": True})
+        assert f_on["ok"] is True
+        assert f_on["auto_recognize"] is True
+        assert dummy_tracker.faceid_auto_calls[-1] is True
+
+        # 8. Multi-user enrollment (force_partial=True) + POST /api/profile/select switching + clear
+        _post(f"{url}api/profile/enroll/start", {"subject_id": "user_02"})
+        t2 = time.monotonic()
+        for k, yaw in enumerate((-4.0, 0.0, 4.0)):
+            obs2 = _make_synthetic_skull_obs(ds.calibration, seq=200 + k, yaw_deg=yaw, ts=t2 + k * 0.2)
+            assert session.ingest_enrollment_observation(obs2, yaw_deg=yaw, pitch_deg=0.0, now_s=t2 + k * 0.2) is True
+        fin2 = _post(f"{url}api/profile/enroll/finish", {"force_partial": True})
+        assert fin2["ok"] is True
+        assert fin2["subject_id"] == "user_02"
+
+        # Switch back to me_01
+        gen_sel = session._nir25_generation
+        sel1 = _post(f"{url}api/profile/select", {"subject_id": "me_01"})
+        assert sel1["ok"] is True
+        assert sel1["subject_id"] == "me_01"
+        assert sel1["enrolled"] is True
+        assert session._nir25_generation > gen_sel
+        assert len(sel1["profiles"]) >= 2
+
+        # Unknown profile returns 400
+        with pytest.raises(urllib.error.HTTPError) as exc_missing:
+            _post(f"{url}api/profile/select", {"subject_id": "no_such_user"})
+        assert exc_missing.value.code == 400
+
+        # Select null clears active profile
+        sel_null = _post(f"{url}api/profile/select", {"subject_id": None})
+        assert sel_null["ok"] is True
+        assert sel_null["enrolled"] is False
+        assert sel_null["subject_id"] is None
     finally:
         server.shutdown()
         server.server_close()

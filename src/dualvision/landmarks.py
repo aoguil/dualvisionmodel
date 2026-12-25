@@ -24,12 +24,13 @@ class ViewLandmarks2D:
     bbox_xyxy: tuple[float, float, float, float]
     detected: bool
     detector_backend: str
+    multiple_faces: bool = False
 
     @classmethod
-    def missing(cls, backend: str) -> ViewLandmarks2D:
+    def missing(cls, backend: str, *, multiple_faces: bool = False) -> ViewLandmarks2D:
         return cls(
             np.zeros((LANDMARK_COUNT, 2), np.float32), np.zeros(LANDMARK_COUNT, np.float32),
-            (0.0, 0.0, 0.0, 0.0), False, backend,
+            (0.0, 0.0, 0.0, 0.0), False, backend, multiple_faces,
         )
 
 
@@ -56,7 +57,7 @@ class DualViewLandmarkDetector:
 
     backend = "mediapipe_tasks"
 
-    def __init__(self, model_path: str | Path | None = None) -> None:
+    def __init__(self, model_path: str | Path | None = None, *, proposal_confidence: float = .5) -> None:
         path = Path(model_path or os.environ.get("DUALVISION_FACE_MODEL", DEFAULT_MODEL_PATH)).expanduser()
         if not path.is_file():
             raise FileNotFoundError(f"Face Landmarker model missing at {path}; use --model or DUALVISION_FACE_MODEL")
@@ -68,7 +69,7 @@ class DualViewLandmarkDetector:
             base_options=mp.tasks.BaseOptions(model_asset_path=str(path)),
             running_mode=vision.RunningMode.IMAGE,
             num_faces=2,
-            min_face_detection_confidence=0.5,
+            min_face_detection_confidence=proposal_confidence,
             min_face_presence_confidence=0.5,
         )
         self._detector = vision.FaceLandmarker.create_from_options(options)
@@ -97,7 +98,9 @@ class DualViewLandmarkDetector:
         mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
         with self._lock:
             result = self._detector.detect(mp_image)
-        if len(result.face_landmarks) != 1 or len(result.face_landmarks[0]) < LANDMARK_COUNT:
+        if len(result.face_landmarks) > 1:
+            return ViewLandmarks2D.missing(self.backend, multiple_faces=True)
+        if not result.face_landmarks or len(result.face_landmarks[0]) < LANDMARK_COUNT:
             return ViewLandmarks2D.missing(self.backend)
 
         landmarks = result.face_landmarks[0][:LANDMARK_COUNT]

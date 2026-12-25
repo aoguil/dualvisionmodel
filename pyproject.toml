@@ -12,7 +12,7 @@ license = { text = "Apache-2.0" }
 dependencies = [
     "numpy>=2.0,<3.0",
     "scipy>=1.14",
-    "opencv-python>=4.10",
+    "opencv-contrib-python>=4.10,<5",  # BuiltinLbpHogEmbedder requires cv2.HOGDescriptor.
     "mediapipe>=1.0.0",
     "open3d>=0.19",
     "trimesh>=4.0",

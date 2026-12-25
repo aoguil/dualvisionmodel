@@ -610,6 +610,24 @@ def main(argv: list[str] | None = None) -> int:
                               "fit_metrics": data["fit_metrics"]}, indent=2))
             if parsed.open_viewer:
                 webbrowser.open(viewer_path.resolve().as_uri())
+        elif args and args[0] == "head-profile-trial":
+            from .head_profile_trial import run_head_profile_trial
+
+            parser = argparse.ArgumentParser(description="Compare three head templates on independent V2 stereo frames")
+            parser.add_argument("--enrollment-log", type=Path, required=True)
+            parser.add_argument("--holdout-log", type=Path, required=True)
+            parser.add_argument("--calibration", type=Path, required=True, help="DVSC used by both recordings")
+            parser.add_argument("--old-template", type=Path, required=True)
+            parser.add_argument("--output-dir", type=Path, required=True, help="New local result directory")
+            parser.add_argument("--stationary-pairs", type=int, nargs=2, metavar=("FIRST", "LAST"),
+                                help="Inclusive holdout pair sequence range where the subject was still")
+            parsed = parser.parse_args(args[1:])
+            report = run_head_profile_trial(
+                enrollment_log=parsed.enrollment_log, holdout_log=parsed.holdout_log,
+                calibration_path=parsed.calibration, old_template=parsed.old_template,
+                output_dir=parsed.output_dir, stationary_pairs=parsed.stationary_pairs,
+            )
+            print(json.dumps(report, indent=2, allow_nan=False))
         elif args and args[0] == "capture":
             parser = argparse.ArgumentParser(description="Append native upright RV1126B stereo pairs to a fixture directory")
             parser.add_argument("--output-dir", type=Path, required=True)
@@ -733,6 +751,9 @@ def main(argv: list[str] | None = None) -> int:
             parser.add_argument("--max-sync-ms", type=float, default=16.7)
             parser.add_argument("--host", default="127.0.0.1")
             parser.add_argument("--port", type=int, default=8765)
+            parser.add_argument("--daemon-url", help="Optional single-owner dualvisiond HTTP base URL for Head Profile Trial")
+            parser.add_argument("--webrtc-cam0-url", default="", help="Optional WHEP URL for CAM0 WebRTC preview")
+            parser.add_argument("--webrtc-cam1-url", default="", help="Optional WHEP URL for CAM1 WebRTC preview")
             parser.add_argument("--no-open", action="store_true", help="Do not auto-open browser window")
             _add_exposure_args(parser)
             options = parser.parse_args(args[1:])
@@ -759,6 +780,9 @@ def main(argv: list[str] | None = None) -> int:
                 outputs_dir=options.outputs_dir,
                 board_config_path=options.board_config,
                 max_sync_ms=options.max_sync_ms,
+                daemon_url=options.daemon_url,
+                webrtc_cam0_url=options.webrtc_cam0_url,
+                webrtc_cam1_url=options.webrtc_cam1_url,
             )
             serve_web_studio(
                 session,

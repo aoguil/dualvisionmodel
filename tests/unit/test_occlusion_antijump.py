@@ -1,6 +1,7 @@
 from dataclasses import replace
 import time
 
+import cv2
 import numpy as np
 import pytest
 
@@ -8,8 +9,9 @@ from dualvision.head_cues import ProfileAnchors2D
 from dualvision.landmarks import ViewLandmarks2D
 from dualvision.nir25_live import FACE_INDICES, Nir25LiveTracker, nominal_calibration
 from dualvision.personal_skull import (
-    DEFAULT_SKULL_TEMPLATE, clear_active_personal_skull, enroll_personal_skull,
-    list_personal_skulls, load_active_personal_skull,
+    DEFAULT_SKULL_TEMPLATE, StereoSkullObservation, clear_active_personal_skull,
+    enroll_personal_skull, enroll_personal_skull_stereo_ba, list_personal_skulls,
+    load_active_personal_skull,
 )
 from dualvision.spec_25pt import TargetId
 from test_nir25_live_studio import _scene, cli
@@ -105,6 +107,22 @@ def test_raw_2d_jump_does_not_mutate_filters(live, scale, offset):
     np.testing.assert_equal(tracker.ratio_baselines, baselines)
 
 
+def test_waiting_state_never_deadlocks_after_scale_shift(live):
+    tracker, frame, face, _, _ = live
+    _lock(frame)
+    # Simulate entering WAITING with stale close-up previous_metrics, then sitting back (0.65x scale)
+    tracker.tracking_state = "WAITING"
+    for i, view in enumerate(face.views):
+        center = view.points_px[FACE_INDICES[4]]
+        face.views[i] = replace(view, points_px=center + 0.65 * (view.points_px - center))
+    state = frame()
+    assert state["cam0_face_ok"] and state["cam1_face_ok"]
+    assert state["cam0_overlay"]["render_mode"] == "LIVE"
+    assert state["cam1_overlay"]["render_mode"] == "LIVE"
+    assert sum(p is not None for p in state["cam0_overlay"]["points"]) >= 15
+    assert sum(p is not None for p in state["cam1_overlay"]["points"]) >= 15
+
+
 def test_small_global_rmse_does_not_hide_target_residuals(live):
     _, frame, face, _, _ = live
     _lock(frame)
@@ -192,3 +210,117 @@ def test_personal_skull_enrollment_and_lifecycle(tmp_path):
     clear_active_personal_skull(tmp_path)
     assert load_active_personal_skull(tmp_path) is None
     assert list_personal_skulls(tmp_path) == [profile]
+
+
+def _make_stereo_ba_observations(calibration, true_skull, yaws_deg, *, noise_px=0.3, z_skew_3d_mm=17.0, seed=7):
+    rng = np.random.default_rng(seed)
+    obs_list = []
+    K0, d0 = calibration.cam0.K, calibration.cam0.dist_coeffs
+    K1, d1 = calibration.cam1.K, calibration.cam1.dist_coeffs
+    R_s, T_s = calibration.R, calibration.T_mm.reshape(3)
+    zero3 = np.zeros(3, dtype=np.float64)
+    for k, yaw in enumerate(yaws_deg):
+        R_front = np.diag([1.0, -1.0, -1.0])
+        R_yaw, _ = cv2.Rodrigues(np.deg2rad([0.0, float(yaw), 0.0]))
+        R_pose = R_yaw @ R_front
+        t_pose = np.array([float(k * 2.0 - 5.0), -15.0 + float(k), 560.0 + float(k * 4.0)])
+        pts_c0 = true_skull @ R_pose.T + t_pose
+        pts_c1 = pts_c0 @ R_s.T + T_s
+        p0, _ = cv2.projectPoints(pts_c0, zero3, zero3, K0, d0)
+        p1, _ = cv2.projectPoints(pts_c1, zero3, zero3, K1, d1)
+        obs0 = p0.reshape(19, 2) + rng.normal(0.0, noise_px, size=(19, 2))
+        obs1 = p1.reshape(19, 2) + rng.normal(0.0, noise_px, size=(19, 2))
+        valid = np.arange(19) < 15
+        xyz_skewed = pts_c0.copy()
+        xyz_skewed[13, 2] += z_skew_3d_mm
+        xyz_skewed[1, 2] += z_skew_3d_mm
+        obs_list.append(
+            StereoSkullObservation(
+                seq=k + 1,
+                timestamp=10.0 + k * 0.15,
+                obs0_px=obs0,
+                obs1_px=obs1,
+                valid_mask=valid,
+                conf0=np.where(valid, 0.95, 0.0),
+                conf1=np.where(valid, 0.95, 0.0),
+                xyz_3d=xyz_skewed,
+                triangulated_mask=valid.copy(),
+                yaw_deg=float(yaw),
+            )
+        )
+    return obs_list
+
+
+def test_stereo_2d_ba_enrollment_eliminates_z_skew_and_preserves_symmetry(tmp_path):
+    calib = nominal_calibration()
+    true_skull = DEFAULT_SKULL_TEMPLATE * [1.06, 1.03, 1.04]
+    true_skull[13, 2] += 1.2  # realistic mild human facial asymmetry
+    obs = _make_stereo_ba_observations(calib, true_skull, [-12, -6, 0, 5, 10, 14], noise_px=0.25, z_skew_3d_mm=17.0)
+
+    # Even when initialized from a severely Z-skewed template (17 mm), 2D-BA eliminates the skew.
+    skewed_init = DEFAULT_SKULL_TEMPLATE.copy()
+    skewed_init[13, 2] += 17.0
+    skewed_init[1, 2] += 17.0
+
+    profile = enroll_personal_skull_stereo_ba(
+        obs, calib, subject_id="ba_me", output_root=tmp_path,
+        calib_sig="deadbeef", init_template=skewed_init,
+    )
+    assert profile["method"] == "stereo_2d_ba"
+    assert profile["frames_used"] == 6
+    assert profile["calib_sig"] == "deadbeef"
+    assert profile["fit_rmse_px"] < 2.0
+    assert profile["pose_span_deg"] > 15.0
+    pts = np.asarray(profile["points_mm"], dtype=float)
+    for l_idx, r_idx in ((0, 2), (1, 3), (7, 8), (9, 10), (13, 14)):
+        assert abs(pts[l_idx, 2] - pts[r_idx, 2]) < 3.5
+    assert load_active_personal_skull(tmp_path) == profile
+
+
+def test_stereo_2d_ba_enrollment_rejects_high_rmse(tmp_path):
+    calib = nominal_calibration()
+    obs = _make_stereo_ba_observations(calib, DEFAULT_SKULL_TEMPLATE.copy(), [-8, -2, 4, 10], noise_px=0.2)
+    rng = np.random.default_rng(99)
+    for item in obs:
+        item.obs1_px[:15] += rng.normal(0.0, 28.0, size=(15, 2))
+    with pytest.raises(ValueError, match="RMSE|skew|bounds"):
+        enroll_personal_skull_stereo_ba(
+            obs, calib, subject_id="bad_me", output_root=tmp_path, max_fit_rmse_px=5.5,
+        )
+
+
+def test_tracker_reload_template_and_se3_parity(live, tmp_path):
+    tracker, frame, face, pose, _ = live
+    _lock(frame)
+    obs_list = []
+    for _ in range(4):
+        frame()
+        snap = tracker.snapshot_skull_observation()
+        assert snap is not None
+        assert snap.obs0_px.shape == (19, 2)
+        assert snap.valid_mask[:15].sum() >= 10
+        obs_list.append(snap)
+
+    profile = enroll_personal_skull_stereo_ba(
+        obs_list, tracker.calibration, subject_id="ba_live",
+        output_root=tmp_path, calib_sig=tracker.calib_sig,
+    )
+    tpl_path = tmp_path / "profiles" / "ba_live" / "skull_template.json"
+    orig_face, orig_pose = tracker.face, tracker.pose
+    loaded = tracker.reload_template(tpl_path)
+    assert loaded is True
+    assert tracker.face is orig_face
+    assert tracker.pose is orig_pose
+    assert tracker.personal_profile["subject_id"] == "ba_live"
+    assert tracker.personal_profile["method"] == "stereo_2d_ba"
+    assert tracker.personal_profile["fit_rmse_px"] == profile["fit_rmse_px"]
+    assert tracker.personal_profile["calib_sig"] == tracker.calib_sig
+
+    state = _lock(frame)
+    assert state["tracking_state"] == "LOCKED"
+    assert state["target"]["valid"] is True
+
+    cleared = tracker.reload_template(None)
+    assert cleared is False
+    assert tracker.personal_profile is None
+    assert tracker.face is orig_face

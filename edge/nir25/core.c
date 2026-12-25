@@ -19,6 +19,7 @@ void nir25_init(nir25_session_t *s, nir25_cutoff_fn cutoff, void *user_ctx)
 {
     memset(s, 0, sizeof(*s));
     memcpy(s->skull_template_mm, nir25_skull_template, sizeof(s->skull_template_mm));
+    s->personal_template_loaded = false;
     s->cutoff = cutoff;
     s->user_ctx = user_ctx;
     nir25_fault(s, NIR25_CUTOFF_INVALID_CALIBRATION, 0);
@@ -53,6 +54,7 @@ bool nir25_session_set_template(nir25_session_t *s,
     if (!(isfinite(off_axis) && off_axis > NIR25_GEOMETRY_EPS*span))
         return false;
     memmove(s->skull_template_mm, points_mm, sizeof(s->skull_template_mm));
+    s->personal_template_loaded = true;
     return true;
 }
 
@@ -152,9 +154,9 @@ static vec3 col(double m[4][4], unsigned i)
     return v;
 }
 
-static vec3 rotate(const skull_fit *fit, vec3 p)
+static vec3 rotate(const vec3 axes[3], vec3 p)
 {
-    return add(add(mul(fit->axes[0], p.x), mul(fit->axes[1], p.y)), mul(fit->axes[2], p.z));
+    return add(add(mul(axes[0], p.x), mul(axes[1], p.y)), mul(axes[2], p.z));
 }
 
 static bool fit_skull(const nir25_session_t *session, const nir25_frame_result_t *r,
@@ -224,9 +226,9 @@ static bool fit_skull(const nir25_session_t *session, const nir25_frame_result_t
     save_vec(last, v2);
     for (unsigned j = 0; j < 3; ++j)
         fit->axes[j] = add(add(mul(u0, v[j][a]), mul(u1, v[j][b])), mul(u2, last[j]));
-    vec3 translation = sub(mean_p, mul(rotate(fit, mean_s), scale));
+    vec3 translation = sub(mean_p, mul(rotate(fit->axes, mean_s), scale));
     for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
-        fit->points[i] = add(translation, mul(rotate(fit, vec(session->skull_template_mm[i])), scale));
+        fit->points[i] = add(translation, mul(rotate(fit->axes, vec(session->skull_template_mm[i])), scale));
         if (!finite_vec(fit->points[i]))
             return false;
     }
@@ -254,6 +256,292 @@ static bool skull_rmse(const nir25_calibration_t *c, const nir25_frame_input_t *
         return false;
     *rmse = value;
     return true;
+}
+
+typedef struct metric_pose {
+    vec3 axes[3];
+    vec3 center;
+} metric_pose;
+
+typedef struct metric_problem {
+    vec3 centered[NIR25_SKULL_COUNT];
+    unsigned observed[NIR25_SKULL_COUNT];
+    unsigned count;
+    double radius;
+} metric_problem;
+
+typedef struct normal_equations {
+    double h[6][6]; /* Lower triangle of J^T J. */
+    double g[6];
+} normal_equations;
+
+/* The mouth corner/lip/chin landmarks (P9-P12) articulate independently of
+ * the rigid skull; down-weight them so expression cannot tilt the metric fit
+ * while they still contribute when the upper face is poorly observed. */
+#define METRIC_ARTICULATED_WEIGHT 0.25
+/* Huber knee for the 2D reprojection residual, in pixels. Inside the knee the
+ * objective is the exact quadratic L2 cost (scaled by 0.5); beyond it the
+ * linear tail keeps expressions and outliers from dominating the pose. */
+#define METRIC_HUBER_DELTA_PX 4.0
+
+static double metric_anatomical_weight(unsigned i)
+{
+    return (i >= 9 && i <= 12) ? METRIC_ARTICULATED_WEIGHT : 1.0;
+}
+
+/* Huber IRLS cost and normal equations for the rigid metric pose. The
+ * quadratic branch is exactly 0.5*w_anat*r^2, so with every residual inside
+ * the knee the objective is a static weighted L2 problem and the
+ * Gauss-Newton step is the exact weighted-L2 step (plain unweighted L2 when
+ * the anatomical weights are uniform). */
+static bool metric_sse(const nir25_calibration_t *c, const nir25_frame_input_t *in,
+                       const metric_problem *problem, const metric_pose *pose,
+                       double *sse, normal_equations *eq)
+{
+    const nir25_view_observation_t *views[] = {&in->cam0, &in->cam1};
+    double sum = 0;
+    for (unsigned k = 0; k < problem->count; ++k) {
+        unsigned i = problem->observed[k];
+        vec3 v = rotate(pose->axes, problem->centered[i]);
+        vec3 point = add(pose->center, v);
+        const double w_anat = metric_anatomical_weight(i);
+        for (unsigned cam = 0; cam < 2; ++cam) {
+            double uv[2], jac[2][3];
+            if (!(eq ? nir25_project_jac(c, cam, point, uv, jac)
+                     : nir25_project(c, cam, point, uv)))
+                return false;
+            double du = uv[0] - views[cam]->points[i].u_px;
+            double dv = uv[1] - views[cam]->points[i].v_px;
+            double r = hypot(du, dv);
+            double w = w_anat;
+            if (r > METRIC_HUBER_DELTA_PX) {
+                sum += w_anat*METRIC_HUBER_DELTA_PX*(r - 0.5*METRIC_HUBER_DELTA_PX);
+                w *= METRIC_HUBER_DELTA_PX/r;
+            } else {
+                sum += 0.5*w_anat*r*r;
+            }
+            if (!eq)
+                continue;
+            const double residual[] = {du, dv};
+            for (unsigned row = 0; row < 2; ++row) {
+                vec3 grad = vec(jac[row]);
+                double j[6];
+                save_vec(j, cross(v, grad));
+                save_vec(j + 3, mul(grad, problem->radius));
+                for (unsigned a = 0; a < 6; ++a) {
+                    eq->g[a] += w*j[a]*residual[row];
+                    for (unsigned b = 0; b <= a; ++b)
+                        eq->h[a][b] += w*j[a]*j[b];
+                }
+            }
+        }
+    }
+    *sse = sum;
+    return isfinite(sum);
+}
+
+/* Huber objective of an arbitrary set of skull points, using the same
+ * anatomical weights and knee as metric_sse(). refine_metric_skull() uses it
+ * to compare the refined pose against the legacy similarity pose it would
+ * replace, so acceptance is decided on the objective actually optimized. */
+static bool metric_huber_cost(const nir25_calibration_t *c, const nir25_frame_input_t *in,
+                              const nir25_frame_result_t *r, const vec3 *points,
+                              double *cost)
+{
+    const nir25_view_observation_t *views[] = {&in->cam0, &in->cam1};
+    double sum = 0;
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+        if (r->points[i].source != NIR25_SOURCE_TRIANGULATED)
+            continue;
+        const double w_anat = metric_anatomical_weight(i);
+        for (unsigned cam = 0; cam < 2; ++cam) {
+            double uv[2];
+            if (!nir25_project(c, cam, points[i], uv))
+                return false;
+            double du = uv[0] - views[cam]->points[i].u_px;
+            double dv = uv[1] - views[cam]->points[i].v_px;
+            double resid = hypot(du, dv);
+            sum += (resid > METRIC_HUBER_DELTA_PX)
+                 ? w_anat*METRIC_HUBER_DELTA_PX*(resid - 0.5*METRIC_HUBER_DELTA_PX)
+                 : 0.5*w_anat*resid*resid;
+        }
+    }
+    if (!isfinite(sum))
+        return false;
+    *cost = sum;
+    return true;
+}
+
+static bool equilibrate(normal_equations *eq, double diag[6], double *max_gradient)
+{
+    *max_gradient = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        diag[i] = sqrt(eq->h[i][i]);
+        if (!isfinite(diag[i]) || diag[i] <= 1e-12)
+            return false;
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+        eq->g[i] /= diag[i];
+        if (!isfinite(eq->g[i]))
+            return false;
+        *max_gradient = fmax(*max_gradient, fabs(eq->g[i]));
+        for (unsigned j = 0; j <= i; ++j)
+            eq->h[i][j] = eq->h[i][j]/diag[i]/diag[j];
+    }
+    return true;
+}
+
+static bool metric_step(const normal_equations *eq, const double diag[6],
+                        double lambda, double delta[6])
+{
+    double lower[6][6], y[6];
+    for (unsigned i = 0; i < 6; ++i) {
+        for (unsigned j = 0; j <= i; ++j) {
+            double value = eq->h[i][j];
+            for (unsigned k = 0; k < j; ++k)
+                value -= lower[i][k]*lower[j][k];
+            if (i == j) {
+                value += lambda;
+                if (!isfinite(value) || value <= 0)
+                    return false;
+                lower[i][j] = sqrt(value);
+            } else {
+                lower[i][j] = value/lower[j][j];
+            }
+        }
+        double rhs = -eq->g[i];
+        for (unsigned j = 0; j < i; ++j)
+            rhs -= lower[i][j]*y[j];
+        y[i] = rhs/lower[i][i];
+    }
+    for (int i = 5; i >= 0; --i) {
+        for (unsigned j = (unsigned)i + 1; j < 6; ++j)
+            y[i] -= lower[j][i]*y[j];
+        y[i] /= lower[i][i];
+        delta[i] = y[i]/diag[i];
+        if (!isfinite(delta[i]))
+            return false;
+    }
+    return true;
+}
+
+static metric_pose update_pose(const metric_pose *pose, double radius, const double delta[6])
+{
+    vec3 w = vec(delta);
+    double theta = length(w), theta2 = theta*theta;
+    double a = 1 - theta2/6, b = 0.5 - theta2/24;
+    if (theta >= 1e-6) {
+        a = sin(theta)/theta;
+        double half_sinc = sin(0.5*theta)/(0.5*theta);
+        b = 0.5*half_sinc*half_sinc;
+    }
+    metric_pose trial;
+    for (unsigned i = 0; i < 3; ++i) {
+        vec3 tangent = cross(w, pose->axes[i]);
+        trial.axes[i] = add(pose->axes[i], add(mul(tangent, a), mul(cross(w, tangent), b)));
+    }
+    trial.center = add(pose->center, mul(vec(delta + 3), radius));
+    return trial;
+}
+
+static void refine_metric_skull(const nir25_session_t *s, const nir25_frame_input_t *in,
+                                const nir25_frame_result_t *r, skull_fit *fit, double *rmse)
+{
+    if (*rmse <= 1e-6)
+        return;
+    metric_pose pose = {{fit->axes[0], fit->axes[1], fit->axes[2]}, zero_vec};
+    metric_problem problem;
+    problem.count = 0;
+    vec3 mean_s = zero_vec;
+    double inv_count = 1.0/r->safety.skull_common_count;
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+        if (r->points[i].source == NIR25_SOURCE_TRIANGULATED) {
+            problem.observed[problem.count++] = i;
+            mean_s = add(mean_s, mul(vec(s->skull_template_mm[i]), inv_count));
+            pose.center = add(pose.center, mul(vec(r->points[i].xyz_cam0_mm), inv_count));
+        }
+    }
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i)
+        problem.centered[i] = sub(vec(s->skull_template_mm[i]), mean_s);
+    double variance = 0;
+    for (unsigned k = 0; k < problem.count; ++k) {
+        vec3 point = problem.centered[problem.observed[k]];
+        variance += dot(point, point)*inv_count;
+    }
+    problem.radius = sqrt(variance);
+    if (!isfinite(problem.radius) || problem.radius <= 1e-3)
+        return;
+
+    const nir25_calibration_t *c = &s->calibration;
+    double legacy_cost;
+    if (!metric_huber_cost(c, in, r, fit->points, &legacy_cost))
+        return;
+    double cur_sse, lambda = 1e-3;
+    unsigned trials = 0;
+    if (!metric_sse(c, in, &problem, &pose, &cur_sse, NULL))
+        return;
+    const double base_cost = cur_sse;
+    for (unsigned iter = 0; iter < 10 && trials < 20; ++iter) {
+        normal_equations eq = {{{0}}, {0}};
+        double diag[6], max_gradient;
+        /* Inside the Huber knee the objective is half the raw SSE, so this
+         * is the same RMS convergence threshold as the legacy L2 loop. */
+        if (sqrt(cur_sse/problem.count) <= 1e-6)
+            break;
+        if (!metric_sse(c, in, &problem, &pose, &cur_sse, &eq) ||
+            !equilibrate(&eq, diag, &max_gradient))
+            return;
+        if (max_gradient <= 1e-6)
+            break;
+
+        while (trials < 20) {
+            ++trials;
+            double delta[6];
+            if (metric_step(&eq, diag, lambda, delta)) {
+                metric_pose trial = update_pose(&pose, problem.radius, delta);
+                double trial_sse;
+                if (metric_sse(c, in, &problem, &trial, &trial_sse, NULL) && trial_sse < cur_sse) {
+                    pose = trial;
+                    cur_sse = trial_sse;
+                    lambda = fmax(lambda/3, 1e-12);
+                    break;
+                }
+            }
+            if (lambda >= 1e12)
+                break;
+            lambda = fmin(10*lambda, 1e12);
+        }
+        if (lambda >= 1e12)
+            break;
+    }
+
+    /* Keep the complete legacy result until the metric pose passes all gates. */
+    skull_fit candidate;
+    if (!unit(pose.axes[0], NIR25_GEOMETRY_EPS, &candidate.axes[0]) ||
+        !unit(cross(candidate.axes[0], pose.axes[1]), NIR25_GEOMETRY_EPS, &candidate.axes[2]))
+        return;
+    candidate.axes[1] = cross(candidate.axes[2], candidate.axes[0]);
+    for (unsigned i = 0; i < NIR25_SKULL_COUNT; ++i) {
+        candidate.points[i] = add(pose.center, rotate(candidate.axes, problem.centered[i]));
+        if (!finite_vec(candidate.points[i]))
+            return;
+    }
+    /* Accept the refined pose only when the IRLS improved its own objective
+     * and the candidate beats the legacy similarity pose on that same robust
+     * objective (Huber + anatomical weights) -- never on raw L2 SSE, which
+     * the weighted fit does not minimize. Otherwise the legacy fit and its
+     * error are preserved untouched. The reported error is always the strict
+     * unweighted skull_rmse() over every triangulated point: articulated
+     * outliers still raise it and trip NIR25_CUTOFF_REPROJ_RMSE_TOO_HIGH,
+     * keeping the laser gate fail-closed. */
+    double candidate_cost, candidate_rmse;
+    if (cur_sse < base_cost &&
+        metric_huber_cost(c, in, r, candidate.points, &candidate_cost) &&
+        candidate_cost < legacy_cost &&
+        skull_rmse(c, in, r, &candidate, &candidate_rmse)) {
+        *fit = candidate;
+        *rmse = candidate_rmse;
+    }
 }
 
 static bool orient_normal(vec3 a, vec3 b, vec3 reference, vec3 *normal)
@@ -296,7 +584,8 @@ static bool neck_axes(const nir25_frame_result_t *r, vec3 *x, vec3 *z)
 
 static bool target_geometry(nir25_frame_result_t *r, bool fitted, const skull_fit *fit,
                             bool eye_centers, const vec3 eyes[2], const nir25_gate_input_t *g,
-                            bool motion_valid, double movement)
+                            bool motion_valid, double movement, double radius,
+                            const double eye_radius[2])
 {
     const unsigned id = r->target_id;
     /* Ordered triangle anchors from the v1 target table. */
@@ -338,7 +627,10 @@ static bool target_geometry(nir25_frame_result_t *r, bool fitted, const skull_fi
             if (!unit(reverse, 0, &toward_nose) ||
                 !(dot(up, toward_nose) > NIR25_GEOMETRY_EPS))
                 return false;
-            double y_max = fmin(dot(up, eyes[0]), dot(up, eyes[1])) -
+            /* The legacy clearance already accounts for the base radius,
+             * movement and the oblique spot footprint. Apply the margin per eye. */
+            double y_max = fmin(dot(up, eyes[0]) - (eye_radius[0] - radius),
+                                dot(up, eyes[1]) - (eye_radius[1] - radius)) -
                            NIR25_EYE_BASE_RADIUS_MM - movement -
                            g->spot_reff_mm/NIR25_COS_LIMIT - g->eyelid_clearance_mm;
             double offset = (dot(up, a) - y_max)/dot(up, reverse);
@@ -448,6 +740,8 @@ void nir25_evaluate(nir25_session_t *s, const nir25_frame_input_t *in, nir25_fra
                  !skull_rmse(&s->calibration, in, r, &fit, &safe->reproj_rmse_px))
             reasons |= NIR25_CUTOFF_INVALID_SKULL_FIT;
         else {
+            if (s->personal_template_loaded)
+                refine_metric_skull(s, in, r, &fit, &safe->reproj_rmse_px);
             fitted = true;
             safe->reproj_valid = true;
             if (safe->reproj_rmse_px > NIR25_MAX_REPROJ_RMSE_PX)
@@ -463,15 +757,25 @@ void nir25_evaluate(nir25_session_t *s, const nir25_frame_input_t *in, nir25_fra
 
     vec3 eyes[2] = {zero_vec, zero_vec};
     bool eye_valid[2] = {false, false};
+    bool eye_triangulated[2] = {false, false};
+    bool eye_model_filled[2] = {false, false};
+    double eye_radius[2] = {radius, radius};
     if (fitted) {
         vec3 recess = mul(fit.axes[2], NIR25_EYE_RECESS_DEPTH_MM);
         for (unsigned i = 0; i < 2; ++i) {
             unsigned j = 2*i;
+            eye_triangulated[i] = r->points[j].source == NIR25_SOURCE_TRIANGULATED &&
+                                  r->points[j + 1].source == NIR25_SOURCE_TRIANGULATED;
             if (have(r, j) && have(r, j + 1)) {
                 eyes[i] = sub(mid(point_at(r, j), point_at(r, j + 1)), recess);
                 eye_valid[i] = finite_vec(eyes[i]);
                 if (!eye_valid[i])
                     reasons |= NIR25_CUTOFF_INVALID_SKULL_FIT;
+            }
+            eye_model_filled[i] = eye_valid[i] && !eye_triangulated[i];
+            if (s->personal_template_loaded && eye_model_filled[i]) {
+                eye_radius[i] = radius + fmax(8.0, 2.5 * safe->reproj_rmse_px);
+                safe->guidance_flags |= NIR25_GUIDANCE_PROFILE_MODEL_EYE;
             }
         }
     }
@@ -480,10 +784,11 @@ void nir25_evaluate(nir25_session_t *s, const nir25_frame_input_t *in, nir25_fra
         safe->eye_spheres_valid = true;
         save_vec(safe->left_eye_center_cam0_mm, eyes[0]);
         save_vec(safe->right_eye_center_cam0_mm, eyes[1]);
-        safe->eye_safe_radius_mm = radius;
+        safe->eye_safe_radius_mm = fmax(eye_radius[0], eye_radius[1]);
     }
 
-    bool target_valid = target_geometry(r, fitted, &fit, eye_centers, eyes, g, motion_valid, movement);
+    bool target_valid = target_geometry(r, fitted, &fit, eye_centers, eyes, g,
+                                        motion_valid, movement, radius, eye_radius);
     vec3 origin = vec(g->beam_origin_cam0_mm), planned = zero_vec;
     bool origin_valid = s->beam_verified && timestamp_valid && finite_vec(origin);
     bool actual_valid = origin_valid && direction_valid;
@@ -494,8 +799,8 @@ void nir25_evaluate(nir25_session_t *s, const nir25_frame_input_t *in, nir25_fra
 
     if (motion_valid && origin_valid)
         for (unsigned i = 0; i < 2; ++i)
-            if (eye_valid[i] && ((actual_valid && ray_intrudes(origin, actual, eyes[i], radius)) ||
-                (planned_valid && ray_intrudes(origin, planned, eyes[i], radius))))
+            if (eye_valid[i] && ((actual_valid && ray_intrudes(origin, actual, eyes[i], eye_radius[i])) ||
+                (planned_valid && ray_intrudes(origin, planned, eyes[i], eye_radius[i]))))
                 reasons |= NIR25_CUTOFF_EYE_SPHERE_INTRUSION;
 
     if (planned_valid && actual_valid) {

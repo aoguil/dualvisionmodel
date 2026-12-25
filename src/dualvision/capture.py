@@ -62,6 +62,29 @@ _BAYER_TO_CV2: dict[str, int] = {
 _V4L2_VERBOSE_RE = re.compile(
     r"idx:\s*(\d+)\s+seq:\s*(\d+)\s+bytesused:\s*(\d+)\s+ts:\s*(\d+\.\d+)"
 )
+_V4L2_WH_RE = re.compile(r"Width/Height\s*:\s*(\d+)\s*/\s*(\d+)")
+_V4L2_PIXFMT_RE = re.compile(r"Pixel Format\s*:\s*'([A-Z0-9]{4})'")
+_V4L2_BPL_RE = re.compile(r"Bytes per Line\s*:\s*(\d+)")
+
+
+def parse_v4l2_fmt_video(output_text: str) -> dict[str, Any] | None:
+    """Parse ``v4l2-ctl --get-fmt-video`` into width, height, stride, and pixelformat."""
+    m_wh = _V4L2_WH_RE.search(output_text)
+    if not m_wh:
+        return None
+    width, height = int(m_wh.group(1)), int(m_wh.group(2))
+    if width < 320 or height < 240 or width % 4 != 0:
+        return None
+    m_pf = _V4L2_PIXFMT_RE.search(output_text)
+    pixfmt = m_pf.group(1).upper() if m_pf else ""
+    if pixfmt not in _BAYER_TO_CV2:
+        return None
+    min_bpl = (width * 5) // 4
+    m_bpl = _V4L2_BPL_RE.search(output_text)
+    stride = int(m_bpl.group(1)) if m_bpl else ((min_bpl + 255) // 256) * 256
+    if stride < min_bpl:
+        stride = ((min_bpl + 255) // 256) * 256
+    return {"width": width, "height": height, "stride": stride, "pixelformat": pixfmt}
 
 
 @dataclass
@@ -151,6 +174,36 @@ def unpack_rkcif_raw10(
     out[:, 2::4] = (b2 >> 4) | ((b3 & 0x3F) << 4)
     out[:, 3::4] = (b3 >> 6) | (b4 << 2)
     return out
+
+
+def unpack_rkcif_raw12(
+    raw_bytes: bytes | bytearray | memoryview,
+    width: int,
+    height: int,
+    stride: int | None = None,
+) -> np.ndarray:
+    """Unpack Rockchip ``rkcif`` ``compact:disable`` low-aligned LE16 12-bit Bayer to 10-bit ``uint16 (H, W)``.
+
+    Each 12-bit pixel occupies 2 bytes little-endian (``[0, 4095]``) and is right-shifted
+    by 2 bits into ``[0, 1023]`` so ``demosaic_and_normalize_raw10`` processes RAW10 and
+    RAW12 sensors through a unified pipeline.
+    """
+    if width <= 0 or height <= 0 or width % 2 != 0:
+        raise ValueError(f"width ({width}) must be positive even and height ({height}) > 0")
+    active_bytes = width * 2
+    buf = memoryview(raw_bytes)
+    if stride is None:
+        if len(buf) % height != 0:
+            raise ValueError(f"Buffer length {len(buf)} is not divisible by height {height}")
+        stride = len(buf) // height
+    if stride < active_bytes:
+        raise ValueError(f"Stride {stride} < active row bytes {active_bytes}")
+    expected_bytes = height * stride
+    if len(buf) != expected_bytes:
+        raise ValueError(f"Expected {expected_bytes} bytes ({height}x{stride}), got {len(buf)}")
+    rows = np.frombuffer(buf, dtype=np.uint8).reshape(height, stride)[:, :active_bytes]
+    raw12 = np.ascontiguousarray(rows).view("<u2").reshape(height, width)
+    return ((raw12 & 0x0FFF) >> 2).astype(np.uint16, copy=False)
 
 
 def pack_rkcif_raw10(raw10: np.ndarray, stride: int | None = None) -> bytes:
@@ -809,6 +862,40 @@ class RV1126BAdbFrameSource(FrameSource):
             if cleanup_err is not None:
                 raise cleanup_err
 
+    def _resolve_live_camera_specs(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Probe active V4L2 formats on /dev/video1 & /dev/video12, falling back to defaults."""
+        cam0 = dict(CAM0_DEFAULTS)
+        cam1 = dict(CAM1_DEFAULTS)
+        try:
+            probe = self._run_adb_shell(
+                f"v4l2-ctl -d {cam0['device']} --get-fmt-video 2>/dev/null; "
+                "printf '__CAM1_FMT__\\n'; "
+                f"v4l2-ctl -d {cam1['device']} --get-fmt-video 2>/dev/null",
+                check=False,
+            )
+            if probe.returncode == 0 and "__CAM1_FMT__" in probe.stdout:
+                part0, part1 = probe.stdout.split("__CAM1_FMT__", 1)
+                parsed0 = parse_v4l2_fmt_video(part0)
+                parsed1 = parse_v4l2_fmt_video(part1)
+                if parsed0 is not None:
+                    cam0.update(parsed0)
+                    if (parsed0["width"], parsed0["height"], parsed0["pixelformat"]) == (3840, 2160, "RG10"):
+                        cam0["sensor_id"] = "cam0_gc8613"
+                        cam0["flip"] = "none"
+                    elif (parsed0["width"], parsed0["height"], parsed0["pixelformat"]) != (
+                        CAM0_DEFAULTS["width"], CAM0_DEFAULTS["height"], CAM0_DEFAULTS["pixelformat"]
+                    ):
+                        cam0["sensor_id"] = f"cam0_{parsed0['width']}x{parsed0['height']}_{parsed0['pixelformat'].lower()}"
+                if parsed1 is not None:
+                    cam1.update(parsed1)
+                    if (parsed1["width"], parsed1["height"], parsed1["pixelformat"]) != (
+                        CAM1_DEFAULTS["width"], CAM1_DEFAULTS["height"], CAM1_DEFAULTS["pixelformat"]
+                    ):
+                        cam1["sensor_id"] = f"cam1_{parsed1['width']}x{parsed1['height']}_{parsed1['pixelformat'].lower()}"
+        except Exception:
+            pass
+        return cam0, cam1
+
     def _burst_locked(
         self,
         count: int,
@@ -825,9 +912,10 @@ class RV1126BAdbFrameSource(FrameSource):
         if margin < 0:
             raise ValueError(f"capture_margin must be nonnegative, got {margin}")
 
+        cam0_spec, cam1_spec = self._resolve_live_camera_specs()
         stream_count = count + margin
-        frame0_bytes = CAM0_DEFAULTS["height"] * CAM0_DEFAULTS["stride"]
-        frame1_bytes = CAM1_DEFAULTS["height"] * CAM1_DEFAULTS["stride"]
+        frame0_bytes = cam0_spec["height"] * cam0_spec["stride"]
+        frame1_bytes = cam1_spec["height"] * cam1_spec["stride"]
         expected0_bytes = stream_count * frame0_bytes
         expected1_bytes = stream_count * frame1_bytes
 
@@ -866,7 +954,7 @@ class RV1126BAdbFrameSource(FrameSource):
 
             cam0_stubs = [
                 CameraFrame(
-                    sensor_id=CAM0_DEFAULTS["sensor_id"],
+                    sensor_id=cam0_spec["sensor_id"],
                     image_bgr=np.empty((0,), dtype=np.uint8),
                     timestamp_ms=entry["timestamp_ms"],
                     frame_index=entry["seq"],
@@ -876,7 +964,7 @@ class RV1126BAdbFrameSource(FrameSource):
             ]
             cam1_stubs = [
                 CameraFrame(
-                    sensor_id=CAM1_DEFAULTS["sensor_id"],
+                    sensor_id=cam1_spec["sensor_id"],
                     image_bgr=np.empty((0,), dtype=np.uint8),
                     timestamp_ms=entry["timestamp_ms"],
                     frame_index=entry["seq"],
@@ -935,23 +1023,28 @@ class RV1126BAdbFrameSource(FrameSource):
 
             raw10_0 = unpack_rkcif_raw10(
                 chunk0,
-                width=CAM0_DEFAULTS["width"],
-                height=CAM0_DEFAULTS["height"],
-                stride=CAM0_DEFAULTS["stride"],
+                width=cam0_spec["width"],
+                height=cam0_spec["height"],
+                stride=cam0_spec["stride"],
             )
             raw10_1 = unpack_rkcif_raw10(
                 chunk1,
-                width=CAM1_DEFAULTS["width"],
-                height=CAM1_DEFAULTS["height"],
-                stride=CAM1_DEFAULTS["stride"],
+                width=cam1_spec["width"],
+                height=cam1_spec["height"],
+                stride=cam1_spec["stride"],
             )
 
             bl0 = estimate_raw10_black_level(raw10_0, self.cam0_black_level)
             bl1 = estimate_raw10_black_level(raw10_1, self.cam1_black_level)
+            eff_cam0_flip = (
+                cam0_spec["flip"]
+                if (cam0_spec.get("sensor_id") == "cam0_gc8613" and self.cam0_flip == CAM0_DEFAULTS["flip"])
+                else self.cam0_flip
+            )
             bgr0 = demosaic_and_normalize_raw10(
                 raw10_0,
-                pixelformat=CAM0_DEFAULTS["pixelformat"],
-                flip=self.cam0_flip,
+                pixelformat=cam0_spec["pixelformat"],
+                flip=eff_cam0_flip,
                 auto_wb=self.auto_wb,
                 gamma=self.gamma,
                 auto_exposure=self.auto_exposure,
@@ -959,7 +1052,7 @@ class RV1126BAdbFrameSource(FrameSource):
             )
             bgr1 = demosaic_and_normalize_raw10(
                 raw10_1,
-                pixelformat=CAM1_DEFAULTS["pixelformat"],
+                pixelformat=cam1_spec["pixelformat"],
                 flip=self.cam1_flip,
                 auto_wb=self.auto_wb,
                 gamma=self.gamma,
@@ -968,26 +1061,28 @@ class RV1126BAdbFrameSource(FrameSource):
             )
 
             cam0_frame = CameraFrame(
-                sensor_id=CAM0_DEFAULTS["sensor_id"],
+                sensor_id=cam0_spec["sensor_id"],
                 image_bgr=bgr0,
                 timestamp_ms=stub_pair.cam0.timestamp_ms,
                 frame_index=stub_pair.cam0.frame_index,
                 raw_metadata={
                     **stub_pair.cam0.raw_metadata,
+                    "pixelformat": cam0_spec["pixelformat"],
                     "raw10_min": int(raw10_0.min()),
                     "raw10_max": int(raw10_0.max()),
                     "raw10_mean": float(raw10_0.mean()),
                     "black_level": float(bl0),
-                    "flip": self.cam0_flip,
+                    "flip": eff_cam0_flip,
                 },
             )
             cam1_frame = CameraFrame(
-                sensor_id=CAM1_DEFAULTS["sensor_id"],
+                sensor_id=cam1_spec["sensor_id"],
                 image_bgr=bgr1,
                 timestamp_ms=stub_pair.cam1.timestamp_ms,
                 frame_index=stub_pair.cam1.frame_index,
                 raw_metadata={
                     **stub_pair.cam1.raw_metadata,
+                    "pixelformat": cam1_spec["pixelformat"],
                     "raw10_min": int(raw10_1.min()),
                     "raw10_max": int(raw10_1.max()),
                     "raw10_mean": float(raw10_1.mean()),

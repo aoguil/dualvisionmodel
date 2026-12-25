@@ -88,6 +88,9 @@ static inline vec3 transform_transpose(const double r[9], vec3 p)
     return add(add(mul(vec(r), p.x), mul(vec(r + 3), p.y)), mul(vec(r + 6), p.z));
 }
 
+/* Undistorted optical ray, normalized to z = 1. */
+bool nir25_undistort(const double k[9], const double d[5],
+                     const nir25_observation_2d_t *o, vec3 *ray);
 bool nir25_project(const nir25_calibration_t *c, unsigned cam, vec3 p, double uv[2]);
 bool nir25_triangulate(const nir25_session_t *s, const nir25_frame_input_t *in,
                        unsigned i, vec3 *out);

@@ -94,6 +94,7 @@ class CutoffReason(IntFlag):
 class GuidanceFlag(IntFlag):
     NONE = 0
     TURN_HEAD = 1 << 0
+    PROFILE_MODEL_EYE = 1 << 1
 
 
 class MessageKind(IntEnum):
