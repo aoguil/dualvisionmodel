@@ -927,11 +927,11 @@ void dv_vspot_follow_step(dv_vspot_follower_t *f,
     const uint64_t kPatrolSafetyMaxUs = UINT64_C(60000000); /* 60s safety backstop only */
     const double kPatrolYawLimitDeg = 140.0;
     const double kPatrolRoundTripMinDeg = 540.0; /* ~1 full [-140,+140] round trip */
-    const double kPatrolPitchLowDeg = 16.0;
-    const double kPatrolPitchHighDeg = 40.0;
-    const double kPatrolPitchMidDeg = 28.0;
+    const double kPatrolPitchLowDeg = 15.0;
+    const double kPatrolPitchHighDeg = 45.0;
+    const double kPatrolPitchMidDeg = 30.0;
     const double kPatrolYawDps = 20.0;
-    const double kPatrolPitchDps = 20.0;
+    const double kPatrolPitchDps = 15.0;
 
     if (has_target) {
         f->lost_since_us = 0u;
@@ -1001,8 +1001,10 @@ void dv_vspot_follow_step(dv_vspot_follower_t *f,
                 } else if (exit_pitch_dir < 0) {
                     f->patrol_target_pitch_deg = kPatrolPitchLowDeg;
                 } else {
+                    /* Start nodding away from the current pitch half so we immediately sweep
+                     * across the opposite vertical band instead of stalling at one end. */
                     f->patrol_target_pitch_deg =
-                        (f->patrol_pitch_deg >= kPatrolPitchMidDeg) ? kPatrolPitchHighDeg : kPatrolPitchLowDeg;
+                        (f->patrol_pitch_deg >= kPatrolPitchMidDeg) ? kPatrolPitchLowDeg : kPatrolPitchHighDeg;
                 }
                 if (exit_yaw_dir != 0) {
                     f->patrol_dir = exit_yaw_dir;
@@ -1083,13 +1085,20 @@ void dv_vspot_follow_step(dv_vspot_follower_t *f,
                 /* Hold steady briefly after single-cam glimpse so blur clears and stereo locks. */
                 tgt_src = "patrol_catch_hold";
             } else {
-                /* 2-layer serpentine sweep: settle Pitch to active layer (16 or 40 deg),
-                 * sweep Yaw across [-45, +45], and flip Pitch layer at each turnaround. */
+                /* Continuous wave sweep: nod Pitch smoothly between [15, 45] deg at 15 deg/s
+                 * (2.0s per stroke, covering ~74 deg vertical FOV well inside the 3.58s wide-cam
+                 * horizontal dwell) while sweeping Yaw across [-140, +140] at 20 deg/s. */
                 double dp = f->patrol_target_pitch_deg - f->patrol_pitch_deg;
                 double max_dp = kPatrolPitchDps * dt;
-                if (dp > max_dp) dp = max_dp;
-                if (dp < -max_dp) dp = -max_dp;
-                f->patrol_pitch_deg += dp;
+                if (fabs(dp) <= max_dp + 1e-6) {
+                    f->patrol_pitch_deg = f->patrol_target_pitch_deg;
+                    f->patrol_target_pitch_deg =
+                        (f->patrol_target_pitch_deg >= kPatrolPitchMidDeg)
+                            ? kPatrolPitchLowDeg
+                            : kPatrolPitchHighDeg;
+                } else {
+                    f->patrol_pitch_deg += (dp > 0.0) ? max_dp : -max_dp;
+                }
 
                 double prev_y = f->patrol_yaw_deg;
                 f->patrol_yaw_deg += (double)f->patrol_dir * kPatrolYawDps * dt;
@@ -1126,10 +1135,6 @@ void dv_vspot_follow_step(dv_vspot_follower_t *f,
                         pthread_mutex_unlock(&f->mu);
                         return;
                     }
-                    f->patrol_target_pitch_deg =
-                        (f->patrol_target_pitch_deg >= kPatrolPitchMidDeg)
-                            ? kPatrolPitchLowDeg
-                            : kPatrolPitchHighDeg;
                 }
                 tgt_src = (f->patrol_target_pitch_deg >= kPatrolPitchMidDeg)
                               ? "patrol_high"

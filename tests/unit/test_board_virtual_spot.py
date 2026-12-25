@@ -354,18 +354,30 @@ int main(void) {
     dv_vspot_follow_step(&f, &snap, &cal, 10600000u, fake_aa);
     assert(g_last.yaw_deg < yaw_l0 - 1.0);
     assert(strcmp(st.target_source, "patrol_low") == 0);
-    /* Must NOT stop at 10s; keeps sweeping until 1 full [-140,+140] round trip finishes */
+    /* Must NOT stop at 10s; keeps sweeping until 1 full [-140,+140] round trip finishes,
+     * while Pitch continuously nods between [15, 45] deg. */
     uint64_t t_pat = 10600000u;
+    double min_p = 999.0, max_p = -999.0;
+    int pitch_flips = 0;
+    bool prev_high = false;
     for (int k = 0; k < 420; ++k) {
         t_pat += 100000u; /* +0.1s per step (max 42s at 20 deg/s) */
         dv_vspot_follow_step(&f, &snap, &cal, t_pat, fake_aa);
         dv_vspot_follow_get_status(&f, &st);
+        if (strcmp(st.state, "PATROL") == 0) {
+            if (g_last.pitch_deg < min_p) min_p = g_last.pitch_deg;
+            if (g_last.pitch_deg > max_p) max_p = g_last.pitch_deg;
+            bool is_high = (strcmp(st.target_source, "patrol_high") == 0);
+            if (k > 0 && is_high != prev_high) pitch_flips++;
+            prev_high = is_high;
+        }
         if (k == 100) {
             /* At +10s of patrol, still actively patrolling (no premature 10s cutoff) */
             assert(strcmp(st.state, "PATROL") == 0);
         }
         if (strcmp(st.state, "IDLE") == 0) break;
     }
+    assert(min_p <= 15.1 && max_p >= 44.9 && pitch_flips >= 6);
     assert(st.active == false && strcmp(st.state, "IDLE") == 0);
     assert(strcmp(st.last_error, "patrol_roundtrip_done") == 0);
     assert(g_last.active == false && g_last.motor_on == false);
