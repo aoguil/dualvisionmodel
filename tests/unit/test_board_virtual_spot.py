@@ -1674,3 +1674,238 @@ int main(void) {
     assert out.stdout.strip() == "OK"
 
 
+def test_aa55_independent_light_control_and_follow_coexistence(tmp_path: Path) -> None:
+    """Verify decoupled RED (pure PB1 on/off) & IR (0..1500mA) work both in IDLE and during follow."""
+    harness_c = tmp_path / "light_harness.c"
+    harness_bin = tmp_path / "light_harness"
+    harness_c.write_text(
+        r"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
+#include <pty.h>
+#endif
+#include "dualvisiond/aa55_follow.h"
+#include "dualvisiond/virtual_spot.h"
+
+static uint8_t crc8(const uint8_t *d, size_t n) {
+    uint8_t c = 0;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= d[i];
+        for (int b = 0; b < 8; ++b) c = (c & 0x80u) ? (uint8_t)((c << 1) ^ 0x07u) : (uint8_t)(c << 1);
+    }
+    return c;
+}
+
+static uint64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+typedef struct {
+    int master_fd;
+    pthread_mutex_t mu;
+    bool stop;
+    uint8_t last_ctl;
+    uint16_t last_red_ma;
+    uint16_t last_ir_ma;
+    uint16_t act_ir_ma;
+    int rx_count;
+} light_peer_t;
+
+static void *peer_fn(void *arg) {
+    light_peer_t *p = (light_peer_t *)arg;
+    uint8_t rx[256];
+    size_t used = 0;
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        bool stop = p->stop;
+        pthread_mutex_unlock(&p->mu);
+        if (stop) break;
+        ssize_t n = read(p->master_fd, rx + used, sizeof(rx) - used);
+        if (n > 0) {
+            used += (size_t)n;
+            while (used >= 4) {
+                if (rx[0] == 0xAAu && rx[1] == 0x55u && rx[2] == 0x01u && (rx[3] == 7u || rx[3] == 11u)) {
+                    size_t flen = 5u + rx[3];
+                    if (used < flen) break;
+                    if (crc8(rx, flen - 1u) == rx[flen - 1u]) {
+                        uint8_t ctl = rx[10];
+                        uint16_t rma = (rx[3] == 11u) ? (uint16_t)(rx[11] | (rx[12] << 8)) : 0u;
+                        uint16_t ima = (rx[3] == 11u) ? (uint16_t)(rx[13] | (rx[14] << 8)) : 0u;
+                        pthread_mutex_lock(&p->mu);
+                        p->last_ctl = ctl;
+                        p->last_red_ma = rma;
+                        p->last_ir_ma = ima;
+                        p->act_ir_ma = (ctl & 0x04u) ? ima : 0u;
+                        uint16_t rep_ir = p->act_ir_ma;
+                        p->rx_count++;
+                        pthread_mutex_unlock(&p->mu);
+
+                        uint8_t rep[21];
+                        memset(rep, 0, sizeof(rep));
+                        rep[0] = 0xAAu; rep[1] = 0x55u; rep[2] = 0x81u; rep[3] = 16u;
+                        rep[6] = 250u; rep[7] = 0u; /* pitch=25.0 deg */
+                        rep[9] = 0x02u; /* PITCH_SOFT legacy flag */
+                        rep[10] = (uint8_t)(rep_ir & 0xFFu);
+                        rep[11] = (uint8_t)((rep_ir >> 8) & 0xFFu);
+                        rep[12] = 2u;   /* HOMING_STATE_DONE */
+                        rep[13] = 0x06u;
+                        rep[14] = 1u;
+                        rep[20] = crc8(rep, 20u);
+                        ssize_t w = write(p->master_fd, rep, sizeof(rep));
+                        (void)w;
+                        memmove(rx, rx + flen, used - flen);
+                        used -= flen;
+                        continue;
+                    }
+                }
+                memmove(rx, rx + 1, used - 1);
+                used--;
+            }
+        } else {
+            sleep_ms(2);
+        }
+    }
+    return NULL;
+}
+
+int main(void) {
+    int mfd = -1, sfd = -1;
+    char sname[128] = {0};
+    assert(openpty(&mfd, &sfd, sname, NULL, NULL) == 0);
+    fcntl(mfd, F_SETFL, fcntl(mfd, F_GETFL, 0) | O_NONBLOCK);
+    close(sfd);
+
+    light_peer_t peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.master_fd = mfd;
+    pthread_mutex_init(&peer.mu, NULL);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, peer_fn, &peer) == 0);
+
+    aa55_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.v12 = true;
+    aa55_link *aa = aa55_start_configured(sname, NULL, opts);
+    assert(aa != NULL);
+
+    dv_aa55_telemetry_t tele;
+    bool ok = false;
+    for (int i = 0; i < 60; ++i) {
+        aa55_get_telemetry(aa, &tele);
+        if (tele.link_ok && tele.v13_homing_valid) { ok = true; break; }
+        sleep_ms(10);
+    }
+    assert(ok);
+
+    /* 1. Motor IDLE + independent RED ON + IR 650 mA */
+    aa55_light_cmd_t lc = {.active = true, .red_on = true, .ir_on = true, .ir_ma = 650};
+    aa55_set_light_manual(aa, &lc);
+    sleep_ms(90);
+    aa55_get_telemetry(aa, &tele);
+    pthread_mutex_lock(&peer.mu);
+    assert(peer.last_ctl == (0x02u | 0x04u | 0x20u)); /* RED | IR | IMA, motor OFF */
+    assert(peer.last_red_ma == 0u);
+    assert(peer.last_ir_ma == 650u);
+    pthread_mutex_unlock(&peer.mu);
+    assert(tele.cmd_red_on == true && tele.cmd_ir_on == true);
+    assert(tele.cmd_ir_ma == 650u && tele.act_ir_ma == 650u);
+    assert(tele.light_manual_active == true);
+
+    /* 2. Start virtual-spot motor follow (which passes red_on=false, ir_on=false):
+     *    independent light override MUST survive while motor START bit turns ON! */
+    dv_vspot_follower_t follower;
+    dv_vspot_follow_init(&follower, NULL);
+    assert(dv_vspot_follow_start(&follower, NIR25_P6_NOSE_TIP, NULL));
+    dv_status_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.seq = 1u; snap.stereo_pair_id = 1u; snap.aa55 = tele;
+    snap.cam0_ts.normalized_ts_us = mono_us();
+    snap.cam1_ts.normalized_ts_us = snap.cam0_ts.normalized_ts_us;
+    snap.nir25.points[NIR25_P6_NOSE_TIP].source = NIR25_SOURCE_TRIANGULATED;
+    snap.nir25.points[NIR25_P6_NOSE_TIP].xyz_cam0_mm[0] = 60.0;
+    snap.nir25.points[NIR25_P6_NOSE_TIP].xyz_cam0_mm[1] = 3.1;
+    snap.nir25.points[NIR25_P6_NOSE_TIP].xyz_cam0_mm[2] = 600.0;
+    dv_vspot_follow_step(&follower, &snap, NULL, mono_us(), aa);
+    sleep_ms(90);
+    pthread_mutex_lock(&peer.mu);
+    assert(peer.last_ctl == (0x01u | 0x02u | 0x04u | 0x20u)); /* START | RED | IR | IMA */
+    assert(peer.last_ir_ma == 650u);
+    pthread_mutex_unlock(&peer.mu);
+
+    /* 3. Set IR = 0 mA while ir_on=true -> MUST clear CTL_BIT_IR (no STM32 0mA dim glow),
+     *    while keeping RED ON and motor START ON! */
+    lc.ir_ma = 0;
+    aa55_set_light_manual(aa, &lc);
+    sleep_ms(90);
+    pthread_mutex_lock(&peer.mu);
+    assert((peer.last_ctl & 0x04u) == 0u);
+    assert((peer.last_ctl & 0x02u) == 0x02u);
+    assert((peer.last_ctl & 0x01u) == 0x01u);
+    assert(peer.last_ir_ma == 0u);
+    pthread_mutex_unlock(&peer.mu);
+
+    /* 4. Turn off light channel -> both RED and IR off while motor follow keeps running */
+    aa55_light_cmd_t lc_off = {.active = false};
+    aa55_set_light_manual(aa, &lc_off);
+    sleep_ms(90);
+    pthread_mutex_lock(&peer.mu);
+    assert((peer.last_ctl & (0x02u | 0x04u)) == 0u);
+    assert((peer.last_ctl & 0x01u) == 0x01u);
+    peer.stop = true;
+    pthread_mutex_unlock(&peer.mu);
+
+    dv_vspot_follow_destroy(&follower, aa);
+    aa55_stop(aa);
+    pthread_join(th, NULL);
+    pthread_mutex_destroy(&peer.mu);
+    close(mfd);
+    printf("OK\n");
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        [
+            "clang",
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(REPO_ROOT / "edge"),
+            "-pthread",
+            str(harness_c),
+            str(REPO_ROOT / "edge" / "dualvisiond" / "aa55_follow.c"),
+            str(REPO_ROOT / "edge" / "dualvisiond" / "virtual_spot.c"),
+            str(REPO_ROOT / "edge" / "dualvisiond" / "voa_shadow.c"),
+            "-lm",
+            "-o",
+            str(harness_bin),
+        ],
+        check=True,
+    )
+    out = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True, timeout=10)
+    assert out.stdout.strip() == "OK"
+
+

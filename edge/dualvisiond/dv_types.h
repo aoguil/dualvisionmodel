@@ -188,6 +188,7 @@ typedef struct dv_aa55_telemetry {
     uint8_t last_ctl;
     double cmd_yaw_deg, cmd_pitch_deg, act_yaw_deg, act_pitch_deg;
     uint16_t cmd_red_ma, cmd_ir_ma, act_red_ma, act_ir_ma;
+    bool cmd_red_on, cmd_ir_on, light_manual_active;
     bool current_valid, batt_valid;
     bool web_dark, dark_ready, dark_fault;
     uint32_t control_epoch;

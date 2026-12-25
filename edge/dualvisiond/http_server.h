@@ -33,6 +33,15 @@ typedef struct dv_aa55_manual_req {
 
 typedef void (*dv_aa55_manual_fn)(const dv_aa55_manual_req_t *req, void *user_ctx);
 
+typedef struct dv_aa55_light_req {
+    bool active;
+    bool red_on;
+    bool ir_on;
+    int ir_ma;
+} dv_aa55_light_req_t;
+
+typedef void (*dv_aa55_light_fn)(const dv_aa55_light_req_t *req, void *user_ctx);
+
 typedef bool (*dv_vspot_follow_action_fn)(const char *action, int target_idx,
                                           dv_vspot_follow_status_t *out, void *user_ctx);
 
@@ -140,6 +149,7 @@ void dv_http_trial_on_idle(dv_http_server_t *srv, uint64_t now_us);
 /* Thread-safe registration of manual AA55 motor/light override callback.
  * Pass cb=NULL before destroying the backing aa55_link. */
 void dv_http_set_aa55_manual(dv_http_server_t *srv, dv_aa55_manual_fn cb, void *user_ctx);
+void dv_http_set_aa55_light(dv_http_server_t *srv, dv_aa55_light_fn cb, void *user_ctx);
 
 /* Thread-safe registration & publishing for 100% board-computed virtual-spot HTTP endpoints.
  * Passing cb=NULL immediately rejects new follow requests and blocks until all already-entered

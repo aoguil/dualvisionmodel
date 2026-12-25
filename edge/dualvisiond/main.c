@@ -63,6 +63,7 @@ static void dv_on_http_aa55_manual(const dv_aa55_manual_req_t *req, void *user_c
         return;
     }
     aa55_manual_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
     cmd.active = req->active;
     cmd.motor_on = req->motor_on;
     cmd.red_on = req->red_on;
@@ -72,6 +73,20 @@ static void dv_on_http_aa55_manual(const dv_aa55_manual_req_t *req, void *user_c
     cmd.red_ma = req->red_ma;
     cmd.ir_ma = req->ir_ma;
     aa55_set_manual(follow, &cmd);
+}
+
+static void dv_on_http_aa55_light(const dv_aa55_light_req_t *req, void *user_ctx) {
+    aa55_link *follow = (aa55_link *)user_ctx;
+    if (!follow || !req) {
+        return;
+    }
+    aa55_light_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.active = req->active;
+    cmd.red_on = req->red_on;
+    cmd.ir_on = req->ir_on;
+    cmd.ir_ma = req->ir_ma;
+    aa55_set_light_manual(follow, &cmd);
 }
 
 typedef struct dv_vspot_cb_ctx {
@@ -1015,7 +1030,10 @@ int main(int argc, char **argv) {
         fprintf(stderr,"AA55 %s signs=%s\n",follow_path,follow_signs?follow_signs:"monitor");
         if (http) {
             dv_http_set_follow_control(http, aa55_web_control, follow);
-            if (!aa.web_dark) dv_http_set_aa55_manual(http, dv_on_http_aa55_manual, follow);
+            if (!aa.web_dark) {
+                dv_http_set_aa55_manual(http, dv_on_http_aa55_manual, follow);
+                dv_http_set_aa55_light(http, dv_on_http_aa55_light, follow);
+            }
         }
     }
     vspot_cb_ctx.aa = follow;
@@ -1715,6 +1733,7 @@ cleanup:
     if (http) {
         dv_http_set_follow_control(http, NULL, NULL);
         dv_http_set_aa55_manual(http, NULL, NULL);
+        dv_http_set_aa55_light(http, NULL, NULL);
         dv_http_set_vspot_follow(http, NULL, NULL);
     }
     dv_vspot_follow_destroy(&vspot_follower, follow);

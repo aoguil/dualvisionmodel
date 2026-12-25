@@ -260,6 +260,8 @@ struct dv_http_server {
     void *follow_ctx;
     dv_aa55_manual_fn aa55_manual_cb;
     void *aa55_manual_ctx;
+    dv_aa55_light_fn aa55_light_cb;
+    void *aa55_light_ctx;
     dv_vspot_follow_action_fn vspot_follow_cb;
     void *vspot_follow_ctx;
     pthread_cond_t vspot_cb_cv;
@@ -895,12 +897,18 @@ static void dv_format_vspot_state_json(const dv_status_snapshot_t *s,
 
     dv_sb_append_fmt(sb,
         ",\"aa55\":{\"link_ok\":%s,\"act_yaw_deg\":%.2f,\"act_pitch_deg\":%.2f,\"status_ts_us\":%" PRIu64
+        ",\"cmd_red_on\":%s,\"cmd_ir_on\":%s,\"cmd_ir_ma\":%u,\"act_ir_ma\":%u,\"light_manual_active\":%s"
         ",\"v13_homing_valid\":%s,\"homing_state\":%u,\"status_flags\":%u"
         ",\"frame_ref_established\":%s,\"home_epoch\":%u,\"encoder_sample_ts_ms\":%" PRIu32 "}",
         dv_bool_str(s->aa55.link_ok),
         isfinite(s->aa55.act_yaw_deg) ? s->aa55.act_yaw_deg : 0.0,
         isfinite(s->aa55.act_pitch_deg) ? s->aa55.act_pitch_deg : 0.0,
         s->aa55.status_ts_us,
+        dv_bool_str(s->aa55.cmd_red_on),
+        dv_bool_str(s->aa55.cmd_ir_on),
+        s->aa55.cmd_ir_ma,
+        s->aa55.act_ir_ma,
+        dv_bool_str(s->aa55.light_manual_active),
         dv_bool_str(s->aa55.v13_homing_valid),
         (unsigned)s->aa55.homing_state,
         (unsigned)s->aa55.status_flags,
@@ -1156,7 +1164,8 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
         "\"web_dark\":%s,\"dark_ready\":%s,\"dark_fault\":%s,\"control_epoch\":%" PRIu32 ","
         "\"v12_ima_mode\":%s,\"last_ctl\":%u,\"cmd_yaw_deg\":%.1f,\"cmd_pitch_deg\":%.1f,"
         "\"act_yaw_deg\":%.1f,\"act_pitch_deg\":%.1f,\"cmd_red_ma\":%u,\"cmd_ir_ma\":%u,"
-        "\"act_red_ma\":%u,\"act_ir_ma\":%u,\"current_valid\":%s,\"batt_valid\":%s,\"vbatt_mv\":%u,\"soc_pct\":%u,"
+        "\"act_red_ma\":%u,\"act_ir_ma\":%u,\"cmd_red_on\":%s,\"cmd_ir_on\":%s,\"light_manual_active\":%s,"
+        "\"current_valid\":%s,\"batt_valid\":%s,\"vbatt_mv\":%u,\"soc_pct\":%u,"
         "\"status_ts_us\":%" PRIu64 ",\"tx_frames\":%" PRIu32 ",\"rx_status_frames\":%" PRIu32 ",\"rx_batt_frames\":%" PRIu32
         ",\"rx_crc_errors\":%" PRIu32 ",\"tx_timeouts\":%" PRIu32 ",\"safety_mask\":%" PRIu32
         ",\"v13_homing_valid\":%s,\"homing_state\":%u,\"status_flags\":%u"
@@ -1165,7 +1174,9 @@ static void dv_format_status_json(const dv_status_snapshot_t *s, dv_sb_t *sb) {
         dv_bool_str(u->motor_on), dv_bool_str(u->web_dark), dv_bool_str(u->dark_ready),
         dv_bool_str(u->dark_fault), u->control_epoch, dv_bool_str(u->v12_ima_mode), u->last_ctl,
         u->cmd_yaw_deg, u->cmd_pitch_deg, u->act_yaw_deg, u->act_pitch_deg,
-        u->cmd_red_ma, u->cmd_ir_ma, u->act_red_ma, u->act_ir_ma, dv_bool_str(u->current_valid), dv_bool_str(u->batt_valid),
+        u->cmd_red_ma, u->cmd_ir_ma, u->act_red_ma, u->act_ir_ma,
+        dv_bool_str(u->cmd_red_on), dv_bool_str(u->cmd_ir_on), dv_bool_str(u->light_manual_active),
+        dv_bool_str(u->current_valid), dv_bool_str(u->batt_valid),
         u->vbatt_mv, u->soc_pct, u->status_ts_us, u->tx_frames, u->rx_status_frames, u->rx_batt_frames,
         u->rx_crc_errors, u->tx_timeouts, u->safety_mask,
         dv_bool_str(u->v13_homing_valid), (unsigned)u->homing_state, (unsigned)u->status_flags,
@@ -2577,17 +2588,60 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                 send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
                                            NULL, err, strlen(err), 0, use_ka);
             } else {
-                char resp[160];
+                char resp[192];
                 int rn = snprintf(resp, sizeof(resp),
-                                  "{\"ok\":true,\"active\":%s,\"motor_on\":%s,\"yaw_deg\":%.1f,\"pitch_deg\":%.1f,\"red_ma\":%d,\"ir_ma\":%d}",
+                                  "{\"ok\":true,\"active\":%s,\"motor_on\":%s,\"yaw_deg\":%.1f,\"pitch_deg\":%.1f,\"red_on\":%s,\"red_ma\":0,\"ir_on\":%s,\"ir_ma\":%d}",
                                   mreq.active ? "true" : "false",
                                   mreq.motor_on ? "true" : "false",
                                   mreq.yaw_deg, mreq.pitch_deg,
-                                  (mreq.active && mreq.red_on) ? mreq.red_ma : 0,
-                                  (mreq.active && mreq.ir_on) ? mreq.ir_ma : 0);
+                                  (mreq.active && mreq.red_on) ? "true" : "false",
+                                  (mreq.active && mreq.ir_on && mreq.ir_ma > 0) ? "true" : "false",
+                                  (mreq.active && mreq.ir_on && mreq.ir_ma > 0) ? mreq.ir_ma : 0);
                 send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
                                            resp, (size_t)rn, 0, use_ka);
             }
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/aa55/light") == 0) {
+            if (srv->cfg.voa_preview_enabled) {
+                const char *err = "{\"ok\":false,\"error\":\"read-only voa preview mode: light control forbidden\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                const char *body = req + hdr_len;
+                dv_aa55_light_req_t lreq;
+                memset(&lreq, 0, sizeof(lreq));
+                (void)dv_json_get_bool(body, "active", &lreq.active);
+                (void)dv_json_get_bool(body, "red_on", &lreq.red_on);
+                (void)dv_json_get_bool(body, "ir_on", &lreq.ir_on);
+                double dv = 0.0;
+                if (dv_json_get_double(body, "ir_ma", &dv)) lreq.ir_ma = (int)lround(dv);
+                if (lreq.ir_ma < 0) lreq.ir_ma = 0;
+                if (lreq.ir_ma > 1500) lreq.ir_ma = 1500;
+                if (lreq.ir_ma == 0) lreq.ir_on = false;
+
+                pthread_mutex_lock(srv->mu);
+                dv_aa55_light_fn lcb = srv->aa55_light_cb;
+                void *lctx = srv->aa55_light_ctx;
+                if (lcb) {
+                    lcb(&lreq, lctx);
+                }
+                pthread_mutex_unlock(srv->mu);
+
+                if (!lcb) {
+                    const char *err = "{\"ok\":false,\"error\":\"aa55 uart not attached\"}";
+                    send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                               NULL, err, strlen(err), 0, use_ka);
+                } else {
+                    char resp[192];
+                    int rn = snprintf(resp, sizeof(resp),
+                                      "{\"ok\":true,\"mode\":\"manual\",\"active\":%s,\"red_on\":%s,\"ir_on\":%s,\"ir_ma\":%d}",
+                                      lreq.active ? "true" : "false",
+                                      (lreq.active && lreq.red_on) ? "true" : "false",
+                                      (lreq.active && lreq.ir_on && lreq.ir_ma > 0) ? "true" : "false",
+                                      (lreq.active && lreq.ir_on && lreq.ir_ma > 0) ? lreq.ir_ma : 0);
+                    send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
+                                               resp, (size_t)rn, 0, use_ka);
+                }
             }
         } else if ((is_get || is_head) &&
                    (strcmp(raw_path, "/api/preview/cam0") == 0 ||
@@ -3984,6 +4038,16 @@ void dv_http_set_aa55_manual(dv_http_server_t *srv, dv_aa55_manual_fn cb, void *
     pthread_mutex_lock(srv->mu);
     srv->aa55_manual_cb = cb;
     srv->aa55_manual_ctx = user_ctx;
+    pthread_mutex_unlock(srv->mu);
+}
+
+void dv_http_set_aa55_light(dv_http_server_t *srv, dv_aa55_light_fn cb, void *user_ctx) {
+    if (!srv || !srv->mu) {
+        return;
+    }
+    pthread_mutex_lock(srv->mu);
+    srv->aa55_light_cb = cb;
+    srv->aa55_light_ctx = user_ctx;
     pthread_mutex_unlock(srv->mu);
 }
 

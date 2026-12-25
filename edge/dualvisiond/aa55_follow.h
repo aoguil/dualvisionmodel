@@ -45,7 +45,15 @@ bool aa55_lookup_attitude_at(const aa55_link *l,
                              double *out_yaw_deg,
                              double *out_pitch_deg,
                              uint64_t *out_ref_ts_us);
+typedef struct {
+    bool active;
+    bool red_on;
+    bool ir_on;
+    int ir_ma;
+} aa55_light_cmd_t;
+
 void aa55_set_manual(aa55_link *l, const aa55_manual_cmd_t *cmd);
+void aa55_set_light_manual(aa55_link *l, const aa55_light_cmd_t *cmd);
 /* Stage the safety result immediately before observing the same pair.
  * A cutoff takes effect even if no further observations arrive. */
 void aa55_update_safety(aa55_link *l, bool cutoff_laser, uint32_t cutoff_reasons,

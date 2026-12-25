@@ -44,6 +44,8 @@ struct aa55_link {
     size_t used, queued;
     aa55_manual_cmd_t manual;
     uint64_t manual_expire_us;
+    aa55_light_cmd_t light_manual;
+    uint64_t light_expire_us;
     bool manual_diag_sent;
     aa55_manual_tx_diag_fn manual_tx_diag_cb;
     void *manual_tx_diag_ctx;
@@ -267,6 +269,23 @@ static double follow_yaw(double y) {
            y < -FOLLOW_YAW_DEG ? -FOLLOW_YAW_DEG : y;
 }
 
+static void apply_light_override_locked(aa55_link *l, uint64_t now,
+                                        bool *io_red_on, bool *io_ir_on, int *io_ir_ma) {
+    if (l->light_manual.active) {
+        if (now < l->light_expire_us) {
+            *io_red_on = l->light_manual.red_on;
+            bool ir_active = l->light_manual.ir_on && (l->light_manual.ir_ma > 0);
+            *io_ir_on = ir_active;
+            *io_ir_ma = ir_active ? l->light_manual.ir_ma : 0;
+            l->tele.light_manual_active = true;
+            return;
+        }
+        memset(&l->light_manual, 0, sizeof(l->light_manual));
+        l->light_expire_us = 0;
+    }
+    l->tele.light_manual_active = false;
+}
+
 /* Called under mu. Never reuse a safety approval with another camera pair.
  * Keep the original, independent dark-motion gate for v1.1 and v1.2. */
 static bool send_locked(aa55_link *l, const double a[2], bool motor, uint64_t vision_ts) {
@@ -298,8 +317,19 @@ static bool send_locked(aa55_link *l, const double a[2], bool motor, uint64_t vi
         if (ir) ctl|=IR;
         if (l->dose) ctl|=DOSE;
     }
+    bool red_on = (ctl & RED) != 0;
+    bool ir_on = (ctl & IR) != 0;
+    apply_light_override_locked(l, now, &red_on, &ir_on, &ir);
+    if (l->light_manual.active) {
+        ctl &= (uint8_t)~(RED | RED_IND | IR);
+        if (red_on) ctl |= RED;
+        if (ir_on && ir > 0) ctl |= IR | IMA;
+        else ir = 0;
+        red = 0;
+    }
+    bool use_v12_frame = o.v12 || l->light_manual.active;
     uint8_t p[16]={170,85,1,7,0,0};
-    if (o.v12) {
+    if (use_v12_frame) {
         p[3]=11;
         p[4]=p[5]=100;
         put16(p+11,(uint16_t)red);
@@ -334,6 +364,8 @@ static bool send_locked(aa55_link *l, const double a[2], bool motor, uint64_t vi
     t->cmd_pitch_deg=pitch/10.;
     t->cmd_red_ma=(uint16_t)red;
     t->cmd_ir_ma=(uint16_t)ir;
+    t->cmd_red_on=(ctl & RED) != 0;
+    t->cmd_ir_on=(ctl & IR) != 0;
     return true;
 }
 
@@ -381,26 +413,54 @@ void aa55_set_manual(aa55_link *l, const aa55_manual_cmd_t *cmd) {
     pthread_mutex_unlock(&l->mu);
 }
 
+void aa55_set_light_manual(aa55_link *l, const aa55_light_cmd_t *cmd) {
+    if (!l) return;
+    pthread_mutex_lock(&l->mu);
+    if (l->options.web_dark || l->options.yaw_only) {
+        memset(&l->light_manual, 0, sizeof(l->light_manual));
+        l->light_expire_us = 0;
+        l->tele.light_manual_active = false;
+        pthread_mutex_unlock(&l->mu);
+        return;
+    }
+    if (!cmd || !cmd->active) {
+        memset(&l->light_manual, 0, sizeof(l->light_manual));
+        l->light_expire_us = 0;
+        l->tele.light_manual_active = false;
+    } else {
+        aa55_light_cmd_t m = *cmd;
+        if (m.ir_ma < 0) m.ir_ma = 0;
+        if (m.ir_ma > IR_MAX_MA) m.ir_ma = IR_MAX_MA;
+        if (m.ir_ma == 0) m.ir_on = false; /* Avoid STM32 0mA dim glow when closed-loop enabled */
+        l->light_manual = m;
+        l->light_expire_us = mono() + UINT64_C(2500000);
+        l->tele.light_manual_active = true;
+    }
+    pthread_mutex_unlock(&l->mu);
+}
+
 static bool send_manual_locked(aa55_link *l) {
     dv_aa55_telemetry_t *t = &l->tele;
     const aa55_manual_cmd_t *m = &l->manual;
     int16_t yaw = (int16_t)lround(m->yaw_deg * 10.0);
     int16_t pitch = (int16_t)lround(m->pitch_deg * 10.0);
-    int red = (m->red_on && m->red_ma > 0) ? m->red_ma : 0;
-    int ir = (m->ir_on && m->ir_ma > 0) ? m->ir_ma : 0;
-    if (red > RED_MAX_MA) red = RED_MAX_MA;
+    bool red_on = m->red_on; /* STM32 88a3923: RED is pure PB1 on/off (no current/duty) */
+    bool ir_on = (m->ir_on && m->ir_ma > 0);
+    int ir = ir_on ? m->ir_ma : 0;
     if (ir > IR_MAX_MA) ir = IR_MAX_MA;
+    apply_light_override_locked(l, mono(), &red_on, &ir_on, &ir);
+    if (ir > IR_MAX_MA) ir = IR_MAX_MA;
+    if (!ir_on || ir <= 0) { ir_on = false; ir = 0; }
     uint8_t ctl = 0;
     if (m->motor_on) ctl |= START | IMA;
-    if (red > 0 || ir > 0) ctl |= IMA;
-    if (red > 0) ctl |= RED;
-    if (ir > 0) ctl |= IR;
+    if (ir_on) ctl |= IR | IMA;
+    if (red_on) ctl |= RED;
 
     uint8_t p[16] = {170, 85, 1, 11, 100, 100};
     put16(p + 6, (uint16_t)pitch);
     put16(p + 8, (uint16_t)yaw);
     p[10] = ctl;
-    put16(p + 11, (uint16_t)red);
+    put16(p + 11, 0u);
     put16(p + 13, (uint16_t)ir);
     size_t len = 16u;
     p[len - 1] = crc(p, (int)len - 1);
@@ -439,8 +499,10 @@ static bool send_manual_locked(aa55_link *l) {
     t->v12_ima_mode = true;
     t->cmd_yaw_deg = yaw / 10.0;
     t->cmd_pitch_deg = pitch / 10.0;
-    t->cmd_red_ma = (uint16_t)red;
+    t->cmd_red_ma = 0u;
     t->cmd_ir_ma = (uint16_t)ir;
+    t->cmd_red_on = red_on;
+    t->cmd_ir_on = ir_on;
     return true;
 }
 
@@ -1069,7 +1131,12 @@ void aa55_observe(aa55_link *l,const dv_status_snapshot_t *s,
 
 void aa55_stop(aa55_link *l) {
     if(!l) return;
-    pthread_mutex_lock(&l->mu);l->quit=true;pthread_mutex_unlock(&l->mu);
+    pthread_mutex_lock(&l->mu);
+    l->quit=true;
+    memset(&l->light_manual, 0, sizeof(l->light_manual));
+    l->light_expire_us = 0;
+    l->tele.light_manual_active = false;
+    pthread_mutex_unlock(&l->mu);
     pthread_join(l->thread,NULL);
     pthread_mutex_destroy(&l->mu);
     /* Discard any unread RX noise while preserving queued safety stop frames. */
