@@ -444,6 +444,8 @@ static void dv_print_usage(const char *prog) {
         "  --cam1-imx415-bin30   GB12 1920x1080, verify IMX415 timing before cam0\n"
         "  --cam1-i2c-bus N      IMX415 bus (default 4)\n"
         "  --cam1-delay-us N     STREAMON delay 0..33333 us (0, AA55 16000)\n"
+        "  --cam0-ircut-gpios A,B Cam0 IR-cut H-bridge GPIOs (default 184,185)\n"
+        "  --cam1-ircut-gpios A,B Cam1 IR-cut H-bridge GPIOs (default disabled)\n"
         "  --calib PATH          Stereo calibration DVSC (default /userdata/dualvision/stereo.dvsc)\n"
         "  --optical-axis PATH   Calibrated NIR optical-axis JSON (default /userdata/dualvision/optical_axis.json if present)\n"
         "  --skull PATH          Optional personal skull_template.json\n"
@@ -761,6 +763,18 @@ int main(int argc, char **argv) {
             } else if (strcmp(arg, "--cam1-delay-us") == 0 && dv_parse_int(val, &iv) && iv>=0 && iv<=33333) {
                 custom_delay=true;
                 cam1_cfg.start_delay_us=iv;
+            } else if (strcmp(arg, "--cam0-ircut-gpios") == 0 || strcmp(arg, "--cam1-ircut-gpios") == 0) {
+                int cidx = (arg[5] == '1') ? 1 : 0;
+                int ga = -1, gb = -1;
+                if (sscanf(val, "%d,%d", &ga, &gb) == 2) {
+                    if (!http_cfg.has_ircut_gpio_cfg) {
+                        http_cfg.has_ircut_gpio_cfg = true;
+                        http_cfg.ircut_gpio[0][0] = 184; http_cfg.ircut_gpio[0][1] = 185;
+                        http_cfg.ircut_gpio[1][0] = -1;  http_cfg.ircut_gpio[1][1] = -1;
+                    }
+                    http_cfg.ircut_gpio[cidx][0] = ga;
+                    http_cfg.ircut_gpio[cidx][1] = gb;
+                }
             } else if (strcmp(arg, "--calib") == 0) {
                 dv_copy_str(trk_cfg.calib_dvsc_path, sizeof(trk_cfg.calib_dvsc_path), val);
             } else if (strcmp(arg, "--optical-axis") == 0) {

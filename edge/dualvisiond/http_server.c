@@ -264,6 +264,10 @@ struct dv_http_server {
     void *aa55_light_ctx;
     dv_cam_exposure_fn cam_exposure_cb;
     void *cam_exposure_ctx;
+    pthread_mutex_t ircut_mu;
+    bool ircut_mu_init;
+    int ircut_gpio[2][2];
+    char ircut_state[2][16];
     dv_vspot_follow_action_fn vspot_follow_cb;
     void *vspot_follow_ctx;
     pthread_cond_t vspot_cb_cv;
@@ -313,6 +317,61 @@ typedef struct dv_sb {
     size_t cap;
     bool oom;
 } dv_sb_t;
+
+static bool dv_sysfs_write_str(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return false;
+    size_t len = strlen(val);
+    ssize_t wr = write(fd, val, len);
+    close(fd);
+    return wr == (ssize_t)len;
+}
+
+static bool dv_ircut_export_out(int gpio) {
+    char dir_path[96];
+    snprintf(dir_path, sizeof(dir_path), "/sys/class/gpio/gpio%d/direction", gpio);
+    if (access(dir_path, F_OK) != 0) {
+        char num[16];
+        snprintf(num, sizeof(num), "%d", gpio);
+        (void)dv_sysfs_write_str("/sys/class/gpio/export", num);
+    }
+    return dv_sysfs_write_str(dir_path, "out");
+}
+
+/* H-bridge magnetic-latch IR-cut pulse (verified on XIAOYU 50IPC V10):
+ *   filter (滤除红外 / block NIR): A=1, B=0 -> hold 200ms -> A=0 (idle 0,0)
+ *   pass   (不滤除红外 / pass NIR): A=0, B=1 -> hold 200ms -> A=1 (idle 1,1) */
+static bool dv_ircut_switch_gpio(int gpio_a, int gpio_b, bool pass_ir, bool *out_simulated) {
+    if (out_simulated) *out_simulated = false;
+    if (gpio_a < 0 || gpio_b < 0) return false;
+    if (access("/sys/class/gpio/export", W_OK) != 0) {
+        if (out_simulated) *out_simulated = true;
+        return true;
+    }
+    if (!dv_ircut_export_out(gpio_a) || !dv_ircut_export_out(gpio_b)) {
+        return false;
+    }
+    char path_a[96], path_b[96];
+    snprintf(path_a, sizeof(path_a), "/sys/class/gpio/gpio%d/value", gpio_a);
+    snprintf(path_b, sizeof(path_b), "/sys/class/gpio/gpio%d/value", gpio_b);
+
+    struct timespec hold = {0, 200L * 1000L * 1000L}; /* 200 ms pulse */
+    bool ok = true;
+    if (!pass_ir) {
+        /* 滤除红外 (filter IN) */
+        ok = ok && dv_sysfs_write_str(path_a, "1");
+        ok = ok && dv_sysfs_write_str(path_b, "0");
+        nanosleep(&hold, NULL);
+        ok = ok && dv_sysfs_write_str(path_a, "0");
+    } else {
+        /* 不滤除红外 (pass NIR) */
+        ok = ok && dv_sysfs_write_str(path_a, "0");
+        ok = ok && dv_sysfs_write_str(path_b, "1");
+        nanosleep(&hold, NULL);
+        ok = ok && dv_sysfs_write_str(path_a, "1");
+    }
+    return ok;
+}
 
 static uint64_t dv_http_now_us(void) {
     struct timespec ts;
@@ -2699,6 +2758,82 @@ static void dv_handle_client(dv_http_server_t *srv, int cfd, char *req, dv_sb_t 
                     }
                 }
             }
+        } else if (is_get && strcmp(raw_path, "/api/camera/ircut") == 0) {
+            int g0a, g0b, g1a, g1b;
+            char s0[16], s1[16];
+            pthread_mutex_lock(&srv->ircut_mu);
+            g0a = srv->ircut_gpio[0][0]; g0b = srv->ircut_gpio[0][1];
+            g1a = srv->ircut_gpio[1][0]; g1b = srv->ircut_gpio[1][1];
+            snprintf(s0, sizeof(s0), "%s", srv->ircut_state[0]);
+            snprintf(s1, sizeof(s1), "%s", srv->ircut_state[1]);
+            pthread_mutex_unlock(&srv->ircut_mu);
+            char resp[256];
+            int rn = snprintf(resp, sizeof(resp),
+                "{\"ok\":true,\"cam0\":{\"configured\":%s,\"gpios\":[%d,%d],\"state\":\"%s\"},"
+                "\"cam1\":{\"configured\":%s,\"gpios\":[%d,%d],\"state\":\"%s\"}}",
+                (g0a >= 0 && g0b >= 0) ? "true" : "false", g0a, g0b, s0,
+                (g1a >= 0 && g1b >= 0) ? "true" : "false", g1a, g1b, s1);
+            send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
+                                       resp, (size_t)rn, 0, use_ka);
+        } else if (strcmp(method, "POST") == 0 && strcmp(raw_path, "/api/camera/ircut") == 0) {
+            if (srv->cfg.voa_preview_enabled) {
+                const char *err = "{\"ok\":false,\"error\":\"read-only voa preview mode: ircut control forbidden\"}";
+                send_rc = dv_send_response(srv, cfd, 403, "Forbidden", "application/json",
+                                           NULL, err, strlen(err), 0, use_ka);
+            } else {
+                const char *body = req + hdr_len;
+                double dv = 0.0;
+                int cam_idx = -1;
+                if (dv_json_get_double(body, "cam", &dv)) cam_idx = (int)lround(dv);
+                bool is_pass = false, is_filter = false;
+                if (strstr(body, "\"pass\"") != NULL || strstr(body, "\"white\"") != NULL ||
+                    strstr(body, "\"night\"") != NULL || strstr(body, "\"open\"") != NULL) {
+                    is_pass = true;
+                } else if (strstr(body, "\"filter\"") != NULL || strstr(body, "\"block\"") != NULL ||
+                           strstr(body, "\"black\"") != NULL || strstr(body, "\"day\"") != NULL ||
+                           strstr(body, "\"close\"") != NULL) {
+                    is_filter = true;
+                }
+                if ((cam_idx != 0 && cam_idx != 1) || (!is_pass && !is_filter)) {
+                    const char *err = "{\"ok\":false,\"error\":\"expected cam (0|1) and mode (filter|pass)\"}";
+                    send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                               NULL, err, strlen(err), 0, use_ka);
+                } else {
+                    pthread_mutex_lock(&srv->ircut_mu);
+                    int ga = srv->ircut_gpio[cam_idx][0];
+                    int gb = srv->ircut_gpio[cam_idx][1];
+                    if (ga < 0 || gb < 0) {
+                        pthread_mutex_unlock(&srv->ircut_mu);
+                        char err[160];
+                        int en = snprintf(err, sizeof(err),
+                                          "{\"ok\":false,\"error\":\"cam%d ircut gpio not configured (pass --cam%d-ircut-gpios A,B)\"}",
+                                          cam_idx, cam_idx);
+                        send_rc = dv_send_response(srv, cfd, 400, "Bad Request", "application/json",
+                                                   NULL, err, (size_t)en, 0, use_ka);
+                    } else {
+                        bool sim = false;
+                        bool ok = dv_ircut_switch_gpio(ga, gb, is_pass, &sim);
+                        if (ok) {
+                            snprintf(srv->ircut_state[cam_idx], sizeof(srv->ircut_state[cam_idx]),
+                                     "%s", is_pass ? "pass" : "filter");
+                        }
+                        pthread_mutex_unlock(&srv->ircut_mu);
+                        if (!ok) {
+                            const char *err = "{\"ok\":false,\"error\":\"gpio sysfs write failed\"}";
+                            send_rc = dv_send_response(srv, cfd, 500, "Internal Server Error", "application/json",
+                                                       NULL, err, strlen(err), 0, use_ka);
+                        } else {
+                            char resp[192];
+                            int rn = snprintf(resp, sizeof(resp),
+                                              "{\"ok\":true,\"cam\":%d,\"mode\":\"%s\",\"gpios\":[%d,%d],\"simulated\":%s}",
+                                              cam_idx, is_pass ? "pass" : "filter", ga, gb,
+                                              sim ? "true" : "false");
+                            send_rc = dv_send_response(srv, cfd, 200, "OK", "application/json", NULL,
+                                                       resp, (size_t)rn, 0, use_ka);
+                        }
+                    }
+                }
+            }
         } else if ((is_get || is_head) &&
                    (strcmp(raw_path, "/api/preview/cam0") == 0 ||
                     strcmp(raw_path, "/api/preview/cam1") == 0)) {
@@ -3502,6 +3637,21 @@ dv_http_server_t *dv_http_start(const dv_http_cfg_t *cfg) {
         return NULL;
     }
     srv->queue_mu_init = true;
+    if (pthread_mutex_init(&srv->ircut_mu, NULL) == 0) {
+        srv->ircut_mu_init = true;
+    }
+    if (srv->cfg.has_ircut_gpio_cfg) {
+        memcpy(srv->ircut_gpio, srv->cfg.ircut_gpio, sizeof(srv->ircut_gpio));
+    } else {
+        srv->ircut_gpio[0][0] = 184;
+        srv->ircut_gpio[0][1] = 185;
+        srv->ircut_gpio[1][0] = -1;
+        srv->ircut_gpio[1][1] = -1;
+    }
+    snprintf(srv->ircut_state[0], sizeof(srv->ircut_state[0]),
+             (srv->ircut_gpio[0][0] >= 0 && srv->ircut_gpio[0][1] >= 0) ? "unknown" : "unconfigured");
+    snprintf(srv->ircut_state[1], sizeof(srv->ircut_state[1]),
+             (srv->ircut_gpio[1][0] >= 0 && srv->ircut_gpio[1][1] >= 0) ? "unknown" : "unconfigured");
     if (pthread_cond_init(&srv->queue_cv, NULL) != 0) {
         pthread_mutex_destroy(&srv->queue_mu);
         pthread_mutex_destroy(srv->mu);
@@ -4713,6 +4863,10 @@ void dv_http_stop(dv_http_server_t *srv) {
         if (cfd >= 0) {
             close(cfd);
         }
+    }
+    if (srv->ircut_mu_init) {
+        pthread_mutex_destroy(&srv->ircut_mu);
+        srv->ircut_mu_init = false;
     }
     if (srv->listen_fd >= 0) {
         close(srv->listen_fd);

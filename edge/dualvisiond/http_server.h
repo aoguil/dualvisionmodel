@@ -62,6 +62,8 @@ typedef struct dv_http_cfg {
     bool voa_preview_sync;            /* Debug/A-B toggle: true = sync encode on vision thread; default false (async) */
     bool voa_headless_diag;           /* Opt-in headless numeric-only VOA diag (zero JPEG encode); default false */
     dv_voa_raw_to_rgb_fn voa_raw_to_rgb_fn; /* Optional RAW->RGB extractor for async worker */
+    bool has_ircut_gpio_cfg;          /* If false, defaults to cam0=(184,185), cam1=(-1,-1) */
+    int ircut_gpio[2][2];             /* [cam_idx][0=pinA, 1=pinB], <0 = unconfigured */
 } dv_http_cfg_t;
 
 typedef struct dv_trial_caps {
